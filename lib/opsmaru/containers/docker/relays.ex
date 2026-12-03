@@ -36,8 +36,12 @@ defmodule Opsmaru.Containers.Docker.Relays do
   calls `cancel/3` ends every relay of that peer: a relay registered before
   `cancel/3` read the registry is cancelled, and one registered afterwards is
   admitted only through the updated policy. If the relay cannot register,
-  because the registry is not running or does not take duplicate keys, the
-  request is refused with a Docker-shaped 503 before any dial.
+  because the registry is not running, the request is refused with a
+  Docker-shaped 503 before any dial.
+
+  The registry must take duplicate keys. A unique-key registry cannot be
+  told apart: its first relay for a key registers and works, and only a
+  second concurrent relay for that key is refused with a 503.
 
   ## Cancelling
 
@@ -46,8 +50,11 @@ defmodule Opsmaru.Containers.Docker.Relays do
   and client connection close, without a graceful EOF; on TLS the client
   connection closes once the socket's owner is gone (OTP `:ssl` at once,
   teals within its `close_timeout`). The exchange's stop event reports
-  `reason: :cancelled`. A relay cancelled before the 101 is answered with a
-  Docker-shaped 403. An upstream request that may have been accepted is never
+  `reason: :cancelled`. A relay cancelled during admission, the dial or the
+  upstream handshake is answered with a Docker-shaped 403. Once the engine
+  has accepted the upgrade the 101 is committed, so a relay cancelled after
+  that, even before Cowboy writes the 101, sends the 101 and then closes the
+  connection. An upstream request that may have been accepted is never
   retried.
   """
 
@@ -57,7 +64,7 @@ defmodule Opsmaru.Containers.Docker.Relays do
 
   @doc false
   # The exit reason `cancel/3` sends; the handler answers a relay that exits
-  # with it before the 101 with a 403.
+  # with it before the engine accepted the upgrade with a 403.
   def exit_reason, do: @exit
 
   @doc false

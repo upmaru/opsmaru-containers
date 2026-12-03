@@ -42,6 +42,8 @@ Ordering: registration happens before the host's `context/1` and `authorize/2` r
 
 If the registry is not running, registration raises. The relay then refuses the request with a Docker-shaped 503 and `reason: :not_ready`, before any dial: a relay the host cannot cancel must not start.
 
+The registry must take duplicate keys. `Registry` has no public call that reports its key kind, so the library cannot refuse a unique-key registry up front. With one, the first relay for a key registers and works, and a second concurrent relay for the same key fails to register and gets the 503. The documentation says so rather than promising a refusal.
+
 Alternatives considered:
 
 - **A host callback for every relay** (`on_relay(pid, info)`). More general, but each host would rebuild the same registry, and the ordering guarantee would depend on host code.
@@ -60,7 +62,14 @@ An exit signal works in every phase, including inside `Raw.open/3`, which cannot
 - the Cowboy connection process in `takeover/7` monitors it, closes the socket and exits;
 - the exchange observer monitors it and emits the stop event with the recorded `:cancelled`.
 
-Before the 101, the handler sees the relay exit with `{:shutdown, :cancelled}` and replies 403 `{"message":"Docker stream cancelled by the host"}`, committed with `reason: :cancelled`. An upstream request already sent is never retried.
+During admission, the dial or the upstream handshake, the handler sees the relay exit with `{:shutdown, :cancelled}` and replies 403 `{"message":"Docker stream cancelled by the host"}`, committed with `reason: :cancelled`. An upstream request already sent is never retried.
+
+Once the engine has accepted the upgrade, `Raw.open/3` commits its 101 to the exchange and the relay sends `{:upgrade, response}` to the handler. A cancel from then on is not turned into a 403:
+
+- the request event has already reported status 101, and the engine has accepted the stream;
+- after the handler casts `switch_protocol`, Cowboy writes the 101 whatever the handler does, so checking for the relay's exit before the cast would only narrow the window, not close it.
+
+So the 101 goes out, `CowboyTunnel.takeover/7` finds the relay gone and closes the connection with no stream bytes, and the exchange stops with status 101 and `reason: :cancelled`.
 
 ## Risks / Trade-offs
 

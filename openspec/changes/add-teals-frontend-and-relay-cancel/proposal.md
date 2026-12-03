@@ -19,7 +19,7 @@ On 2026-12-03 Macus ran a scratch gateway on `Teals.Ranch` with a local patch to
   - `{:teals_passive, s}`: ignored.
 
   `:ssl` and `:tcp` keep their 0.2.0 behaviour. Only `active`, `send_timeout`, `send_timeout_close` and `exit_on_close` are set, all of which `Teals.Ranch.setopts/2` accepts.
-- **Host-owned relay registry and cancel.** `Docker.CowboyHandler` takes an optional `:relay_registry`, the name of a `Registry` (`keys: :duplicate`) the host starts in its own supervision tree. Each raw relay registers under the request's `host_peer` before admission. A new `Opsmaru.Containers.Docker.Relays` module lists the relays registered for a key and cancels them: each ends at once in any phase, its client connection and backend close, and its exchange stops with the new reason `:cancelled`. A relay cancelled before the 101 is answered with a Docker-shaped 403. The library still starts no process of its own.
+- **Host-owned relay registry and cancel.** `Docker.CowboyHandler` takes an optional `:relay_registry`, the name of a `Registry` (`keys: :duplicate`) the host starts in its own supervision tree. Each raw relay registers under the request's `host_peer` before admission. A new `Opsmaru.Containers.Docker.Relays` module lists the relays registered for a key and cancels them: each ends at once in any phase, its client connection and backend close, and its exchange stops with the new reason `:cancelled`. A relay cancelled during admission, the dial or the upstream handshake is answered with a Docker-shaped 403; once the engine has accepted the upgrade the 101 is committed, and a cancel closes the connection after it. The library still starts no process of its own.
 - **Telemetry.** Add `:cancelled` to the closed `reason` set.
 - **Test dependency.** `{:teals, "~> 0.1.0", only: :test}`. The library never references teals modules, so hosts without teals are unaffected.
 
@@ -37,7 +37,7 @@ Not in this change:
 
 ## Impact
 
-- **Code:** `Transport.CowboyStream` (message tags, teals half-close), `Docker.CowboyHandler` (`:relay_registry`, registration, cancellation before the 101), new `Docker.Relays`, `Docker.Exchange` (`:cancelled`).
+- **Code:** `Transport.CowboyStream` (message tags, teals half-close), `Docker.CowboyHandler` (`:relay_registry`, registration, the 403 for a relay cancelled before the engine accepted the upgrade), new `Docker.Relays`, `Docker.Exchange` (`:cancelled`).
 - **Wire behaviour:** unchanged for `:ssl`, `:tcp`, `Docker.Plug` and `Raw.relay/4`. Without `:relay_registry` the handler behaves as in 0.2.0.
 - **Dependencies:** `teals` as a test-only dependency.
 - **Documentation:** `docs/embedding.md` (teals listener, relay registry, `:cancelled`), `CHANGELOG.md`.

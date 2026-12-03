@@ -156,17 +156,20 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       {output, ""} = CowboyFixture.recv_exactly(:ssl, socket, "", 6)
       assert output == "output"
 
-      # Engine EOF reaches the OTP client as close_notify. OTP then closes
-      # TCP without a close_notify of its own, which teals reports as a
-      # `:truncated` read error, so the exchange ends `:caller_closed`. The
-      # Go client (the Docker CLI's TLS stack) ends cleanly; see the
-      # engine-first test below.
+      # Engine EOF reaches the OTP client as close_notify. How the OTP client
+      # then ends is a race in OTP, not in the relay: usually it closes TCP
+      # without a close_notify of its own, which teals reports as a
+      # `:truncated` read error (`:caller_closed`); sometimes its close_notify
+      # gets out first and the exchange ends cleanly. The Go client (the
+      # Docker CLI's TLS stack) always ends cleanly; see the engine-first
+      # test below.
       :ok = :gen_tcp.shutdown(backend, :write)
       assert {:error, :closed} = :ssl.recv(socket, 0, 2_000)
       assert {"", :eof} = EngineFixture.read_to_eof(backend)
 
       {stop, meta} = assert_exchange().stop
-      assert %{adapter: :cowboy, status: 101, outcome: :sent, reason: :caller_closed} = meta
+      assert %{adapter: :cowboy, status: 101} = meta
+      assert otp_client_end?(meta)
       assert stop.request_bytes == 11 + byte_size(large)
       assert stop.response_bytes == 11 + 6
     end
@@ -316,9 +319,10 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       :ok = :gen_tcp.shutdown(kept_backend, :write)
       assert {:error, :closed} = :ssl.recv(kept_socket, 0, 2_000)
       :ssl.close(kept_socket)
-      # Not cancelled: it ends with the OTP client's truncation, as in the
+      # Not cancelled: it ends as an OTP client does, as in the
       # first teals test.
-      assert [{_, %{status: 101, reason: :caller_closed}}] = stops(1, [])
+      assert [{_, %{status: 101} = kept_meta}] = stops(1, [])
+      assert otp_client_end?(kept_meta)
       eventually(fn -> Relays.list(registry, kept_key) == [] end)
       assert Registry.count(registry) == 0
     end
@@ -345,6 +349,43 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       {_, meta} = assert_exchange().stop
       assert %{status: 403, outcome: :not_sent, reason: :cancelled} = meta
       refute_receive {:dialed, _}, 1_200
+      :ssl.close(socket)
+    end
+
+    test "a relay cancelled after the engine accepted the upgrade closes after the 101",
+         %{engine: engine} do
+      registry = registry()
+      opts = peer_opts(EngineFixture.context(engine), :late, relay_registry: registry)
+      listener = CowboyFixture.start_teals(opts)
+      socket = CowboyFixture.connect_tls(listener)
+      :ok = :ssl.send(socket, exec_start())
+
+      assert_receive {:dialed, relay}, 2_000
+      {:parent, handler} = Process.info(relay, :parent)
+      backend = EngineFixture.accept(engine)
+      {_head, _body, ""} = EngineFixture.read_request(backend)
+
+      # Hold the handler so the relay's upgrade waits in its mailbox: the
+      # window between the engine's 101 and the switch_protocol cast.
+      true = :erlang.suspend_process(handler)
+      :ok = :gen_tcp.send(backend, EngineFixture.upgraded())
+      eventually(fn -> Process.info(handler, :message_queue_len) != {:message_queue_len, 0} end)
+
+      assert {:ok, 1} = Relays.cancel(registry, opts.host_peer)
+      assert {"", :eof} = EngineFixture.read_to_eof(backend)
+      true = :erlang.resume_process(handler)
+
+      # The engine accepted the upgrade, so the 101 was already committed;
+      # the connection then closes with no stream bytes.
+      {head, rest} = CowboyFixture.recv_head(:ssl, socket)
+      assert head =~ "HTTP/1.1 101 Switching Protocols"
+      assert rest == ""
+      assert {:error, :closed} = :ssl.recv(socket, 0, 5_000)
+
+      {stop, meta} = assert_exchange().stop
+      assert %{status: 101, outcome: :sent, reason: :cancelled} = meta
+      assert stop.request_bytes == 0 and stop.response_bytes == 0
+      refute_receive {:dialed, _}, 200
       :ssl.close(socket)
     end
 
@@ -375,8 +416,9 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       :ok = :gen_tcp.shutdown(backend, :write)
       assert {:error, :closed} = :ssl.recv(socket, 0, 2_000)
       :ssl.close(socket)
-      # The OTP client's truncation, as in the first teals test.
-      assert {_, %{status: 101, reason: :caller_closed}} = assert_exchange().stop
+      # Ends as an OTP client does, as in the first teals test.
+      assert {_, %{status: 101} = meta} = assert_exchange().stop
+      assert otp_client_end?(meta)
     end
 
     test "a relay that traps exits is killed after half the timeout" do
@@ -403,6 +445,12 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       assert {:ok, 0} = Relays.cancel(registry(), :nobody)
     end
   end
+
+  # The two ways an OTP `:ssl` client's end after the server's close_notify
+  # reaches teals (see the first teals test).
+  defp otp_client_end?(%{outcome: :ok, reason: nil}), do: true
+  defp otp_client_end?(%{outcome: :sent, reason: :caller_closed}), do: true
+  defp otp_client_end?(_), do: false
 
   defp registered_key(registry, relay) do
     [key] = Registry.keys(registry, relay)

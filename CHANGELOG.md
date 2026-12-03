@@ -13,8 +13,10 @@
   starts a `Registry` with duplicate keys, each raw relay registers under its
   `host_peer` before the host policy runs, and `Relays.cancel/3` ends every
   relay for a key. It closes the engine stream and the client connection,
-  answers a relay not yet upgraded with a 403, and reports the new telemetry
-  reason `:cancelled`. A relay that cannot register is refused with a 503
+  answers a relay still in admission, the dial or the upstream handshake
+  with a 403 (after the engine accepted the upgrade, the 101 is sent and the
+  connection closes), and reports the new telemetry reason `:cancelled`.
+  The registry must take duplicate keys. A relay that cannot register is refused with a 503
   before any dial.
 
 - `Docker.CowboyHandler` forwards repeated `X-Docker-Expose-Session-Grpc-Method`

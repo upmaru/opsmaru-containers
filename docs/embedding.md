@@ -184,17 +184,22 @@ per-request `host_peer`, such as the client certificate's fingerprint.
 `Opsmaru.Containers.Docker.Relays.cancel(MyApp.DockerRelays, host_peer)`
 then ends every relay registered under that key and waits for each to exit:
 
-- a relay that is still in admission, the dial or the handshake is answered
-  with a Docker-shaped 403 and never retried;
+- a relay that is still in admission, the dial or the upstream handshake is
+  answered with a Docker-shaped 403 and never retried;
+- once the engine has accepted the upgrade, its 101 is committed: a relay
+  cancelled after that, even before Cowboy writes the 101, sends the 101
+  and then closes the connection with no stream bytes;
 - a relay that is streaming closes its engine stream and its client
   connection at once, without a graceful EOF;
 - each exchange's stop event reports `reason: :cancelled`.
 
 Update the host policy before calling `cancel`: a relay that registers after
 `cancel` read the registry runs the host policy afterwards, so the updated
-policy refuses it. If a relay cannot register (the registry is not running,
-or it takes unique keys) the request is refused with a Docker-shaped 503
-before any dial. The library starts no process for the registry, and
+policy refuses it. If a relay cannot register, because the registry is not
+running, the request is refused with a Docker-shaped 503 before any dial.
+The registry must take duplicate keys. The library cannot tell a unique-key
+registry apart: with one, the first relay for a key registers and works, and
+only a second concurrent relay for the same key is refused with a 503. The library starts no process for the registry, and
 without `:relay_registry` nothing registers. `Relays.list/2` returns the
 relays registered under a key.
 

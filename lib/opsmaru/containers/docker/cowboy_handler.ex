@@ -91,7 +91,10 @@ if Code.ensure_loaded?(:cowboy_req) do
     ending the Cowboy request process does not end it. With
     `:relay_registry`, the host can end every relay registered under a
     `host_peer` with `Opsmaru.Containers.Docker.Relays.cancel/3`. A relay
-    cancelled before the 101 is answered with a Docker-shaped 403.
+    cancelled during admission, the dial or the upstream handshake is
+    answered with a Docker-shaped 403. Once the engine has accepted the
+    upgrade the 101 is committed, so a later cancel closes the connection
+    after the 101.
     """
 
     @behaviour :cowboy_handler
@@ -430,8 +433,11 @@ if Code.ensure_loaded?(:cowboy_req) do
       {:ok, req, :caller_closed}
     end
 
-    # `Relays.cancel/3` ended the relay before the 101. The exchange already
-    # recorded `:cancelled`.
+    # `Relays.cancel/3` ended the relay before the engine accepted the
+    # upgrade. The exchange already recorded `:cancelled`. A relay cancelled
+    # after it sent `{:upgrade, _}` is not seen here: the 101 is already
+    # committed, Cowboy still writes it, and `CowboyTunnel.takeover/7` finds
+    # the relay gone and closes the connection.
     defp relay_down(req, exchange, reason) do
       if reason == Relays.exit_reason() do
         reply_refusal(req, exchange, 403, "Docker stream cancelled by the host", :cancelled)
