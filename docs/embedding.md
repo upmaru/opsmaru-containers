@@ -205,10 +205,17 @@ ends everything registered under that key and waits for each to exit:
   its client connection. A response already started ends without its
   terminating chunk, so the client reads it as truncated, never complete. A
   request that has not answered yet gets a Docker-shaped 403 with
-  `connection: close` first;
+  `connection: close` first. A request whose response head is already on
+  its way, for example in a `before_send` callback, sends that head and
+  then closes; an ordinary request never gets a 101;
 - a Plug request on another adapter, or on HTTP/2, gets the exit signal
   `{:shutdown, :cancelled}`; how its connection ends is up to the adapter;
 - each exchange's stop event reports `reason: :cancelled`.
+
+`cancel` kills whatever is still running after half its timeout. A Plug
+request's guard is killed together with the request, so even a very short
+timeout leaves nothing running; a killed Plug.Cowboy request may end its
+response cleanly instead of truncated.
 
 On TLS, OTP `:ssl` and teals end a cancelled connection with `close_notify`,
 so a client reads a clean end of a raw stream. `docker exec` then takes its
@@ -224,7 +231,10 @@ registry must take duplicate keys. The library cannot tell a unique-key
 registry apart: with one, the first registration for a key works, and only
 a second concurrent one for the same key is refused with a 503. The library
 starts no process for the registry; a Plug request's registration is a small
-guard process spawned for that request. Without `:relay_registry` nothing
+guard process spawned for that request. The guard is linked to the
+registry: if the registry stops, each guarded Plug request ends as if
+cancelled, with a 503 in place of the 403 and `reason: :not_ready`, so no
+request keeps running where `cancel` cannot find it. Without `:relay_registry` nothing
 registers. `Relays.list/2` returns what is registered under a key.
 
 ## Reach dockerd through Incus exec

@@ -57,7 +57,7 @@ The Cowboy frontend stream SHALL take its socket message tags from the Ranch tra
 
 ### Requirement: Host cancellation of Plug requests
 
-`Docker.Plug.init/1` SHALL accept the same optional `:relay_registry`. With it, each Plug request SHALL register under `conn.private[:opsmaru_containers_peer]` before the host policy runs for that request, and SHALL be unregistered when the request ends. If registration fails, the request SHALL be answered with a Docker-shaped 503 with `reason: :not_ready` before admission. `Relays.cancel/3` SHALL end registered Plug requests: the engine stream SHALL close and the exchange SHALL stop with `reason: :cancelled`. On Plug.Cowboy over HTTP/1.1 the client connection SHALL close; a response already started SHALL end without its terminating chunk, and a request that has not sent its response head SHALL first be answered with a Docker-shaped 403 with `connection: close`. On other adapters the request process SHALL be ended with the exit signal `{:shutdown, :cancelled}`. Without `:relay_registry`, the Plug SHALL behave as before.
+`Docker.Plug.init/1` SHALL accept the same optional `:relay_registry`. With it, each Plug request SHALL register under `conn.private[:opsmaru_containers_peer]` before the host policy runs for that request, and SHALL be unregistered when the request ends. If registration fails, the request SHALL be answered with a Docker-shaped 503 with `reason: :not_ready` before admission. `Relays.cancel/3` SHALL end registered Plug requests: the engine stream SHALL close and the exchange SHALL stop with `reason: :cancelled`. On Plug.Cowboy over HTTP/1.1 the client connection SHALL close; a response already started SHALL end without its terminating chunk, and a request that has not sent its response head SHALL first be answered with a Docker-shaped 403 with `connection: close`. An ordinary request SHALL never be answered with a 101. On other adapters the request process SHALL be ended with the exit signal `{:shutdown, :cancelled}`. When `Relays.cancel/3` returns `{:ok, count}`, every cancelled request process SHALL have exited, whatever the timeout. If the registry stops while a Plug request is registered, the request SHALL end as if cancelled, answered with a Docker-shaped 503 instead of the 403, and its exchange SHALL stop with `reason: :not_ready`. Without `:relay_registry`, the Plug SHALL behave as before.
 
 #### Scenario: Revoked peer with a wait long-poll and followed logs
 
@@ -73,6 +73,21 @@ The Cowboy frontend stream SHALL take its socket message tags from the Ranch tra
 
 - **WHEN** the host cancels a Plug request while its host policy is still running
 - **THEN** the client receives a Docker-shaped 403 followed by a closed connection, the engine is never dialed and the exchange stops with status 403 and `reason: :cancelled`
+
+#### Scenario: Plug request cancelled while its head is on its way
+
+- **WHEN** the host cancels a Plug request after the request has started to send its response head, for example while a host `before_send` callback runs
+- **THEN** the client receives that response head, never a 101, and then a closed connection, and the exchange stops with `reason: :cancelled`
+
+#### Scenario: Cancel with a short timeout
+
+- **WHEN** the host cancels a peer with a streaming Plug request using a 1 ms timeout
+- **THEN** `Relays.cancel/3` returns `{:ok, 1}` only after the request process has exited
+
+#### Scenario: Registry stopped under a Plug request
+
+- **WHEN** the host stops the registry while a Plug request is streaming followed logs
+- **THEN** the client connection closes without a terminating chunk, the engine sees EOF and the exchange stops with `reason: :not_ready`
 
 #### Scenario: Plug request finishes
 

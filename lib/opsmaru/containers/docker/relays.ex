@@ -82,9 +82,17 @@ defmodule Opsmaru.Containers.Docker.Relays do
       `switch_protocol`, so a response already started ends without its
       terminating chunk and reads as truncated. A request that has not
       answered yet gets a Docker-shaped 403 with `connection: close` first.
+      A request whose response head is on its way to Cowboy, for example
+      in a `before_send` callback, sends that head and then closes the
+      connection itself, so an ordinary request never gets a 101.
     * Any other adapter, or HTTP/2: the request process gets the exit signal
       `{:shutdown, :cancelled}`, and the adapter decides how the connection
       ends.
+
+  The guard is linked to the registry. If the registry stops, the guard
+  ends its request the same way, with a Docker-shaped 503 instead of the
+  403, and the exchange records `reason: :not_ready`: a request that
+  `cancel/3` could no longer find does not keep running.
   """
 
   alias Opsmaru.Containers.Docker.Exchange
@@ -135,9 +143,32 @@ defmodule Opsmaru.Containers.Docker.Relays do
   end
 
   @doc false
-  # Called before the request's first response write. Once the guard has
-  # answered, a cancel no longer sends a 403 head.
+  # Called before the request's first response head is handed to the
+  # adapter. From then on a cancel no longer answers 403 itself: it waits
+  # for `sent/1`.
   def responding(guard), do: call_guard(guard, :responding)
+
+  @doc false
+  # Called once the request has handed its response head to the adapter.
+  # If a cancel arrived in between, the guard answers `{:close, connection,
+  # stream_id}` and the request closes the connection itself: the head and
+  # the close then reach Cowboy from one process, in order, so Cowboy never
+  # answers an ordinary request with a 101. The request process then waits
+  # for Cowboy to end it.
+  def sent(guard) do
+    case call_guard(guard, :sent) do
+      {:close, connection, stream_id} ->
+        close_cowboy(connection, stream_id)
+
+        receive do
+        after
+          1_000 -> exit(@exit)
+        end
+
+      _ ->
+        :ok
+    end
+  end
 
   @doc false
   # End the guard and its registration before the request process moves on.
@@ -148,11 +179,13 @@ defmodule Opsmaru.Containers.Docker.Relays do
     send(guard, {request, self(), monitor})
 
     receive do
-      {^monitor, :ok} -> Process.demonitor(monitor, [:flush])
-      {:DOWN, ^monitor, :process, _, _} -> :ok
-    end
+      {^monitor, reply} ->
+        Process.demonitor(monitor, [:flush])
+        reply
 
-    :ok
+      {:DOWN, ^monitor, :process, _, _} ->
+        :ok
+    end
   end
 
   defp guard_init(registry, key, exchange, owner, close, ref) do
@@ -160,7 +193,7 @@ defmodule Opsmaru.Containers.Docker.Relays do
     # is listed.
     Process.flag(:trap_exit, true)
 
-    case register(registry, key, exchange) do
+    case register(registry, key, {:plug, exchange, owner}) do
       :ok ->
         send(owner, {ref, :ok})
 
@@ -171,7 +204,7 @@ defmodule Opsmaru.Containers.Docker.Relays do
           owner: owner,
           monitor: Process.monitor(owner),
           close: close,
-          responding: false
+          phase: :waiting
         })
 
       :error ->
@@ -182,58 +215,123 @@ defmodule Opsmaru.Containers.Docker.Relays do
   defp guard_loop(%{monitor: monitor} = state) do
     receive do
       {:EXIT, _, @exit} ->
-        cancel_request(state)
+        end_request(state, :cancelled)
+
+      {:EXIT, _, _} ->
+        # The only link is the registry partition's: the registration is
+        # gone, so `cancel/3` could no longer reach this request. End it
+        # rather than let it run unregistered.
+        Exchange.interrupt(state.exchange, :not_ready)
+        end_request(state, :not_ready)
 
       {:responding, from, ref} ->
         send(from, {ref, :ok})
-        guard_loop(%{state | responding: true})
+        guard_loop(%{state | phase: :responding})
+
+      {:sent, from, ref} ->
+        send(from, {ref, :ok})
+        guard_loop(%{state | phase: :sent})
 
       {:release, from, ref} ->
-        Registry.unregister(state.registry, state.key)
+        unregister(state)
         send(from, {ref, :ok})
 
       {:DOWN, ^monitor, :process, _, _} ->
         :ok
-
-      {:EXIT, _, _} ->
-        guard_loop(state)
     end
   end
 
-  defp cancel_request(%{close: {:cowboy, connection, stream_id}} = state) do
-    if not state.responding do
-      body = Jason.encode!(%{message: "Docker request cancelled by the host"})
-      Exchange.commit(state.exchange, 403, :cancelled)
-      Exchange.response_bytes(state.exchange, byte_size(body))
-      headers = %{"content-type" => "application/json", "connection" => "close"}
-      send(connection, {{connection, stream_id}, {:response, 403, headers, body}})
-    end
+  # A registry that is gone has dropped the entry already.
+  defp unregister(state) do
+    Registry.unregister(state.registry, state.key)
+  rescue
+    ArgumentError -> :ok
+  end
 
+  # The guard has about a second to end its request before it kills it.
+  defp end_request(state, reason) do
+    end_request(state, reason, now() + 1_000)
+  end
+
+  defp end_request(
+         %{close: {:cowboy, connection, stream_id}, phase: :waiting} = state,
+         reason,
+         deadline
+       ) do
+    {status, message} = refusal(reason)
+    body = Jason.encode!(%{message: message})
+    Exchange.commit(state.exchange, status, reason)
+    Exchange.response_bytes(state.exchange, byte_size(body))
+    headers = %{"content-type" => "application/json", "connection" => "close"}
+    send(connection, {{connection, stream_id}, {:response, status, headers, body}})
+    close_cowboy(connection, stream_id)
+    await_owner(state, deadline)
+  end
+
+  defp end_request(
+         %{close: {:cowboy, connection, stream_id}, phase: :responding} = state,
+         _reason,
+         deadline
+       ) do
+    # The head may be on its way to Cowboy: a close sent from here could
+    # overtake it and turn into a 101. The request closes the connection
+    # itself once its head is handed over (see `sent/1`).
+    monitor = state.monitor
+
+    receive do
+      {:sent, from, ref} ->
+        send(from, {ref, {:close, connection, stream_id}})
+        await_owner(state, deadline)
+
+      {:release, from, ref} ->
+        # The request ended without handing over a head.
+        send(from, {ref, :ok})
+
+      {:DOWN, ^monitor, :process, _, _} ->
+        :ok
+    after
+      max(deadline - now(), 0) -> kill_owner(state)
+    end
+  end
+
+  defp end_request(%{close: {:cowboy, connection, stream_id}} = state, _reason, deadline) do
     # Cowboy stops the request process itself and sends no terminating
     # chunk; killing it here could reach Cowboy first and end the response
     # cleanly.
+    close_cowboy(connection, stream_id)
+    await_owner(state, deadline)
+  end
+
+  defp end_request(state, _reason, deadline) do
+    Process.exit(state.owner, @exit)
+    await_owner(state, deadline)
+  end
+
+  defp refusal(:cancelled), do: {403, "Docker request cancelled by the host"}
+  defp refusal(:not_ready), do: {503, "Docker relay registry is not available"}
+
+  # Cowboy's switch_protocol to a protocol that only closes the socket: the
+  # response, if any, ends where it is.
+  defp close_cowboy(connection, stream_id) do
     closer = Opsmaru.Containers.Docker.CowboyCloser
     send(connection, {{connection, stream_id}, {:switch_protocol, %{}, closer, nil}})
-    await_owner(state, 1_000)
   end
 
-  defp cancel_request(state) do
-    Process.exit(state.owner, @exit)
-    await_owner(state, 1_000)
-  end
-
-  defp await_owner(%{monitor: monitor, owner: owner}, timeout) do
+  defp await_owner(%{monitor: monitor} = state, deadline) do
     receive do
       {:DOWN, ^monitor, :process, _, _} -> :ok
     after
-      timeout ->
-        Process.exit(owner, :kill)
+      max(deadline - now(), 0) -> kill_owner(state)
+    end
+  end
 
-        receive do
-          {:DOWN, ^monitor, :process, _, _} -> :ok
-        after
-          500 -> :ok
-        end
+  defp kill_owner(%{monitor: monitor, owner: owner}) do
+    Process.exit(owner, :kill)
+
+    receive do
+      {:DOWN, ^monitor, :process, _, _} -> :ok
+    after
+      500 -> :ok
     end
   end
 
@@ -256,9 +354,11 @@ defmodule Opsmaru.Containers.Docker.Relays do
   gets the exit signal `{:shutdown, :cancelled}`. A raw relay exits at once;
   a Plug request's guard ends its request as described above and exits after
   it, within about a second. A process still alive after half of `timeout`
-  (milliseconds, default 5,000) is killed. Returns `{:ok, count}`
-  with the number of relays ended, or `{:error, :timeout}` if one is still
-  alive at the end of `timeout`.
+  (milliseconds, default 5,000) is killed; a guard is killed together with
+  its request, so a short `timeout` never leaves a request running. A killed
+  Plug.Cowboy request may end its response cleanly. Returns `{:ok, count}`
+  with the number of relays ended, or `{:error, :timeout}` if a relay or
+  request is still alive at the end of `timeout`.
 
   Raises `ArgumentError` if `registry` is not running.
   """
@@ -269,30 +369,48 @@ defmodule Opsmaru.Containers.Docker.Relays do
     started = now()
 
     relays =
-      for {pid, exchange} <- entries do
+      for {pid, value} <- entries do
+        {exchange, owner} = entry(value)
         Exchange.interrupt(exchange, :cancelled)
         monitor = Process.monitor(pid)
         Process.exit(pid, @exit)
-        {monitor, pid}
+        {monitor, pid, owner}
       end
 
-    # Only a relay that traps exits outlives the signal.
+    # Only a relay that traps exits, or a guard still ending its request,
+    # outlives the signal. A guard is killed with its request: killing the
+    # guard alone would leave the request running unregistered.
     stragglers = await(relays, started + div(timeout, 2))
-    Enum.each(stragglers, fn {_, pid} -> Process.exit(pid, :kill) end)
+    killed = Enum.flat_map(stragglers, &kill/1)
 
-    case await(stragglers, started + timeout) do
+    case await(killed, started + timeout) do
       [] ->
         {:ok, length(relays)}
 
       left ->
-        Enum.each(left, fn {monitor, _} -> Process.demonitor(monitor, [:flush]) end)
+        Enum.each(left, fn {monitor, _, _} -> Process.demonitor(monitor, [:flush]) end)
         {:error, :timeout}
     end
   end
 
+  defp entry({:plug, exchange, owner}), do: {exchange, owner}
+  defp entry(exchange), do: {exchange, nil}
+
+  defp kill({monitor, pid, nil}) do
+    Process.exit(pid, :kill)
+    [{monitor, pid, nil}]
+  end
+
+  defp kill({monitor, pid, owner}) do
+    owner_monitor = Process.monitor(owner)
+    Process.exit(pid, :kill)
+    Process.exit(owner, :kill)
+    [{monitor, pid, nil}, {owner_monitor, owner, nil}]
+  end
+
   defp await([], _deadline), do: []
 
-  defp await([{monitor, _} | rest] = relays, deadline) do
+  defp await([{monitor, _, _} | rest] = relays, deadline) do
     receive do
       {:DOWN, ^monitor, :process, _, _} -> await(rest, deadline)
     after

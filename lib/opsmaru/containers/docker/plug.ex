@@ -132,6 +132,24 @@ if Code.ensure_loaded?(Plug.Conn) do
       Exchange.commit(current_exchange(), status, reason)
     end
 
+    # Write a response head, then tell the guard it is with the adapter. A
+    # cancel that arrived in between closes the connection from here, after
+    # the head (see `Relays.sent/1`).
+    defp write_head(fun) do
+      result = write_response(fun)
+
+      case Process.get(@guard_key) do
+        {:responding, guard} ->
+          Process.put(@guard_key, {:sent, guard})
+          Relays.sent(guard)
+
+        _ ->
+          :ok
+      end
+
+      result
+    end
+
     defp release_guard do
       case Process.delete(@guard_key) do
         {_, guard} -> Relays.release(guard)
@@ -486,7 +504,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           commit(response.status)
 
           conn = response_headers(conn, response, admission, true)
-          write_response(fn -> Plug.Conn.send_resp(conn, response.status, "") end)
+          write_head(fn -> Plug.Conn.send_resp(conn, response.status, "") end)
 
         version? and rewrite? ->
           respond_version(conn, response, admission, monitor)
@@ -497,7 +515,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           conn = response_headers(conn, response, admission, false)
 
           fn -> Plug.Conn.send_chunked(conn, response.status) end
-          |> write_response()
+          |> write_head()
           |> stream_response(response, monitor)
       end
     end
@@ -516,7 +534,7 @@ if Code.ensure_loaded?(Plug.Conn) do
         commit(200)
         Exchange.response_bytes(current_exchange(), byte_size(body))
         conn = response_headers(conn, response, admission, false)
-        write_response(fn -> Plug.Conn.send_resp(conn, 200, body) end)
+        write_head(fn -> Plug.Conn.send_resp(conn, 200, body) end)
       else
         _ -> error(conn, 502, "Invalid Docker engine version response", :upstream_failed)
       end
@@ -569,7 +587,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       Exchange.response_bytes(current_exchange(), byte_size(body))
 
       conn = Plug.Conn.put_resp_content_type(conn, "application/json")
-      write_response(fn -> Plug.Conn.send_resp(conn, status, body) end)
+      write_head(fn -> Plug.Conn.send_resp(conn, status, body) end)
     end
 
     defp current_exchange, do: Process.get(@exchange_key)

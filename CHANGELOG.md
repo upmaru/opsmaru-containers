@@ -23,7 +23,11 @@
   registers under `conn.private[:opsmaru_containers_peer]` before the host
   policy runs. On Plug.Cowboy over HTTP/1.1 the connection closes and a
   started response ends without its terminating chunk; a request that has
-  not answered gets a 403 first. Other adapters get the exit signal. A relay that cannot register is refused with a 503
+  not answered gets a 403 first, and one whose head is already on its way
+  sends that head before closing, never a 101. Other adapters get the exit
+  signal. A request still running at half the cancel timeout is killed with
+  its guard. If the registry stops, its Plug requests end with
+  `reason: :not_ready`. A relay that cannot register is refused with a 503
   before any dial.
 
 - `Docker.CowboyHandler` forwards repeated `X-Docker-Expose-Session-Grpc-Method`
