@@ -7,6 +7,9 @@
 //
 //	MODE engine-first: read output to EOF, then send "late-input" and CloseWrite.
 //	MODE client-first: send "client-input", CloseWrite, then read to EOF.
+//	MODE no-stdin: CloseWrite straight after the response head, then read to
+//	EOF, as the Docker CLI does for exec and run without -i.
+//	MODE big-stdin: send 1 MiB of byte i%251, CloseWrite, then read to EOF.
 //
 // Every observation is printed as one line on stdout: HEAD, OUTPUT, READ,
 // WROTE, CLOSEWRITE, each with a Go-quoted value.
@@ -90,6 +93,24 @@ func run(addr, cafile, mode string) error {
 		_, _ = io.Copy(io.Discard, reader)
 	case "client-first":
 		_, err := io.WriteString(conn, "client-input")
+		fmt.Println("WROTE", strconv.Quote(errorText(err)))
+		err = conn.CloseWrite()
+		fmt.Println("CLOSEWRITE", strconv.Quote(errorText(err)))
+		output, err := io.ReadAll(reader)
+		fmt.Println("OUTPUT", strconv.Quote(string(output)))
+		fmt.Println("READ", strconv.Quote(errorText(err)))
+	case "no-stdin":
+		err := conn.CloseWrite()
+		fmt.Println("CLOSEWRITE", strconv.Quote(errorText(err)))
+		output, err := io.ReadAll(reader)
+		fmt.Println("OUTPUT", strconv.Quote(string(output)))
+		fmt.Println("READ", strconv.Quote(errorText(err)))
+	case "big-stdin":
+		input := make([]byte, 1<<20)
+		for i := range input {
+			input[i] = byte(i % 251)
+		}
+		_, err := conn.Write(input)
 		fmt.Println("WROTE", strconv.Quote(errorText(err)))
 		err = conn.CloseWrite()
 		fmt.Println("CLOSEWRITE", strconv.Quote(errorText(err)))

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `Docker.CowboyHandler` serves raw streams on `Teals.Ranch` listeners
+  (the `teals` package, a rustls TLS 1.3 Ranch transport).
+  `Transport.CowboyStream` now takes its socket message tags from the
+  transport's `messages/0` and handles teals' read EOF, so after the Docker
+  CLI's stdin `close_notify` the engine sees EOF and its later output still
+  reaches the client. On OTP `:ssl` that output is still lost. `:ssl` and
+  `:tcp` behaviour is unchanged. `teals` is a test-only dependency.
+- Add `Docker.Relays` and the handler option `:relay_registry`: a host
+  starts a `Registry` with duplicate keys, each raw relay registers under its
+  `host_peer` before the host policy runs, and `Relays.cancel/3` ends every
+  relay for a key. It closes the engine stream and the client connection,
+  answers a relay not yet upgraded with a 403, and reports the new telemetry
+  reason `:cancelled`. A relay that cannot register is refused with a 503
+  before any dial.
+
 - `Docker.CowboyHandler` forwards repeated `X-Docker-Expose-Session-Grpc-Method`
   request headers as separate headers. Cowboy joins repeated headers into one
   value, which hid every BuildKit session method from dockerd, so

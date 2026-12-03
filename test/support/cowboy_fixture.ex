@@ -61,6 +61,45 @@ defmodule Opsmaru.Containers.TestSupport.CowboyFixture do
     %{ref: ref, port: :ranch.get_port(ref), identity: identity, root: root}
   end
 
+  @doc """
+  Start a TLS 1.3 listener on `Teals.Ranch` (rustls) with
+  `Teals.Cowboy.StreamHandler` first, as a teals host configures it.
+  `verify: :request` takes a client certificate when one is presented.
+  Returns `%{ref, port, identity}`.
+  """
+  def start_teals(handler_opts, opts \\ []) do
+    root = TLSFixture.root()
+    identity = TLSFixture.generate(root)
+    ExUnit.Callbacks.on_exit(fn -> File.rm_rf(root) end)
+
+    {:ok, config} =
+      Teals.config(
+        certfile: identity.certfile,
+        keyfile: identity.keyfile,
+        verify: :request,
+        alpn: Keyword.get(opts, :alpn, ["http/1.1"])
+      )
+
+    protocol =
+      handler_opts
+      |> protocol(opts)
+      |> Map.put(:stream_handlers, [Teals.Cowboy.StreamHandler, :cowboy_stream_h])
+
+    ref = {__MODULE__, make_ref()}
+
+    {:ok, _} =
+      :ranch.start_listener(
+        ref,
+        Teals.Ranch,
+        %{socket_opts: [ip: {127, 0, 0, 1}, port: 0, config: config]},
+        :cowboy_clear,
+        protocol
+      )
+
+    ExUnit.Callbacks.on_exit(fn -> :ranch.stop_listener(ref) end)
+    %{ref: ref, port: :ranch.get_port(ref), identity: identity, root: root}
+  end
+
   @doc "Start a plain TCP listener. Returns `%{ref, port}`."
   def start_clear(handler_opts, opts \\ []) do
     ref = {__MODULE__, make_ref()}

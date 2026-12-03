@@ -25,6 +25,11 @@ if Code.ensure_loaded?(:cowboy_req) do
         exchange.
       * `:handoff_timeout` - ms, default `5_000`: from the 101 cast to
         Cowboy's call of `takeover/7`.
+      * `:relay_registry` - the name of a host-started `Registry` with
+        duplicate keys. Each raw relay registers in it under `:host_peer`
+        before the host policy runs, so the host can end it with
+        `Opsmaru.Containers.Docker.Relays.cancel/3`. See
+        `Opsmaru.Containers.Docker.Relays`. Default: no registration.
 
     Timeouts must be integers from 1 to 86,400,000.
 
@@ -69,11 +74,29 @@ if Code.ensure_loaded?(:cowboy_req) do
     If the handler process dies before the cast, or the takeover does not
     arrive within `:handoff_timeout`, the relay closes the backend. The
     upstream request may have been accepted, so nothing is retried.
+
+    ## Transports
+
+    The handler works on listeners using `:ranch_tcp`, `:ranch_ssl` or
+    `Teals.Ranch` (the `teals` package; put `Teals.Cowboy.StreamHandler`
+    first in the listener's `stream_handlers`). On OTP `:ssl`, engine output
+    written after the client's TLS `close_notify` is lost and the exchange
+    ends with `reason: :caller_closed`. On teals and plain TCP, the client's
+    EOF reaches the engine and the engine's later output still reaches the
+    client.
+
+    ## Cancelling relays
+
+    After the handoff the relay runs in a process the handler spawned, so
+    ending the Cowboy request process does not end it. With
+    `:relay_registry`, the host can end every relay registered under a
+    `host_peer` with `Opsmaru.Containers.Docker.Relays.cancel/3`. A relay
+    cancelled before the 101 is answered with a Docker-shaped 403.
     """
 
     @behaviour :cowboy_handler
 
-    alias Opsmaru.Containers.Docker.{CowboyTunnel, Exchange, Raw, Route}
+    alias Opsmaru.Containers.Docker.{CowboyTunnel, Exchange, Raw, Relays, Route}
     alias Opsmaru.Containers.Transport.{CowboyStream, Stream}
 
     @max_body 1_048_576
@@ -215,13 +238,15 @@ if Code.ensure_loaded?(:cowboy_req) do
         handoff: timeout(opts, :handoff_timeout, 5_000)
       }
 
+      registry = relay_registry(opts)
+
       started = now()
       exchange = start_exchange(req, host)
 
       try do
         case read_body(req, started + limits.admission) do
           {:ok, body, req} ->
-            open(req, opts, host, body, exchange, limits, started)
+            open(req, opts, host, body, exchange, limits, started, registry)
 
           {:too_large, req} ->
             reply_refusal(req, exchange, 413, "Docker JSON request is too large", :too_large)
@@ -241,6 +266,13 @@ if Code.ensure_loaded?(:cowboy_req) do
       case Map.get(opts, key, default) do
         value when is_integer(value) and value in 1..@max_timeout -> value
         _ -> raise ArgumentError, "invalid Docker #{key}"
+      end
+    end
+
+    defp relay_registry(opts) do
+      case Map.get(opts, :relay_registry) do
+        registry when is_atom(registry) -> registry
+        _ -> raise ArgumentError, "invalid Docker relay_registry"
       end
     end
 
@@ -315,7 +347,7 @@ if Code.ensure_loaded?(:cowboy_req) do
 
     defp split_repeated(header), do: [header]
 
-    defp open(req, opts, host, body, exchange, limits, started) do
+    defp open(req, opts, host, body, exchange, limits, started, registry) do
       request = %{
         method: req.method,
         path: req.path,
@@ -337,7 +369,8 @@ if Code.ensure_loaded?(:cowboy_req) do
         # the body read does not extend the open phase.
         open_deadline: started + limits.admission + limits.dial,
         deadline: started + limits.stream,
-        handoff: limits.handoff
+        handoff: limits.handoff,
+        registry: registry
       }
 
       {relay, monitor} = spawn_monitor(fn -> relay(request, relay_opts) end)
@@ -357,11 +390,11 @@ if Code.ensure_loaded?(:cowboy_req) do
           Process.demonitor(monitor, [:flush])
           caller_closed(req, exchange)
 
-        {:DOWN, ^monitor, :process, ^relay, _} ->
+        {:DOWN, ^monitor, :process, ^relay, reason} ->
           receive do
             {^ref, :caller_closed} -> caller_closed(req, exchange)
           after
-            0 -> upstream_failure(req, exchange, :upstream_failed)
+            0 -> relay_down(req, exchange, reason)
           end
       after
         max(relay_opts.open_deadline - now(), 0) + 100 ->
@@ -397,6 +430,16 @@ if Code.ensure_loaded?(:cowboy_req) do
       {:ok, req, :caller_closed}
     end
 
+    # `Relays.cancel/3` ended the relay before the 101. The exchange already
+    # recorded `:cancelled`.
+    defp relay_down(req, exchange, reason) do
+      if reason == Relays.exit_reason() do
+        reply_refusal(req, exchange, 403, "Docker stream cancelled by the host", :cancelled)
+      else
+        upstream_failure(req, exchange, :upstream_failed)
+      end
+    end
+
     defp upstream_failure(req, exchange, reason) do
       message = "Docker engine connection failed"
       Exchange.commit(exchange, 502, reason)
@@ -410,8 +453,31 @@ if Code.ensure_loaded?(:cowboy_req) do
     # --- Relay process ----------------------------------------------------------
 
     # Owns the backend from the dial to the end of the tunnel: `Raw.open/3`
-    # and `Raw.run/4` both run here.
+    # and `Raw.run/4` both run here. It registers for cancellation before
+    # the host policy runs (design decision 2 of
+    # add-teals-frontend-and-relay-cancel).
     defp relay(request, state) do
+      case register(request, state) do
+        :ok -> relay_registered(request, state)
+        :error -> refuse_unregistered(state)
+      end
+    end
+
+    defp register(_request, %{registry: nil}), do: :ok
+
+    defp register(request, state),
+      do: Relays.register(state.registry, request.host_peer, state.exchange)
+
+    # A relay the host could not cancel must not dial.
+    defp refuse_unregistered(state) do
+      body = Jason.encode!(%{message: "Docker relay registry is not available"})
+      Exchange.commit(state.exchange, 503, :not_ready)
+      Exchange.response_bytes(state.exchange, byte_size(body))
+      Exchange.finish(state.exchange, :ended)
+      send(state.caller, {state.ref, {:http, 503, [{"content-type", "application/json"}], body}})
+    end
+
+    defp relay_registered(request, state) do
       caller = Process.monitor(state.caller)
       holder = if is_pid(state.holder), do: Process.monitor(state.holder)
       state = Map.merge(state, %{caller_monitor: caller, holder_monitor: holder})

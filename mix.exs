@@ -54,6 +54,10 @@ defmodule OpsmaruContainers.MixProject do
       {:telemetry, "~> 1.3", optional: true},
       {:plug, "~> 1.16", optional: true, runtime: false},
       {:plug_cowboy, "~> 2.7", only: :test},
+      # Tests run the Cowboy handler on a real Teals.Ranch (rustls) listener.
+      # Hosts that serve on teals depend on it themselves; the library only
+      # handles its socket messages through the Ranch transport it is given.
+      {:teals, "~> 0.1.0", only: :test},
       {:cowboy, "~> 2.12", optional: true, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}

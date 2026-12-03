@@ -50,7 +50,8 @@ defmodule Opsmaru.Containers.Docker.Exchange do
     :backend_closed,
     :deadline,
     :handoff_timeout,
-    :killed
+    :killed,
+    :cancelled
   ]
 
   defstruct [:observer, :facts, metadata: nil]
