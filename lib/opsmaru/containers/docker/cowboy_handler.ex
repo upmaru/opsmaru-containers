@@ -28,7 +28,8 @@ if Code.ensure_loaded?(:cowboy_req) do
       * `:relay_registry` - the name of a host-started `Registry` with
         duplicate keys. Each raw relay registers in it under `:host_peer`
         before the host policy runs, so the host can end it with
-        `Opsmaru.Containers.Docker.Relays.cancel/3`. See
+        `Opsmaru.Containers.Docker.Relays.cancel/3`. `:host_peer` must then
+        be set: a relay without one is refused with a Docker-shaped 503. See
         `Opsmaru.Containers.Docker.Relays`. Default: no registration.
 
     Timeouts must be integers from 1 to 86,400,000.
@@ -465,7 +466,7 @@ if Code.ensure_loaded?(:cowboy_req) do
     defp relay(request, state) do
       case register(request, state) do
         :ok -> relay_registered(request, state)
-        :error -> refuse_unregistered(state)
+        {:error, reason} -> refuse_unregistered(state, reason)
       end
     end
 
@@ -475,8 +476,8 @@ if Code.ensure_loaded?(:cowboy_req) do
       do: Relays.register(state.registry, request.host_peer, state.exchange)
 
     # A relay the host could not cancel must not dial.
-    defp refuse_unregistered(state) do
-      body = Jason.encode!(%{message: "Docker relay registry is not available"})
+    defp refuse_unregistered(state, reason) do
+      body = Jason.encode!(%{message: Relays.refusal_message(reason)})
       Exchange.commit(state.exchange, 503, :not_ready)
       Exchange.response_bytes(state.exchange, byte_size(body))
       Exchange.finish(state.exchange, :ended)

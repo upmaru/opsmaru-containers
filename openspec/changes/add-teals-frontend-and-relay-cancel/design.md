@@ -40,7 +40,7 @@ The host starts `{Registry, keys: :duplicate, name: Name}` and passes `relay_reg
 
 Ordering: registration happens before the host's `context/1` and `authorize/2` run for that request. A host that first makes its policy refuse a peer and then calls `Relays.cancel/2` ends every relay of that peer: a relay registered before `cancel/2` read the registry is cancelled, and one registered after it is admitted only through the updated policy, which refuses it.
 
-If the registry is not running, registration raises. The relay then refuses the request with a Docker-shaped 503 and `reason: :not_ready`, before any dial: a relay the host cannot cancel must not start.
+If the registry is not running, registration raises. The relay then refuses the request with a Docker-shaped 503 and `reason: :not_ready`, before any dial: a relay the host cannot cancel must not start. The same holds for a relay whose `host_peer` is unset: under `nil` it would share one key with every request missing a peer term, so a cancel for the peer's real key, such as a revoked certificate's fingerprint, would never reach it. With a registry configured, an unset key is therefore refused with the 503 "Docker request peer is not set" rather than registered; Plug requests follow the same rule for `conn.private[:opsmaru_containers_peer]`.
 
 The registry must take duplicate keys. `Registry` has no public call that reports its key kind, so the library cannot refuse a unique-key registry up front. With one, the first relay for a key registers and works, and a second concurrent relay for the same key fails to register and gets the 503. The documentation says so rather than promising a refusal.
 

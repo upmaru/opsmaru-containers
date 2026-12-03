@@ -29,8 +29,9 @@
   short cancel timeout has returned `{:error, :timeout}`; `cancel` never
   kills a request process itself, so a reused process serving a later
   request is safe. If the registry stops, its Plug requests end with
-  `reason: :not_ready`. A relay that cannot register is refused with a 503
-  before any dial.
+  `reason: :not_ready`. A relay or request that cannot register is refused
+  with a 503 before any dial, and so is one without a peer key (`host_peer`
+  or `:opsmaru_containers_peer` unset) while a registry is configured.
 
 - `Docker.CowboyHandler` forwards repeated `X-Docker-Expose-Session-Grpc-Method`
   request headers as separate headers. Cowboy joins repeated headers into one

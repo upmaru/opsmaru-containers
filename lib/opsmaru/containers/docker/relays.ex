@@ -38,6 +38,12 @@ defmodule Opsmaru.Containers.Docker.Relays do
   registers under `conn.private[:opsmaru_containers_peer]`; set it to the
   same term.
 
+  With a registry configured, the key must be set. A request whose
+  `host_peer` or `:opsmaru_containers_peer` is unset (`nil`) is refused
+  with a Docker-shaped 503 "Docker request peer is not set" before
+  admission: under `nil` it would share one key with every other such
+  request, and a cancel for the peer's real key would never reach it.
+
   ## Ordering
 
   A relay registers before the host's `context/1` and `authorize/2` run for
@@ -105,18 +111,27 @@ defmodule Opsmaru.Containers.Docker.Relays do
   def exit_reason, do: @exit
 
   @doc false
-  # Register the calling relay under `key`. `:error` when the registry is
-  # not running or refuses a second entry for the key.
-  def register(registry, key, exchange) do
-    case Registry.register(registry, key, exchange) do
+  # Register the calling relay under `key`. `{:error, :no_peer}` when the
+  # host set no peer term: under `nil` every such request would share one
+  # key that no peer's cancel reaches. `{:error, :unavailable}` when the
+  # registry is not running or refuses a second entry for the key.
+  def register(_registry, nil, _value), do: {:error, :no_peer}
+
+  def register(registry, key, value) do
+    case Registry.register(registry, key, value) do
       {:ok, _} -> :ok
-      {:error, _} -> :error
+      {:error, _} -> {:error, :unavailable}
     end
   rescue
-    _ -> :error
+    _ -> {:error, :unavailable}
   catch
-    _, _ -> :error
+    _, _ -> {:error, :unavailable}
   end
+
+  @doc false
+  # The Docker-shaped 503 message for a request that could not register.
+  def refusal_message(:no_peer), do: "Docker request peer is not set"
+  def refusal_message(:unavailable), do: "Docker relay registry is not available"
 
   # --- Plug request guards ----------------------------------------------------
 
@@ -124,7 +139,10 @@ defmodule Opsmaru.Containers.Docker.Relays do
   # Register a guard for the calling Plug request (design decision 4 of
   # add-teals-frontend-and-relay-cancel). `close` is `{:cowboy, connection,
   # stream_id}` for Plug.Cowboy over HTTP/1.1, else `:kill`. Returns
-  # `{:ok, guard}` or `:error` when the guard cannot register.
+  # `{:ok, guard}`, or `{:error, reason}` as `register/3` when the guard
+  # cannot register.
+  def guard(_registry, nil, _exchange, _close), do: {:error, :no_peer}
+
   def guard(registry, key, exchange, close) do
     owner = self()
     ref = make_ref()
@@ -135,10 +153,10 @@ defmodule Opsmaru.Containers.Docker.Relays do
     receive do
       {^ref, result} ->
         Process.demonitor(monitor, [:flush])
-        if result == :ok, do: {:ok, pid}, else: :error
+        if result == :ok, do: {:ok, pid}, else: result
 
       {:DOWN, ^monitor, :process, ^pid, _} ->
-        :error
+        {:error, :unavailable}
     end
   end
 
@@ -207,8 +225,8 @@ defmodule Opsmaru.Containers.Docker.Relays do
           phase: :waiting
         })
 
-      :error ->
-        send(owner, {ref, :error})
+      {:error, _} = error ->
+        send(owner, {ref, error})
     end
   end
 

@@ -28,7 +28,7 @@ The Cowboy frontend stream SHALL take its socket message tags from the Ranch tra
 
 ### Requirement: Host cancellation of raw relays
 
-`Docker.CowboyHandler` SHALL accept an optional `:relay_registry`, the name of a host-started `Registry` with duplicate keys. With it, each raw relay SHALL register itself under the request's `host_peer` before the host policy runs for that request. If registration fails, the relay SHALL answer a Docker-shaped 503 with `reason: :not_ready` and SHALL NOT dial. `Opsmaru.Containers.Docker.Relays` SHALL list the relays registered under a key and SHALL cancel them. A cancelled relay SHALL end in any phase, close its backend and its client connection, and stop its exchange with `reason: :cancelled`. A relay cancelled during admission, the dial or the upstream handshake SHALL be answered with a Docker-shaped 403 and SHALL NOT be retried. A relay cancelled after the engine accepted the upgrade SHALL send the committed 101 and then close the connection with no stream bytes. The library SHALL start no process for the registry. Without `:relay_registry`, the handler SHALL behave as before.
+`Docker.CowboyHandler` SHALL accept an optional `:relay_registry`, the name of a host-started `Registry` with duplicate keys. With it, each raw relay SHALL register itself under the request's `host_peer` before the host policy runs for that request. If registration fails, or `host_peer` is unset, the relay SHALL answer a Docker-shaped 503 with `reason: :not_ready` and SHALL NOT dial. `Opsmaru.Containers.Docker.Relays` SHALL list the relays registered under a key and SHALL cancel them. A cancelled relay SHALL end in any phase, close its backend and its client connection, and stop its exchange with `reason: :cancelled`. A relay cancelled during admission, the dial or the upstream handshake SHALL be answered with a Docker-shaped 403 and SHALL NOT be retried. A relay cancelled after the engine accepted the upgrade SHALL send the committed 101 and then close the connection with no stream bytes. The library SHALL start no process for the registry. Without `:relay_registry`, the handler SHALL behave as before.
 
 #### Scenario: Certificate revoked during streams
 
@@ -55,9 +55,14 @@ The Cowboy frontend stream SHALL take its socket message tags from the Ranch tra
 - **WHEN** `:relay_registry` names a registry that is not running
 - **THEN** the client receives a Docker-shaped 503 and the engine is never dialed
 
+#### Scenario: Raw relay without a peer key
+
+- **WHEN** `:relay_registry` is set and `host_peer` is not
+- **THEN** the client receives a Docker-shaped 503 "Docker request peer is not set", nothing registers and the engine is never dialed
+
 ### Requirement: Host cancellation of Plug requests
 
-`Docker.Plug.init/1` SHALL accept the same optional `:relay_registry`. With it, each Plug request SHALL register under `conn.private[:opsmaru_containers_peer]` before the host policy runs for that request, and SHALL be unregistered when the request ends. If registration fails, the request SHALL be answered with a Docker-shaped 503 with `reason: :not_ready` before admission. `Relays.cancel/3` SHALL end registered Plug requests: the engine stream SHALL close and the exchange SHALL stop with `reason: :cancelled`. On Plug.Cowboy over HTTP/1.1 the client connection SHALL close; a response already started SHALL end without its terminating chunk, and a request that has not sent its response head SHALL first be answered with a Docker-shaped 403 with `connection: close`. An ordinary request SHALL never be answered with a 101. On other adapters the request process SHALL be ended with the exit signal `{:shutdown, :cancelled}`. When `Relays.cancel/3` returns `{:ok, count}`, every cancelled request process SHALL have exited. `Relays.cancel/3` SHALL NOT kill a guard or the request process it saved; a request still ending at the end of the timeout SHALL be reported as `{:error, :timeout}` and SHALL still be ended by its guard. If the registry stops while a Plug request is registered, the request SHALL end as if cancelled, answered with a Docker-shaped 503 instead of the 403, and its exchange SHALL stop with `reason: :not_ready`. Without `:relay_registry`, the Plug SHALL behave as before.
+`Docker.Plug.init/1` SHALL accept the same optional `:relay_registry`. With it, each Plug request SHALL register under `conn.private[:opsmaru_containers_peer]` before the host policy runs for that request, and SHALL be unregistered when the request ends. If registration fails, or `conn.private[:opsmaru_containers_peer]` is unset, the request SHALL be answered with a Docker-shaped 503 with `reason: :not_ready` before admission. `Relays.cancel/3` SHALL end registered Plug requests: the engine stream SHALL close and the exchange SHALL stop with `reason: :cancelled`. On Plug.Cowboy over HTTP/1.1 the client connection SHALL close; a response already started SHALL end without its terminating chunk, and a request that has not sent its response head SHALL first be answered with a Docker-shaped 403 with `connection: close`. An ordinary request SHALL never be answered with a 101. On other adapters the request process SHALL be ended with the exit signal `{:shutdown, :cancelled}`. When `Relays.cancel/3` returns `{:ok, count}`, every cancelled request process SHALL have exited. `Relays.cancel/3` SHALL NOT kill a guard or the request process it saved; a request still ending at the end of the timeout SHALL be reported as `{:error, :timeout}` and SHALL still be ended by its guard. If the registry stops while a Plug request is registered, the request SHALL end as if cancelled, answered with a Docker-shaped 503 instead of the 403, and its exchange SHALL stop with `reason: :not_ready`. Without `:relay_registry`, the Plug SHALL behave as before.
 
 #### Scenario: Revoked peer with a wait long-poll and followed logs
 
@@ -93,6 +98,11 @@ The Cowboy frontend stream SHALL take its socket message tags from the Ranch tra
 
 - **WHEN** the host stops the registry while a Plug request is streaming followed logs
 - **THEN** the client connection closes without a terminating chunk, the engine sees EOF and the exchange stops with `reason: :not_ready`
+
+#### Scenario: Plug request without a peer key
+
+- **WHEN** `:relay_registry` is set and the request carries no `:opsmaru_containers_peer`
+- **THEN** the request is answered with a Docker-shaped 503 "Docker request peer is not set", nothing registers and the host policy does not run
 
 #### Scenario: Plug request finishes
 

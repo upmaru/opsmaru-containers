@@ -18,8 +18,9 @@ if Code.ensure_loaded?(Plug.Conn) do
     response already started ends without its terminating chunk, and a
     request that has not answered yet gets a Docker-shaped 403 first. On
     other adapters the request process gets the exit signal
-    `{:shutdown, :cancelled}`. A request that cannot register is refused with
-    a Docker-shaped 503 before admission.
+    `{:shutdown, :cancelled}`. A request that cannot register, because the
+    registry is not running or `:opsmaru_containers_peer` is not set, is
+    refused with a Docker-shaped 503 before admission.
     """
 
     @behaviour Plug
@@ -67,8 +68,8 @@ if Code.ensure_loaded?(Plug.Conn) do
           :ok ->
             serve(conn, options)
 
-          :error ->
-            error(conn, 503, "Docker relay registry is not available", :not_ready)
+          {:error, reason} ->
+            error(conn, 503, Relays.refusal_message(reason), :not_ready)
         end
       catch
         kind, reason ->
@@ -98,8 +99,8 @@ if Code.ensure_loaded?(Plug.Conn) do
           Process.put(@guard_key, {:waiting, guard})
           :ok
 
-        :error ->
-          :error
+        {:error, _} = error ->
+          error
       end
     end
 

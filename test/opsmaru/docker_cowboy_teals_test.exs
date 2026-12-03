@@ -474,6 +474,23 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       :ssl.close(socket)
     end
 
+    test "a relay without a host_peer is refused with 503 before any dial", %{engine: engine} do
+      registry = registry()
+      listener = teals_listener(engine, relay_registry: registry, host_peer: nil)
+      socket = CowboyFixture.connect_tls(listener)
+      :ok = :ssl.send(socket, exec_start())
+
+      {status, _head, body} = CowboyFixture.recv_response(:ssl, socket)
+      assert status == 503
+      assert Jason.decode!(body) == %{"message" => "Docker request peer is not set"}
+      assert Registry.count(registry) == 0
+
+      {_, meta} = assert_exchange().stop
+      assert %{status: 503, outcome: :not_sent, reason: :not_ready} = meta
+      refute_receive {:dialed, _}, 200
+      :ssl.close(socket)
+    end
+
     test "without :relay_registry no relay registers", %{engine: engine} do
       registry = registry()
       listener = teals_listener(engine)
@@ -759,6 +776,25 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       {_, meta} = assert_exchange().stop
       assert %{status: 503, outcome: :not_sent, reason: :not_ready} = meta
       refute_receive {:dialed, _}, 1_200
+    end
+
+    test "a Plug request without a peer is refused with 503 before admission" do
+      registry = registry()
+      plug_opts = DockerPlug.init(host: PeerHost, relay_registry: registry)
+
+      conn =
+        "GET"
+        |> PlugTest.conn("/v1.57/containers/json")
+        |> DockerPlug.call(plug_opts)
+
+      assert conn.status == 503
+      assert Jason.decode!(conn.resp_body) == %{"message" => "Docker request peer is not set"}
+      assert Registry.count(registry) == 0
+
+      {_, meta} = assert_exchange().stop
+      assert %{status: 503, outcome: :not_sent, reason: :not_ready} = meta
+      refute_receive :context_called, 100
+      refute_receive {:dialed, _}, 200
     end
 
     test "off Cowboy, a finished request is released and a running one gets the exit signal",

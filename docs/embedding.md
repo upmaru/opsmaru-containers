@@ -228,7 +228,12 @@ read the registry runs the host policy afterwards, so the updated policy
 refuses it.
 
 If a relay or Plug request cannot register, because the registry is not
-running, it is refused with a Docker-shaped 503 before admission. The
+running, it is refused with a Docker-shaped 503 before admission. With a
+registry configured the key must be set: a raw relay without `host_peer`, or
+a Plug request without `conn.private[:opsmaru_containers_peer]`, is refused
+with a Docker-shaped 503 "Docker request peer is not set". Under `nil` it
+would share one key with every other such request, and a cancel for the
+peer's real key would never reach it. The
 registry must take duplicate keys. The library cannot tell a unique-key
 registry apart: with one, the first registration for a key works, and only
 a second concurrent one for the same key is refused with a 503. The library
