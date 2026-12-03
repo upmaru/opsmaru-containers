@@ -633,56 +633,64 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       :ssl.close(socket)
     end
 
-    test "a cancel with a short timeout still ends the Plug request, not only its guard",
+    test "a cancel with a short timeout reports a timeout and the guard still ends its request",
          %{engine: engine} do
       registry = registry()
-      context = EngineFixture.context(engine)
-      listener = CowboyFixture.start_tls(plug_handler_opts(context, :revoked, registry))
-      key = {context, self(), :revoked}
+      {listener, key} = held_head_listener(engine, registry)
+      {socket, backend, request} = held_head_request(listener, engine)
+      [guard] = Relays.list(registry, key)
+      guard_monitor = Process.monitor(guard)
 
-      {socket, backend, ""} =
-        open_chunked(listener, engine, "POST", "/v1.57/containers/c1/wait?condition=next-exit")
+      # The guard waits for the held head, so 50 ms is too short. It is not
+      # killed, and ends the request after cancel/3 has returned.
+      assert {:error, :timeout} = Relays.cancel(registry, key, 50)
+      assert Process.alive?(guard)
+      assert Process.alive?(request)
+      send(request, :go)
 
-      [{guard, {:plug, _exchange, request}}] = Registry.lookup(registry, key)
-
-      # Half of 1 ms is 0: the guard is killed at once, so the request must
-      # be killed with it.
-      assert {:ok, 1} = Relays.cancel(registry, key, 1)
-      refute Process.alive?(guard)
+      {head, rest} = CowboyFixture.recv_head(:ssl, socket)
+      assert head =~ "HTTP/1.1 200 OK"
+      assert {"", :closed} = read_until_closed(socket, rest)
+      assert_receive {:DOWN, ^guard_monitor, :process, _, :normal}, 2_000
       refute Process.alive?(request)
 
       assert {"", :eof} = EngineFixture.read_to_eof(backend, "", 5_000)
       {_, meta} = assert_exchange().stop
       assert %{status: 200, reason: :cancelled} = meta
-      eventually(fn -> Registry.count(registry) == 0 end)
-      :ssl.close(socket)
+    end
+
+    test "cancel never kills a guard or the request process it saved" do
+      registry = registry()
+      test = self()
+
+      # The saved request process may already serve a later request after
+      # its guard released; here it is a bystander that must survive.
+      owner = spawn(fn -> Process.sleep(:infinity) end)
+
+      guard =
+        spawn(fn ->
+          Process.flag(:trap_exit, true)
+          {:ok, _} = Registry.register(registry, :peer, {:plug, nil, owner})
+          send(test, :registered)
+          Process.sleep(:infinity)
+        end)
+
+      assert_receive :registered
+      assert {:error, :timeout} = Relays.cancel(registry, :peer, 200)
+      assert Process.alive?(guard)
+      assert Process.alive?(owner)
+      Process.exit(guard, :kill)
+      Process.exit(owner, :kill)
     end
 
     test "a cancel while the response head is with before_send sends that head, never a 101",
          %{engine: engine} do
       registry = registry()
-      context = EngineFixture.context(engine)
-      key = {context, self(), :held}
-      plug_opts = DockerPlug.init(host: PeerHost, relay_registry: registry)
-
-      listener =
-        CowboyFixture.start_tls(%{
-          host: PeerHost,
-          host_peer: key,
-          relay_registry: registry,
-          fallback: {Plug.Cowboy.Handler, {HeldHeadRouter, {plug_opts, key, self()}}}
-        })
-
-      socket = CowboyFixture.connect_tls(listener)
-      path = "/v1.57/containers/c1/wait?condition=next-exit"
-      :ok = :ssl.send(socket, plug_request("POST", path))
-      backend = EngineFixture.accept(engine)
-      {_head, _body, ""} = EngineFixture.read_request(backend)
-      :ok = :gen_tcp.send(backend, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+      {listener, key} = held_head_listener(engine, registry)
 
       # The guard has acknowledged that the request is responding; the head
       # has not reached Cowboy yet.
-      assert_receive {:before_send, request}, 2_000
+      {socket, backend, request} = held_head_request(listener, engine)
       [guard] = Relays.list(registry, key)
       cancel = Task.async(fn -> Relays.cancel(registry, key) end)
 
@@ -812,6 +820,35 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       relay_registry: registry,
       fallback: {Plug.Cowboy.Handler, {PeerRouter, {plug_opts, key}}}
     }
+  end
+
+  # A listener whose Plug pipeline holds each response head in
+  # `before_send` until the request process gets `:go`.
+  defp held_head_listener(engine, registry) do
+    context = EngineFixture.context(engine)
+    key = {context, self(), :held}
+    plug_opts = DockerPlug.init(host: PeerHost, relay_registry: registry)
+
+    listener =
+      CowboyFixture.start_tls(%{
+        host: PeerHost,
+        host_peer: key,
+        relay_registry: registry,
+        fallback: {Plug.Cowboy.Handler, {HeldHeadRouter, {plug_opts, key, self()}}}
+      })
+
+    {listener, key}
+  end
+
+  # A `wait` long-poll the engine has answered, with its head held.
+  defp held_head_request(listener, engine) do
+    socket = CowboyFixture.connect_tls(listener)
+    :ok = :ssl.send(socket, plug_request("POST", "/v1.57/containers/c1/wait?condition=next-exit"))
+    backend = EngineFixture.accept(engine)
+    {_head, _body, ""} = EngineFixture.read_request(backend)
+    :ok = :gen_tcp.send(backend, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert_receive {:before_send, request}, 2_000
+    {socket, backend, request}
   end
 
   defp plug_request(method, path) do

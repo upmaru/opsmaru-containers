@@ -353,12 +353,13 @@ defmodule Opsmaru.Containers.Docker.Relays do
   Each exchange records `reason: :cancelled`, then each registered process
   gets the exit signal `{:shutdown, :cancelled}`. A raw relay exits at once;
   a Plug request's guard ends its request as described above and exits after
-  it, within about a second. A process still alive after half of `timeout`
-  (milliseconds, default 5,000) is killed; a guard is killed together with
-  its request, so a short `timeout` never leaves a request running. A killed
-  Plug.Cowboy request may end its response cleanly. Returns `{:ok, count}`
-  with the number of relays ended, or `{:error, :timeout}` if a relay or
-  request is still alive at the end of `timeout`.
+  it, within about 1.5 seconds. A raw relay still alive after half of
+  `timeout` (milliseconds, default 5,000) is killed. A guard is never killed
+  from here, nor the request process it saved, which after a release may be
+  serving a later request: the guard alone ends its request, and keeps
+  doing so after `cancel/3` returns. Returns `{:ok, count}` with the number
+  of relays and requests ended, or `{:error, :timeout}` if one is still
+  alive at the end of `timeout`.
 
   Raises `ArgumentError` if `registry` is not running.
   """
@@ -370,20 +371,24 @@ defmodule Opsmaru.Containers.Docker.Relays do
 
     relays =
       for {pid, value} <- entries do
-        {exchange, owner} = entry(value)
+        {exchange, kind} = entry(value)
         Exchange.interrupt(exchange, :cancelled)
         monitor = Process.monitor(pid)
         Process.exit(pid, @exit)
-        {monitor, pid, owner}
+        {monitor, pid, kind}
       end
 
-    # Only a relay that traps exits, or a guard still ending its request,
-    # outlives the signal. A guard is killed with its request: killing the
-    # guard alone would leave the request running unregistered.
+    # Only a relay that traps exits outlives the signal, and it is killed. A
+    # guard is never killed, and neither is the request process it saved:
+    # after a release that process may already serve a later request. The
+    # guard ends its own request within about 1.5 s and never lets the
+    # request go while doing so, so a guard still alive here is reported as
+    # a timeout, not forced.
     stragglers = await(relays, started + div(timeout, 2))
-    killed = Enum.flat_map(stragglers, &kill/1)
 
-    case await(killed, started + timeout) do
+    for {_, pid, :relay} <- stragglers, do: Process.exit(pid, :kill)
+
+    case await(stragglers, started + timeout) do
       [] ->
         {:ok, length(relays)}
 
@@ -393,29 +398,19 @@ defmodule Opsmaru.Containers.Docker.Relays do
     end
   end
 
-  defp entry({:plug, exchange, owner}), do: {exchange, owner}
-  defp entry(exchange), do: {exchange, nil}
+  defp entry({:plug, exchange, _owner}), do: {exchange, :guard}
+  defp entry(exchange), do: {exchange, :relay}
 
-  defp kill({monitor, pid, nil}) do
-    Process.exit(pid, :kill)
-    [{monitor, pid, nil}]
-  end
-
-  defp kill({monitor, pid, owner}) do
-    owner_monitor = Process.monitor(owner)
-    Process.exit(pid, :kill)
-    Process.exit(owner, :kill)
-    [{monitor, pid, nil}, {owner_monitor, owner, nil}]
-  end
-
-  defp await([], _deadline), do: []
-
-  defp await([{monitor, _, _} | rest] = relays, deadline) do
-    receive do
-      {:DOWN, ^monitor, :process, _, _} -> await(rest, deadline)
-    after
-      max(deadline - now(), 0) -> relays
-    end
+  # The entries still alive at `deadline`. Each one is checked: a later
+  # entry may have exited while an earlier one was awaited.
+  defp await(relays, deadline) do
+    Enum.reject(relays, fn {monitor, _, _} ->
+      receive do
+        {:DOWN, ^monitor, :process, _, _} -> true
+      after
+        max(deadline - now(), 0) -> false
+      end
+    end)
   end
 
   defp now, do: System.monotonic_time(:millisecond)

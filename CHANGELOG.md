@@ -25,8 +25,10 @@
   started response ends without its terminating chunk; a request that has
   not answered gets a 403 first, and one whose head is already on its way
   sends that head before closing, never a 101. Other adapters get the exit
-  signal. A request still running at half the cancel timeout is killed with
-  its guard. If the registry stops, its Plug requests end with
+  signal. A guard ends its own request within about 1.5 s, also after a
+  short cancel timeout has returned `{:error, :timeout}`; `cancel` never
+  kills a request process itself, so a reused process serving a later
+  request is safe. If the registry stops, its Plug requests end with
   `reason: :not_ready`. A relay that cannot register is refused with a 503
   before any dial.
 

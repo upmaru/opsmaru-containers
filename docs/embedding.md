@@ -212,10 +212,12 @@ ends everything registered under that key and waits for each to exit:
   `{:shutdown, :cancelled}`; how its connection ends is up to the adapter;
 - each exchange's stop event reports `reason: :cancelled`.
 
-`cancel` kills whatever is still running after half its timeout. A Plug
-request's guard is killed together with the request, so even a very short
-timeout leaves nothing running; a killed Plug.Cowboy request may end its
-response cleanly instead of truncated.
+`cancel` kills a raw relay still running after half its timeout. It never
+kills a Plug request's guard, nor the request process the guard saved: on an
+adapter that reuses request processes, that process may already be serving
+a later request. The guard ends its own request within about 1.5 seconds,
+and carries on after `cancel` returns, so a timeout shorter than that
+returns `{:error, :timeout}` while the request is still ending.
 
 On TLS, OTP `:ssl` and teals end a cancelled connection with `close_notify`,
 so a client reads a clean end of a raw stream. `docker exec` then takes its
