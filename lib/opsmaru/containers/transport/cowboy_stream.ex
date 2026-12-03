@@ -1,21 +1,41 @@
 if Code.ensure_loaded?(:cowboy_req) do
   defmodule Opsmaru.Containers.Transport.CowboyStream do
     @moduledoc false
-    # Adapts a Cowboy `{transport, socket}` pair (`ranch_tcp` or `ranch_ssl`)
-    # to `Transport.Stream` for the relay after `CowboyTunnel.takeover/7`.
+    # Adapts a Cowboy `{transport, socket}` pair (`ranch_tcp`, `ranch_ssl` or
+    # `Teals.Ranch`) to `Transport.Stream` for the relay after
+    # `CowboyTunnel.takeover/7`.
     #
     # One reader process owns the socket and reads in `active: :once` mode,
     # armed only while a `recv/3` waits, so a slow backend applies
     # backpressure to the client. Active mode is required: OTP surfaces a
     # TLS peer's `close_notify` only as `{:ssl_closed, _}` (a passive recv
-    # never reports it), and the transport's closed message is reported as
-    # `:eof`. Over TLS, OTP then ends the session: later writes are never
-    # delivered, and OTP may still accept some of them. The reader therefore
-    # flags a TLS peer close before it reports EOF, and `send/3` refuses to
-    # write after it, so the relay reports `:caller_closed` rather than
-    # counting bytes the client will never see (design decision 4). Over TCP the
-    # socket is switched to `exit_on_close: false`, so a client half-close
-    # keeps the write side open.
+    # never reports it). The reader takes its message tags from the
+    # transport's `messages/0`, so any Ranch transport works.
+    #
+    # The transport's closed message is reported as `:eof`. What it means
+    # for writing depends on the transport:
+    #
+    #   * `ranch_tcp`: the peer's FIN. The socket is switched to
+    #     `exit_on_close: false`, so a client half-close keeps the write side
+    #     open.
+    #   * `ranch_ssl`: OTP ended the session on the peer's `close_notify`.
+    #     Later writes are never delivered, and OTP may still accept some of
+    #     them.
+    #   * `Teals.Ranch`: both directions ended.
+    #
+    # For every transport but `ranch_tcp` the reader flags the peer as closed
+    # before it reports EOF, and `send/3` refuses to write after it, so the
+    # relay reports `:caller_closed` rather than counting bytes the client
+    # will never see (design decision 4 of add-cowboy-gateway-embedding). An
+    # unknown transport is treated like TLS: refusing is safe.
+    #
+    # teals reports a peer `close_notify` that leaves writing open as
+    # `{:teals_read_closed, socket}`, outside `messages/0`. That is read EOF
+    # without the flag, so engine output keeps flowing after the client's
+    # stdin EOF, as over TCP (design decision 1 of
+    # add-teals-frontend-and-relay-cancel). Only options `Teals.Ranch`
+    # accepts are set: `active`, `send_timeout`, `send_timeout_close`, and
+    # `exit_on_close`, which it ignores.
     #
     # `send/3`, `shutdown_write/2` and `close/1` run in the caller. Cowboy's
     # already-buffered bytes never come through `recv/3`: they travel to
@@ -24,6 +44,9 @@ if Code.ensure_loaded?(:cowboy_req) do
     @behaviour Opsmaru.Containers.Transport.Stream
 
     defstruct [:reader, :monitor, :transport, :socket, :peer_closed]
+
+    # teals' read EOF that keeps writing open; not part of `messages/0`.
+    @read_closed :teals_read_closed
 
     @doc false
     def start(transport, socket, owner, deadline) do
@@ -146,6 +169,8 @@ if Code.ensure_loaded?(:cowboy_req) do
       loop(%{
         transport: transport,
         socket: socket,
+        tags: tags(transport),
+        half_close: transport == :ranch_tcp,
         owner_monitor: owner_monitor,
         peer_closed: peer_closed,
         buffer: "",
@@ -156,7 +181,16 @@ if Code.ensure_loaded?(:cowboy_req) do
       })
     end
 
-    defp loop(state) do
+    # `{data, closed, error, passive}`. Ranch 2 transports return all four;
+    # an older three-tuple has no passive message.
+    defp tags(transport) do
+      case transport.messages() do
+        {data, closed, error, passive} -> {data, closed, error, passive}
+        {data, closed, error} -> {data, closed, error, nil}
+      end
+    end
+
+    defp loop(%{tags: {data_tag, closed_tag, error_tag, passive_tag}} = state) do
       receive do
         {:recv, from, ref, limit, deadline} ->
           loop(recv_request(state, {from, ref, limit, deadline}))
@@ -165,20 +199,25 @@ if Code.ensure_loaded?(:cowboy_req) do
           send(from, {ref, state.closed})
           loop(state)
 
-        {tag, _socket, data} when tag in [:ssl, :tcp] and is_binary(data) ->
+        {^data_tag, _socket, data} when is_binary(data) ->
           loop(deliver(%{state | armed: false, buffer: state.buffer <> data}))
 
-        {:ssl_closed, _socket} ->
+        {@read_closed, _socket} ->
+          # The peer ended writing and the socket can still send.
+          loop(deliver(%{state | armed: false, closed: true}))
+
+        {^closed_tag, _socket} ->
           # Flagged before EOF is reported, so no write ordered after it
-          # reaches OTP.
-          :atomics.put(state.peer_closed, 1, 1)
+          # reaches the transport.
+          if not state.half_close, do: :atomics.put(state.peer_closed, 1, 1)
           loop(deliver(%{state | armed: false, closed: true}))
 
-        {:tcp_closed, _socket} ->
-          loop(deliver(%{state | armed: false, closed: true}))
-
-        {tag, _socket, reason} when tag in [:ssl_error, :tcp_error] ->
+        {^error_tag, _socket, reason} ->
           loop(deliver(%{state | armed: false, error: reason}))
+
+        {^passive_tag, _socket} when passive_tag != nil ->
+          # Only `active: n` sends it; the reader arms with `:once`.
+          loop(state)
 
         {:DOWN, monitor, :process, _, _} when monitor == state.owner_monitor ->
           exit(:normal)

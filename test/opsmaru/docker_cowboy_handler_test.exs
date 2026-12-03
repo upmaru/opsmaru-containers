@@ -11,6 +11,7 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
   alias Opsmaru.Containers.TestSupport.{
     CowboyFixture,
     EngineFixture,
+    GoClient,
     TelemetryCapture,
     TLSFixture
   }
@@ -624,16 +625,16 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
     @tag :go
     test "TLS: engine EOF first sends close_notify and the client's later bytes still arrive",
          %{engine: engine} do
-      client = go_client!()
+      client = GoClient.build!()
       listener = tls_listener(engine)
-      port = go_run(client, listener, "engine-first")
+      port = GoClient.run(client, listener, "engine-first")
 
       {backend, _head, _body, rest} = accept_upgrade(engine, "")
       assert rest == ""
       :ok = :gen_tcp.send(backend, "all-output")
       :ok = :gen_tcp.shutdown(backend, :write)
 
-      lines = go_lines(port)
+      lines = GoClient.lines(port)
       assert lines["OUTPUT"] == "all-output"
       assert lines["READ"] == "ok"
       assert lines["WROTE"] == "ok"
@@ -647,9 +648,9 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
     @tag :go
     test "TLS: client close_notify first forwards EOF; a later failed write is :caller_closed",
          %{engine: engine} do
-      client = go_client!()
+      client = GoClient.build!()
       listener = tls_listener(engine)
-      port = go_run(client, listener, "client-first")
+      port = GoClient.run(client, listener, "client-first")
 
       {backend, _head, _body, rest} = accept_upgrade(engine, "")
       {input, :eof} = EngineFixture.read_to_eof(backend, rest)
@@ -660,7 +661,7 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
       :ok = :gen_tcp.send(backend, "output-after-client-eof")
       :ok = :gen_tcp.shutdown(backend, :write)
 
-      lines = go_lines(port)
+      lines = GoClient.lines(port)
       assert lines["WROTE"] == "ok"
       assert lines["CLOSEWRITE"] == "ok"
       refute lines["OUTPUT"] =~ "output-after-client-eof"
@@ -879,54 +880,6 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
     |> case do
       {conn, status, body, true} -> {conn, status, body}
       {conn, status, body, false} -> h2_response(conn, ref, status, body)
-    end
-  end
-
-  # --- Go TLS client --------------------------------------------------------
-
-  defp go_client! do
-    go = System.find_executable("go")
-    if is_nil(go), do: flunk("Go is required for the TLS half-close fixture (mise install)")
-
-    output = Path.join(System.tmp_dir!(), "occ-go-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(output)
-    on_exit(fn -> File.rm_rf(output) end)
-    binary = Path.join(output, "tls_hijack_client")
-    source = Path.expand("../support/go/tls_hijack_client.go", __DIR__)
-
-    {log, status} =
-      System.cmd(go, ["build", "-o", binary, source],
-        stderr_to_stdout: true,
-        env: [{"GOFLAGS", "-mod=mod"}, {"GO111MODULE", "off"}]
-      )
-
-    assert status == 0, log
-    binary
-  end
-
-  defp go_run(binary, listener, mode) do
-    Port.open({:spawn_executable, binary}, [
-      :binary,
-      :exit_status,
-      {:line, 65_536},
-      args: ["127.0.0.1:#{listener.port}", listener.identity.cafile, mode]
-    ])
-  end
-
-  defp go_lines(port, acc \\ %{}) do
-    receive do
-      {^port, {:data, {:eol, line}}} ->
-        [key, value] = String.split(line, " ", parts: 2)
-        {unquoted, _} = Code.eval_string(value)
-        go_lines(port, Map.put(acc, key, unquoted))
-
-      {^port, {:exit_status, 0}} ->
-        acc
-
-      {^port, {:exit_status, status}} ->
-        flunk("Go client exited #{status}: #{inspect(acc)}")
-    after
-      10_000 -> flunk("Go client timed out: #{inspect(acc)}")
     end
   end
 end

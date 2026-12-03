@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- `Docker.CowboyHandler` serves raw streams on `Teals.Ranch` listeners
+  (the `teals` package, a rustls TLS 1.3 Ranch transport).
+  `Transport.CowboyStream` now takes its socket message tags from the
+  transport's `messages/0` and handles teals' read EOF, so after the Docker
+  CLI's stdin `close_notify` the engine sees EOF and its later output still
+  reaches the client. On OTP `:ssl` that output is still lost. `:ssl` and
+  `:tcp` behaviour is unchanged. `teals` is a test-only dependency.
+- Add `Docker.Relays` and the handler option `:relay_registry`: a host
+  starts a `Registry` with duplicate keys, each raw relay registers under its
+  `host_peer` before the host policy runs, and `Relays.cancel/3` ends every
+  relay for a key. It closes the engine stream and the client connection,
+  answers a relay still in admission, the dial or the upstream handshake
+  with a 403 (after the engine accepted the upgrade, the 101 is sent and the
+  connection closes), and reports the new telemetry reason `:cancelled`.
+  The registry must take duplicate keys.
+- `Docker.Plug` takes the same `:relay_registry`, so `Relays.cancel/3` also
+  ends a peer's long Plug responses, such as `docker run`'s `wait`
+  long-poll, followed logs, events and streaming stats. Each request
+  registers under `conn.private[:opsmaru_containers_peer]` before the host
+  policy runs. On Plug.Cowboy over HTTP/1.1 the connection closes and a
+  started response ends without its terminating chunk; a request that has
+  not answered gets a 403 first, and one whose head is already on its way
+  sends that head before closing, never a 101. Other adapters get the exit
+  signal. A guard ends its own request within about 1.5 s, also after a
+  short cancel timeout has returned `{:error, :timeout}`; `cancel` never
+  kills a request process itself, so a reused process serving a later
+  request is safe. If the registry stops, its Plug requests end with
+  `reason: :not_ready`. A relay or request that cannot register is refused
+  with a 503 before any dial, and so is one without a peer key (`host_peer`
+  or `:opsmaru_containers_peer` unset) while a registry is configured.
+
 - `Docker.CowboyHandler` forwards repeated `X-Docker-Expose-Session-Grpc-Method`
   request headers as separate headers. Cowboy joins repeated headers into one
   value, which hid every BuildKit session method from dockerd, so
