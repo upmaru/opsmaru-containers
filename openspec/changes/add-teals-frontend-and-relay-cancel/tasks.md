@@ -30,12 +30,26 @@ Evidence classes stay distinct. Fixture tests run the handler on real loopback l
 
   - Verified on 2026-12-03 by `test/opsmaru/docker_cowboy_teals_test.exs` ("relay cancellation"), including a relay that traps exits, which `cancel/3` kills after half its timeout.
 
-## 3. Documentation and checks
+## 3. Plug request cancellation
 
-- [x] 3.1 Document the teals listener, the relay registry and its ordering guarantee, and `:cancelled` in `docs/embedding.md` and the module docs. Add the change to the `Unreleased` section of `CHANGELOG.md`.
-- [x] 3.2 Run `mise run check` and `openspec validate --all --strict --no-interactive`.
+- [x] 3.1 Add `:relay_registry` to `Docker.Plug.init/1`, the guard (registration before admission, the responding handshake, synchronous release), the 503 refusal when registration fails, and `Docker.CowboyCloser` (design decision 4).
+- [x] 3.2 Verify on Plug.Cowboy behind `Docker.CowboyHandler`:
+  - cancelling a peer ends its `wait` long-poll on OTP `:ssl` and its followed logs on teals, together with a raw exec relay, within 5 s: each connection closes without a terminating chunk, every backend sees EOF, and every exchange stops with `reason: :cancelled`;
+  - another peer's followed logs keep streaming and end normally;
+  - a Plug request cancelled during admission answers 403 and closes, with no dial;
+  - a missing registry answers 503 with no admission;
+  - a finished request leaves no registration.
+- [x] 3.3 Verify that a Plug request on a non-Cowboy adapter ends with the exit signal.
 
-  - `mise run check` passed on 2026-12-03: format, compile, strict Credo, 158 tests, the reference check, strict OpenSpec validation and `check:bridge`. `mise run check:consumer` passed as well.
-- [x] 3.3 Record the evidence classes this change adds, and that the change sits on `develop` with the repeated-header fix (upmaru/opsmaru-containers#10). Do not release.
+  - Verified on 2026-12-03 by `test/opsmaru/docker_cowboy_teals_test.exs` ("Plug request cancellation"): Plug.Cowboy behind `Docker.CowboyHandler` on OTP `:ssl` and `Teals.Ranch`, and `Plug.Test` for the exit-signal path, including one process serving a finished request and then a cancelled one. With the guard forced to the exit-signal path on Cowboy, the wait/logs test and the admission test fail: Cowboy then ends the `wait` response with its terminating chunk and answers 500 during admission.
+  - A Go `crypto/tls` client reads a cancelled raw relay as a clean EOF on both OTP `:ssl` and teals (test "a Go client reads a cancelled raw relay as a clean EOF"). The pinned Docker CLI v29.10.0 (`cli/command/container/exec.go`) then takes `docker exec`'s exit code from `ExecInspect`, so a cancelled exec exits 0 unless the host's policy refuses that call. Neither OTP `:ssl` nor teals 0.1.0 offers an abortive close that would surface as a read error, so the library cannot change this; the documentation tells hosts to update their policy before cancelling.
 
-  - Recorded on 2026-12-03. This change adds fixture evidence only: loopback OTP `:ssl`, TCP and `Teals.Ranch` listeners with a scripted engine, OTP and Go `crypto/tls` clients. It adds no real-engine, real-Incus or Macus evidence, and no ledger entry changed. The branch starts from `develop` at the merge of #10. No release, tag or publish was made.
+## 4. Documentation and checks
+
+- [x] 4.1 Document the teals listener, the relay registry for raw relays and Plug requests and its ordering guarantee, and `:cancelled` in `docs/embedding.md` and the module docs. Add the change to the `Unreleased` section of `CHANGELOG.md`.
+- [x] 4.2 Run `mise run check` and `openspec validate --all --strict --no-interactive`.
+
+  - `mise run check` passed on 2026-12-03: format, compile, strict Credo, the full suite, the reference check, strict OpenSpec validation and `check:bridge`. `mise run check:consumer` passed as well.
+- [x] 4.3 Record the evidence classes this change adds, and that the change sits on `develop` with the repeated-header fix (upmaru/opsmaru-containers#10). Do not release.
+
+  - Recorded on 2026-12-03. This change adds fixture evidence only: loopback OTP `:ssl`, TCP and `Teals.Ranch` listeners with a scripted engine, OTP and Go `crypto/tls` clients. It adds no real-engine, real-Incus or Macus evidence, and no ledger entry changed. Macus reported a real-Incus rerun of commit `c00cffe` (teals and raw relay cancel) on 2026-12-03: that is Macus-owned evidence for that commit, not for the Plug cancellation added afterwards. The branch starts from `develop` at the merge of #10. No release, tag or publish was made.

@@ -8,7 +8,10 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
 
   import Opsmaru.Containers.TestSupport.TelemetryCapture, only: [assert_exchange: 0]
 
+  alias Opsmaru.Containers.Docker.Plug, as: DockerPlug
   alias Opsmaru.Containers.Docker.Relays
+  alias Plug.Conn
+  alias Plug.Test, as: PlugTest
 
   alias Opsmaru.Containers.TestSupport.{
     CowboyFixture,
@@ -37,6 +40,22 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
 
     @impl Opsmaru.Containers.Host
     def authorize(_context, _request), do: :allow
+  end
+
+  defmodule PeerRouter do
+    @moduledoc false
+    # The host's Plug pipeline: it sets the peer, as Macus sets its trust
+    # record, and serves Docker HTTP.
+    def init(opts), do: opts
+
+    alias Opsmaru.Containers.Docker.Plug, as: DockerPlug
+    alias Plug.Conn
+
+    def call(conn, {plug_opts, peer}) do
+      conn
+      |> Conn.put_private(:opsmaru_containers_peer, peer)
+      |> DockerPlug.call(plug_opts)
+    end
   end
 
   defmodule SlowPeerHost do
@@ -327,6 +346,33 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       assert Registry.count(registry) == 0
     end
 
+    @tag :go
+    test "a Go client reads a cancelled raw relay as a clean EOF on :ssl and teals",
+         %{engine: engine} do
+      # What the Docker CLI's output copy sees: a clean end, after which
+      # `docker exec` takes its exit code from ExecInspect. Neither OTP :ssl
+      # nor teals 0.1.0 offers an abortive close that would surface as a read
+      # error instead.
+      registry = registry()
+      context = EngineFixture.context(engine)
+      client = GoClient.build!()
+
+      for start <- [&CowboyFixture.start_tls/1, &CowboyFixture.start_teals/1] do
+        listener = start.(peer_opts(context, :go, relay_registry: registry))
+        port = GoClient.run(client, listener, "hold")
+        {backend, _head, _body, _rest} = accept_upgrade(engine, "")
+        :ok = :gen_tcp.send(backend, "partial-output")
+        eventually(fn -> Relays.list(registry, {context, self(), :go}) != [] end)
+        Process.sleep(100)
+
+        assert {:ok, 1} = Relays.cancel(registry, {context, self(), :go})
+        lines = GoClient.lines(port)
+        assert lines["OUTPUT"] == "partial-output"
+        assert lines["READ"] == "ok"
+        assert [{_, %{reason: :cancelled}}] = stops(1, [])
+      end
+    end
+
     test "a relay cancelled during admission answers 403 and never dials", %{engine: engine} do
       registry = registry()
 
@@ -443,6 +489,218 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
 
     test "cancelling a key with no relays is a no-op" do
       assert {:ok, 0} = Relays.cancel(registry(), :nobody)
+    end
+  end
+
+  describe "Plug request cancellation" do
+    test "cancelling a peer ends its wait long-poll, followed logs and raw relay; other peers keep streaming",
+         %{engine: engine} do
+      registry = registry()
+      context = EngineFixture.context(engine)
+
+      ssl = CowboyFixture.start_tls(plug_handler_opts(context, :revoked, registry))
+      teals = CowboyFixture.start_teals(plug_handler_opts(context, :revoked, registry))
+      other = CowboyFixture.start_teals(plug_handler_opts(context, :kept, registry))
+      revoked = {context, self(), :revoked}
+
+      # docker run's wait long-poll, on OTP :ssl: the head, then nothing.
+      {wait_socket, wait_backend, ""} =
+        open_chunked(ssl, engine, "POST", "/v1.57/containers/c1/wait?condition=next-exit")
+
+      # Followed logs on teals, mid-stream.
+      {logs_socket, logs_backend, logs_rest} =
+        open_chunked(teals, engine, "GET", "/v1.57/containers/c1/logs?follow=1&stdout=1")
+
+      :ok = :gen_tcp.send(logs_backend, "6\r\nline1\n\r\n")
+
+      assert {"6\r\nline1\n\r\n", ""} =
+               CowboyFixture.recv_exactly(:ssl, logs_socket, logs_rest, 11)
+
+      # A raw exec relay for the same peer, and followed logs for another.
+      {exec_socket, exec_backend, _relay} = open_stream(teals, engine)
+
+      {kept_socket, kept_backend, ""} =
+        open_chunked(other, engine, "GET", "/v1.57/containers/c2/logs?follow=1&stdout=1")
+
+      assert length(Relays.list(registry, revoked)) == 3
+
+      started = System.monotonic_time(:millisecond)
+      assert {:ok, 3} = Relays.cancel(registry, revoked)
+
+      # Each response ends without its terminating chunk, so a client reads
+      # it as truncated, and each connection closes.
+      assert {"", :closed} = read_until_closed(wait_socket)
+      assert {"", :closed} = read_until_closed(logs_socket)
+      assert {:error, :closed} = :ssl.recv(exec_socket, 0, 5_000)
+
+      for backend <- [wait_backend, logs_backend, exec_backend] do
+        assert {"", :eof} = EngineFixture.read_to_eof(backend, "", 5_000)
+      end
+
+      assert System.monotonic_time(:millisecond) - started < 5_000
+
+      stopped = stops(3, [])
+      assert Enum.all?(stopped, fn {_, meta} -> meta.reason == :cancelled end)
+      assert Enum.sort(Enum.map(stopped, fn {_, meta} -> meta.status end)) == [101, 200, 200]
+
+      for {measurements, %{status: 200, route: route}} <- stopped,
+          route == "/containers/{name:.*}/logs",
+          do: assert(measurements.response_bytes == 6)
+
+      assert Relays.list(registry, revoked) == []
+
+      # The other peer's logs still flow and end normally.
+      :ok = :gen_tcp.send(kept_backend, "4\r\nmore\r\n0\r\n\r\n")
+
+      assert {"4\r\nmore\r\n0\r\n\r\n", ""} =
+               CowboyFixture.recv_exactly(:ssl, kept_socket, "", 14)
+
+      assert [{_, %{status: 200, outcome: :ok, reason: nil}}] = stops(1, [])
+      eventually(fn -> Registry.count(registry) == 0 end)
+      :ssl.close(kept_socket)
+    end
+
+    test "a Plug request cancelled during admission answers 403 and closes", %{engine: engine} do
+      registry = registry()
+      context = EngineFixture.context(engine)
+
+      listener =
+        CowboyFixture.start_tls(plug_handler_opts(context, :slow, registry, SlowPeerHost))
+
+      key = {context, self(), :slow}
+      socket = CowboyFixture.connect_tls(listener)
+      :ok = :ssl.send(socket, plug_request("GET", "/v1.57/containers/json"))
+
+      # Host callbacks run in their own process, spawned by the request.
+      assert_receive {:opening, callback}, 2_000
+      {:parent, request} = Process.info(callback, :parent)
+      [guard] = Relays.list(registry, key)
+      assert guard != request
+
+      assert {:ok, 1} = Relays.cancel(registry, key)
+
+      {status, head, body} = CowboyFixture.recv_response(:ssl, socket)
+      assert status == 403
+      assert head =~ ~r/\r\nconnection: close/i
+      assert Jason.decode!(body) == %{"message" => "Docker request cancelled by the host"}
+      assert {:error, :closed} = :ssl.recv(socket, 0, 5_000)
+      refute Process.alive?(request)
+
+      {_, meta} = assert_exchange().stop
+      assert %{status: 403, outcome: :not_sent, reason: :cancelled} = meta
+      refute_receive {:dialed, _}, 1_200
+    end
+
+    test "a registry that is not running refuses Plug requests with 503 before admission",
+         %{engine: engine} do
+      context = EngineFixture.context(engine)
+      opts = plug_handler_opts(context, :any, :opsmaru_containers_no_such_registry)
+      listener = CowboyFixture.start_teals(opts)
+      socket = CowboyFixture.connect_tls(listener)
+      :ok = :ssl.send(socket, plug_request("GET", "/v1.57/containers/json"))
+
+      {status, _head, body} = CowboyFixture.recv_response(:ssl, socket)
+      assert status == 503
+      assert Jason.decode!(body) == %{"message" => "Docker relay registry is not available"}
+
+      {_, meta} = assert_exchange().stop
+      assert %{status: 503, outcome: :not_sent, reason: :not_ready} = meta
+      refute_receive :context_called, 100
+      refute_receive {:dialed, _}, 200
+      :ssl.close(socket)
+    end
+
+    test "off Cowboy, a finished request is released and a running one gets the exit signal",
+         %{engine: engine} do
+      registry = registry()
+      context = EngineFixture.context(engine)
+      key = {context, self(), :test_adapter}
+      plug_opts = DockerPlug.init(host: PeerHost, relay_registry: registry)
+      test = self()
+
+      # One process serves two requests in turn, as some adapters do.
+      worker =
+        spawn(fn ->
+          for path <- ["/v1.57/containers/json", "/v1.57/containers/c1/logs?follow=1"] do
+            conn =
+              "GET"
+              |> PlugTest.conn(path)
+              |> Conn.put_private(:opsmaru_containers_peer, key)
+              |> DockerPlug.call(plug_opts)
+
+            send(test, {:served, conn.status})
+          end
+        end)
+
+      monitor = Process.monitor(worker)
+
+      backend = EngineFixture.accept(engine)
+      {_head, _body, ""} = EngineFixture.read_request(backend)
+      :ok = :gen_tcp.send(backend, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+      assert_receive {:served, 200}, 2_000
+
+      # The second request is registered, the first one no longer.
+      logs = EngineFixture.accept(engine)
+      {_head, _body, ""} = EngineFixture.read_request(logs)
+      [guard] = Relays.list(registry, key)
+      :ok = :gen_tcp.send(logs, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+      assert Process.alive?(worker)
+
+      assert {:ok, 1} = Relays.cancel(registry, key)
+      assert_receive {:DOWN, ^monitor, :process, ^worker, {:shutdown, :cancelled}}, 2_000
+      refute Process.alive?(guard)
+      assert {"", :eof} = EngineFixture.read_to_eof(logs)
+      refute_received {:served, _}
+
+      stopped = stops(2, [])
+      assert [nil, :cancelled] == Enum.map(Enum.reverse(stopped), fn {_, m} -> m.reason end)
+    end
+  end
+
+  # Handler options for a listener whose fallback is `Docker.Plug` behind
+  # the peer-setting router, both in `registry`.
+  defp plug_handler_opts(context, peer, registry, host \\ PeerHost) do
+    key = {context, self(), peer}
+    plug_opts = DockerPlug.init(host: host, relay_registry: registry)
+
+    %{
+      host: host,
+      host_peer: key,
+      relay_registry: registry,
+      fallback: {Plug.Cowboy.Handler, {PeerRouter, {plug_opts, key}}}
+    }
+  end
+
+  defp plug_request(method, path) do
+    body = if method == "POST", do: "Content-Length: 0\r\n", else: ""
+    "#{method} #{path} HTTP/1.1\r\nHost: docker\r\n#{body}\r\n"
+  end
+
+  # A Plug request the engine answers with a chunked head and no body yet.
+  defp open_chunked(listener, engine, method, path) do
+    socket = CowboyFixture.connect_tls(listener)
+    :ok = :ssl.send(socket, plug_request(method, path))
+    backend = EngineFixture.accept(engine)
+    {head, _body, ""} = EngineFixture.read_request(backend)
+    assert head =~ "#{method} #{path} HTTP/1.1"
+
+    :ok =
+      :gen_tcp.send(
+        backend,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+      )
+
+    {client_head, rest} = CowboyFixture.recv_head(:ssl, socket)
+    assert client_head =~ "HTTP/1.1 200 OK"
+    assert client_head =~ ~r/\r\ntransfer-encoding: chunked/i
+    {socket, backend, rest}
+  end
+
+  defp read_until_closed(socket, acc \\ "") do
+    case :ssl.recv(socket, 0, 5_000) do
+      {:ok, bytes} -> read_until_closed(socket, acc <> bytes)
+      {:error, :closed} -> {acc, :closed}
+      {:error, reason} -> {acc, reason}
     end
   end
 

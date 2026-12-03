@@ -10,6 +10,8 @@
 //	MODE no-stdin: CloseWrite straight after the response head, then read to
 //	EOF, as the Docker CLI does for exec and run without -i.
 //	MODE big-stdin: send 1 MiB of byte i%251, CloseWrite, then read to EOF.
+//	MODE hold: keep stdin open and read to EOF or error, as the Docker CLI's
+//	output copy does while a command runs.
 //
 // Every observation is printed as one line on stdout: HEAD, OUTPUT, READ,
 // WROTE, CLOSEWRITE, each with a Go-quoted value.
@@ -114,6 +116,10 @@ func run(addr, cafile, mode string) error {
 		fmt.Println("WROTE", strconv.Quote(errorText(err)))
 		err = conn.CloseWrite()
 		fmt.Println("CLOSEWRITE", strconv.Quote(errorText(err)))
+		output, err := io.ReadAll(reader)
+		fmt.Println("OUTPUT", strconv.Quote(string(output)))
+		fmt.Println("READ", strconv.Quote(errorText(err)))
+	case "hold":
 		output, err := io.ReadAll(reader)
 		fmt.Println("OUTPUT", strconv.Quote(string(output)))
 		fmt.Println("READ", strconv.Quote(errorText(err)))

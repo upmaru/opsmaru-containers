@@ -9,10 +9,21 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     Set `conn.private[:opsmaru_containers_client]` to a separate host process
     that exits on client disconnect to cancel pending engine I/O.
+
+    The optional `:relay_registry` names a host-started `Registry` with
+    duplicate keys, the same one given to `Docker.CowboyHandler`. Each
+    request then registers under `conn.private[:opsmaru_containers_peer]`
+    before the host policy runs, so `Opsmaru.Containers.Docker.Relays.cancel/3`
+    can end it: on Plug.Cowboy over HTTP/1.1 the connection closes, a
+    response already started ends without its terminating chunk, and a
+    request that has not answered yet gets a Docker-shaped 403 first. On
+    other adapters the request process gets the exit signal
+    `{:shutdown, :cancelled}`. A request that cannot register is refused with
+    a Docker-shaped 503 before admission.
     """
 
     @behaviour Plug
-    alias Opsmaru.Containers.Docker.{Admission, BindPolicy, Exchange, HTTP}
+    alias Opsmaru.Containers.Docker.{Admission, BindPolicy, Exchange, HTTP, Relays}
     alias Opsmaru.Containers.Transport
     alias Opsmaru.Containers.Transport.Stream
 
@@ -20,14 +31,23 @@ if Code.ensure_loaded?(Plug.Conn) do
     @max_checked_body 1_048_576
     @guarded_paths ["/containers/create", "/volumes/create", "/exec/{name:.*}/start"]
     @exchange_key {__MODULE__, :exchange}
+    @guard_key {__MODULE__, :guard}
 
     @impl Plug
     def init(options) do
       %{
         host: Keyword.fetch!(options, :host),
         admission: timeout(options, :admission_timeout, 1_000),
-        stream: timeout(options, :stream_timeout, 300_000)
+        stream: timeout(options, :stream_timeout, 300_000),
+        registry: registry(options)
       }
+    end
+
+    defp registry(options) do
+      case Keyword.get(options, :relay_registry) do
+        registry when is_atom(registry) -> registry
+        _ -> raise ArgumentError, "invalid Docker relay_registry"
+      end
     end
 
     @impl Plug
@@ -43,7 +63,13 @@ if Code.ensure_loaded?(Plug.Conn) do
       Process.put(@exchange_key, exchange)
 
       try do
-        serve(conn, options)
+        case guard(conn, options, exchange) do
+          :ok ->
+            serve(conn, options)
+
+          :error ->
+            error(conn, 503, "Docker relay registry is not available", :not_ready)
+        end
       catch
         kind, reason ->
           # A crash that no path classified ends the exchange without
@@ -52,9 +78,64 @@ if Code.ensure_loaded?(Plug.Conn) do
           interrupt_current_exchange(:killed)
           :erlang.raise(kind, reason, __STACKTRACE__)
       after
+        release_guard()
         exchange = Process.get(@exchange_key)
         Process.delete(@exchange_key)
         Exchange.finish(exchange)
+      end
+    end
+
+    # Registered before admission, so a host that updates its policy and
+    # then cancels a peer misses no request (design decision 4 of
+    # add-teals-frontend-and-relay-cancel).
+    defp guard(_conn, %{registry: nil}, _exchange), do: :ok
+
+    defp guard(conn, options, exchange) do
+      key = conn.private[:opsmaru_containers_peer]
+
+      case Relays.guard(options.registry, key, exchange, close_mode(conn)) do
+        {:ok, guard} ->
+          Process.put(@guard_key, {:waiting, guard})
+          :ok
+
+        :error ->
+          :error
+      end
+    end
+
+    # Plug.Cowboy over HTTP/1.1 closes through Cowboy's switch_protocol;
+    # anything else gets the exit signal.
+    defp close_mode(%Plug.Conn{
+           adapter: {Plug.Cowboy.Conn, %{pid: pid, streamid: stream_id, version: :"HTTP/1.1"}}
+         })
+         when is_pid(pid),
+         do: {:cowboy, pid, stream_id}
+
+    defp close_mode(_conn), do: :kill
+
+    defp responding do
+      case Process.get(@guard_key) do
+        {:waiting, guard} ->
+          Relays.responding(guard)
+          Process.put(@guard_key, {:responding, guard})
+
+        _ ->
+          :ok
+      end
+    end
+
+    # Every response head is committed here, after the guard knows the
+    # request is responding, so a cancel either answers 403 itself or leaves
+    # the committed status in place.
+    defp commit(status, reason \\ nil) do
+      responding()
+      Exchange.commit(current_exchange(), status, reason)
+    end
+
+    defp release_guard do
+      case Process.delete(@guard_key) do
+        {_, guard} -> Relays.release(guard)
+        nil -> :ok
       end
     end
 
@@ -402,7 +483,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
       cond do
         response.mode in [:complete, {:length, 0}] ->
-          Exchange.commit(current_exchange(), response.status)
+          commit(response.status)
 
           conn = response_headers(conn, response, admission, true)
           write_response(fn -> Plug.Conn.send_resp(conn, response.status, "") end)
@@ -411,7 +492,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           respond_version(conn, response, admission, monitor)
 
         true ->
-          Exchange.commit(current_exchange(), response.status)
+          commit(response.status)
 
           conn = response_headers(conn, response, admission, false)
 
@@ -432,7 +513,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           |> Map.merge(%{"ApiVersion" => admission.maximum, "MinAPIVersion" => admission.minimum})
           |> Jason.encode!()
 
-        Exchange.commit(current_exchange(), 200)
+        commit(200)
         Exchange.response_bytes(current_exchange(), byte_size(body))
         conn = response_headers(conn, response, admission, false)
         write_response(fn -> Plug.Conn.send_resp(conn, 200, body) end)
@@ -484,7 +565,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp error(conn, status, message, reason) do
       body = Jason.encode!(%{message: message})
-      Exchange.commit(current_exchange(), status, reason)
+      commit(status, reason)
       Exchange.response_bytes(current_exchange(), byte_size(body))
 
       conn = Plug.Conn.put_resp_content_type(conn, "application/json")

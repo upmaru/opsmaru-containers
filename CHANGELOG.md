@@ -16,7 +16,14 @@
   answers a relay still in admission, the dial or the upstream handshake
   with a 403 (after the engine accepted the upgrade, the 101 is sent and the
   connection closes), and reports the new telemetry reason `:cancelled`.
-  The registry must take duplicate keys. A relay that cannot register is refused with a 503
+  The registry must take duplicate keys.
+- `Docker.Plug` takes the same `:relay_registry`, so `Relays.cancel/3` also
+  ends a peer's long Plug responses, such as `docker run`'s `wait`
+  long-poll, followed logs, events and streaming stats. Each request
+  registers under `conn.private[:opsmaru_containers_peer]` before the host
+  policy runs. On Plug.Cowboy over HTTP/1.1 the connection closes and a
+  started response ends without its terminating chunk; a request that has
+  not answered gets a 403 first. Other adapters get the exit signal. A relay that cannot register is refused with a 503
   before any dial.
 
 - `Docker.CowboyHandler` forwards repeated `X-Docker-Expose-Session-Grpc-Method`

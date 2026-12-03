@@ -163,45 +163,69 @@ handlers, so `:cowboy_req.cert/1` reports the client certificate:
 The library does not depend on teals. It only handles the messages of the
 transport Cowboy hands it.
 
-### End relays for a peer
+### End a peer's Docker streams
 
 After the handoff a relay runs in a process the handler spawned. Ending the
-Cowboy request process does not end it. To end relays, for example when
-the host revokes a client certificate, start a `Registry` with duplicate
-keys in the host's supervision tree and pass its name as `:relay_registry`:
+Cowboy request process does not end it. Long Plug responses, such as
+`docker run`'s `POST /containers/{id}/wait`, followed logs, events and
+streaming stats, run in the adapter's request process, and on Cowboy ending
+that process finishes the response cleanly and keeps the connection. To end
+every Docker stream of a peer, for example when the host revokes a client
+certificate, start a `Registry` with duplicate keys in the host's
+supervision tree and pass its name as `:relay_registry` to both the handler
+and the Plug:
 
 ```elixir
 children = [{Registry, keys: :duplicate, name: MyApp.DockerRelays}, ...]
 
-# handler options
+# Docker.CowboyHandler options
 [host: MyApp.DockerHost, fallback: fallback, relay_registry: MyApp.DockerRelays,
  host_peer: fingerprint]
+
+# in the router, after setting conn.private[:opsmaru_containers_peer] to the same term
+plug Opsmaru.Containers.Docker.Plug, host: MyApp.DockerHost, relay_registry: MyApp.DockerRelays
 ```
 
-Each raw relay registers under the request's `host_peer` before the host
-policy runs for that request. A host that wraps the handler can pass a
-per-request `host_peer`, such as the client certificate's fingerprint.
-`Opsmaru.Containers.Docker.Relays.cancel(MyApp.DockerRelays, host_peer)`
-then ends every relay registered under that key and waits for each to exit:
+Each raw relay registers under the handler's `host_peer`, and each Plug
+request under `conn.private[:opsmaru_containers_peer]`, before the host
+policy runs for that request. Use the same term for both, such as the client
+certificate's fingerprint; a host that wraps the handler can pass a
+per-request `host_peer`. A Plug request is unregistered when it ends.
+`Opsmaru.Containers.Docker.Relays.cancel(MyApp.DockerRelays, peer)` then
+ends everything registered under that key and waits for each to exit:
 
-- a relay that is still in admission, the dial or the upstream handshake is
+- a raw relay still in admission, the dial or the upstream handshake is
   answered with a Docker-shaped 403 and never retried;
-- once the engine has accepted the upgrade, its 101 is committed: a relay
+- once the engine has accepted a raw upgrade, its 101 is committed: a relay
   cancelled after that, even before Cowboy writes the 101, sends the 101
   and then closes the connection with no stream bytes;
-- a relay that is streaming closes its engine stream and its client
-  connection at once, without a graceful EOF;
+- a raw relay that is streaming closes its engine stream and its client
+  connection at once;
+- a Plug request on Plug.Cowboy over HTTP/1.1 closes its engine stream and
+  its client connection. A response already started ends without its
+  terminating chunk, so the client reads it as truncated, never complete. A
+  request that has not answered yet gets a Docker-shaped 403 with
+  `connection: close` first;
+- a Plug request on another adapter, or on HTTP/2, gets the exit signal
+  `{:shutdown, :cancelled}`; how its connection ends is up to the adapter;
 - each exchange's stop event reports `reason: :cancelled`.
 
-Update the host policy before calling `cancel`: a relay that registers after
-`cancel` read the registry runs the host policy afterwards, so the updated
-policy refuses it. If a relay cannot register, because the registry is not
-running, the request is refused with a Docker-shaped 503 before any dial.
-The registry must take duplicate keys. The library cannot tell a unique-key
-registry apart: with one, the first relay for a key registers and works, and
-only a second concurrent relay for the same key is refused with a 503. The library starts no process for the registry, and
-without `:relay_registry` nothing registers. `Relays.list/2` returns the
-relays registered under a key.
+On TLS, OTP `:ssl` and teals end a cancelled connection with `close_notify`,
+so a client reads a clean end of a raw stream. `docker exec` then takes its
+exit code from `ExecInspect`, which is 0 while the command still runs. Update
+the host policy before calling `cancel`: that call is then refused and the
+CLI exits non-zero, and a relay or request that registers after `cancel`
+read the registry runs the host policy afterwards, so the updated policy
+refuses it.
+
+If a relay or Plug request cannot register, because the registry is not
+running, it is refused with a Docker-shaped 503 before admission. The
+registry must take duplicate keys. The library cannot tell a unique-key
+registry apart: with one, the first registration for a key works, and only
+a second concurrent one for the same key is refused with a 503. The library
+starts no process for the registry; a Plug request's registration is a small
+guard process spawned for that request. Without `:relay_registry` nothing
+registers. `Relays.list/2` returns what is registered under a key.
 
 ## Reach dockerd through Incus exec
 
@@ -326,7 +350,7 @@ interrupted mutation reports `:uncertain` or `:sent` and is never retried.
 | `:deadline` | a stream deadline passed |
 | `:handoff_timeout` | Cowboy did not take over the connection in time |
 | `:killed` | the owning process exited without finishing |
-| `:cancelled` | the host ended the relay with `Docker.Relays.cancel/3` |
+| `:cancelled` | the host ended the relay or Plug request with `Docker.Relays.cancel/3` |
 
 Events never carry:
 

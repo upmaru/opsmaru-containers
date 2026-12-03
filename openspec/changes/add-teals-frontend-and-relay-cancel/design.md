@@ -71,8 +71,28 @@ Once the engine has accepted the upgrade, `Raw.open/3` commits its 101 to the ex
 
 So the 101 goes out, `CowboyTunnel.takeover/7` finds the relay gone and closes the connection with no stream bytes, and the exchange stops with status 101 and `reason: :cancelled`.
 
+### 4. Plug requests register a guard
+
+`Docker.Plug` runs in the host adapter's request process, which the library does not own. On Cowboy that process is linked to the connection, and when it dies mid-response Cowboy ends the stream cleanly: a chunked response gets its terminating chunk and the connection stays open. A `docker run` waiting on `POST /containers/{id}/wait` would then read a complete, empty response. Killing the request process is therefore not enough.
+
+With `:relay_registry`, `Docker.Plug.call/2` spawns a guard before admission. The guard traps exits, registers under `conn.private[:opsmaru_containers_peer]` with the exchange as its value, and monitors the request process. The request releases it synchronously when it ends (the guard unregisters before it replies), so on adapters that serve several requests in one process the next request is never cancelled for the previous one. If the guard cannot register, the request gets the same Docker-shaped 503 as a raw relay, before admission.
+
+Before its first response write, the request tells the guard it is responding and waits for the reply. The guard handles messages one at a time, so it knows which side of the response head a cancel landed on. When `Relays.cancel/3` sends the guard its exit signal:
+
+- **Plug.Cowboy over HTTP/1.1** (`conn.adapter` is `{Plug.Cowboy.Conn, req}`): the guard sends Cowboy stream commands to the connection process on the request's stream.
+  - If the request was not yet responding, the guard first sends `{:response, 403, headers, body}` with `connection: close` and the body `{"message":"Docker request cancelled by the host"}`, and commits 403 with `reason: :cancelled`.
+  - Then it sends `{:switch_protocol, %{}, Docker.CowboyCloser, nil}`. Cowboy sends no 101 once a response has started and no terminating chunk, stops the request process, and calls `CowboyCloser.takeover/7`, which closes the socket. The client sees its chunked response end without the last chunk, which HTTP clients report as an unexpected EOF.
+  - Both commands come from the guard, so they reach the connection in order. The guard does not kill the request process itself; it waits for Cowboy to stop it and kills it only if it is still alive after a second.
+- **Any other adapter, or HTTP/2:** the guard sends the request process the exit signal `{:shutdown, :cancelled}`. How the connection then ends is the adapter's choice and is not verified here.
+
+The exchange observer sees the request process exit and stops with the recorded `:cancelled`. `Relays.cancel/3` waits for the guard, which exits once the request process has.
+
+Alternative considered: closing the connection by killing the Cowboy connection process. It ends every stream on the connection and is invisible to Cowboy's own shutdown; the `switch_protocol` path is the takeover Cowboy already supports and `Docker.CowboyHandler` already uses.
+
 ## Risks / Trade-offs
 
 - **Output in flight is dropped on cancel.** Cancel is for revocation and shutdown, so the stream ends without a graceful EOF. The client sees the connection close.
 - **`host_peer` granularity is the host's choice.** A static `host_peer` in the dispatch options puts every relay under one key.
+- **Plug requests on adapters other than Plug.Cowboy** end by the exit signal only. Whether the connection closes and how a chunked response ends is up to the adapter.
+- **The guard costs one process and two messages per Plug request** when `:relay_registry` is set.
 - **teals is evidenced by fixtures here.** The Docker CLI runs on teals in the Macus spike used a local patch, not this code. They are not evidence for this change.

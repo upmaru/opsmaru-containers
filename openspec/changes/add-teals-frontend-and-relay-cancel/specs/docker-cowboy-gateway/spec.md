@@ -50,7 +50,31 @@ The Cowboy frontend stream SHALL take its socket message tags from the Ranch tra
 - **WHEN** the host cancels a relay after the engine accepted the upgrade but before the handler cast the switch to Cowboy
 - **THEN** the client receives the 101 followed by a closed connection with no stream bytes, and the exchange stops with status 101 and `reason: :cancelled`
 
-#### Scenario: Registry not running
+#### Scenario: Registry not running for a raw relay
 
 - **WHEN** `:relay_registry` names a registry that is not running
 - **THEN** the client receives a Docker-shaped 503 and the engine is never dialed
+
+### Requirement: Host cancellation of Plug requests
+
+`Docker.Plug.init/1` SHALL accept the same optional `:relay_registry`. With it, each Plug request SHALL register under `conn.private[:opsmaru_containers_peer]` before the host policy runs for that request, and SHALL be unregistered when the request ends. If registration fails, the request SHALL be answered with a Docker-shaped 503 with `reason: :not_ready` before admission. `Relays.cancel/3` SHALL end registered Plug requests: the engine stream SHALL close and the exchange SHALL stop with `reason: :cancelled`. On Plug.Cowboy over HTTP/1.1 the client connection SHALL close; a response already started SHALL end without its terminating chunk, and a request that has not sent its response head SHALL first be answered with a Docker-shaped 403 with `connection: close`. On other adapters the request process SHALL be ended with the exit signal `{:shutdown, :cancelled}`. Without `:relay_registry`, the Plug SHALL behave as before.
+
+#### Scenario: Revoked peer with a wait long-poll and followed logs
+
+- **WHEN** a peer has an open `POST /containers/{id}/wait` long-poll on an OTP `:ssl` listener and a `GET /containers/{id}/logs?follow=1` stream on a `Teals.Ranch` listener, both served by `Docker.Plug` through Plug.Cowboy, and the host calls `Relays.cancel/2` for that peer
+- **THEN** within 5 s both client connections close without a terminating chunk, the engine sees EOF on both backends, and both exchanges stop with `reason: :cancelled`
+
+#### Scenario: Other peer untouched
+
+- **WHEN** another peer has a followed logs stream open while the first peer is cancelled
+- **THEN** that stream keeps delivering output and ends normally
+
+#### Scenario: Plug request cancelled before its response head
+
+- **WHEN** the host cancels a Plug request while its host policy is still running
+- **THEN** the client receives a Docker-shaped 403 followed by a closed connection, the engine is never dialed and the exchange stops with status 403 and `reason: :cancelled`
+
+#### Scenario: Plug request finishes
+
+- **WHEN** a registered Plug request ends normally
+- **THEN** its registration is gone and a later cancel for that peer does not affect the process that served it
