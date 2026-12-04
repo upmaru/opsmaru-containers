@@ -94,9 +94,37 @@ defmodule Opsmaru.Containers.Native.RoutingTest do
     assert head =~ "GET /containers/bbbb/json HTTP/1.1"
     assert {200, %{"Id" => @nested}} = await(task)
 
-    # Two native containers share the prefix.
+    # Two native containers share the prefix, and nested has no match.
+    task = request(context, "GET", "/containers/aaaa/json")
+    serve(engine, 404, ~s({"message":"No such container: aaaa"}))
+
     assert {400, %{"message" => "multiple IDs found with provided prefix: aaaa"}} =
-             await(request(context, "GET", "/containers/aaaa/json"))
+             await(task)
+  end
+
+  test "a nested name wins over several native IDs that start with it", %{
+    engine: engine,
+    context: context
+  } do
+    # Both native IDs start with "aaaa"; a nested container is named "aaaa".
+    task = request(context, "GET", "/containers/aaaa/json")
+    {head, _} = serve(engine, 200, Jason.encode!(%{"Id" => @nested, "Name" => "/aaaa"}))
+    assert head =~ "GET /v1.57/containers/aaaa/json HTTP/1.1"
+    {head, _} = serve(engine, 200, ~s({"Id":"#{@nested}"}))
+    assert head =~ "GET /containers/aaaa/json HTTP/1.1"
+    assert {200, %{"Id" => @nested}} = await(task)
+
+    # A nested prefix match alongside them is still ambiguous.
+    task = request(context, "GET", "/containers/aaaa/json")
+
+    serve(
+      engine,
+      200,
+      Jason.encode!(%{"Id" => "aaaa" <> String.duplicate("9", 60), "Name" => "/x"})
+    )
+
+    assert {400, %{"message" => "multiple IDs found with provided prefix: aaaa"}} =
+             await(task)
   end
 
   test "native exec IDs are routed by their container's exec records", %{

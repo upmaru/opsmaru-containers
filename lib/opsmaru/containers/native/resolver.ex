@@ -6,8 +6,10 @@ defmodule Opsmaru.Containers.Native.Resolver do
   # then a unique ID prefix. A full ID or a name matched in the native project
   # is final: IDs are random and names are kept unique across engines. Only
   # a native prefix match asks the nested engine, because an exact match there
-  # wins and a prefix match in both engines is ambiguous. A reference that
-  # matches nothing native goes to nested, which answers dockerd's own 404.
+  # wins and a prefix match in both engines is ambiguous. That holds for
+  # several native prefix matches too: a nested container may be named like
+  # them. A reference that matches nothing native goes to nested, which
+  # answers dockerd's own 404.
 
   alias Opsmaru.Containers.Docker.EngineRequest
   alias Opsmaru.Containers.Native.Container
@@ -35,8 +37,7 @@ defmodule Opsmaru.Containers.Native.Resolver do
     case match(containers, reference) do
       {:exact, container} -> {:native, container}
       [] -> :nested
-      [container] -> against_nested(container, context, reference, api_version, deadline)
-      [_, _ | _] -> ambiguous(reference)
+      matches -> against_nested(matches, context, reference, api_version, deadline)
     end
   end
 
@@ -65,12 +66,15 @@ defmodule Opsmaru.Containers.Native.Resolver do
     end
   end
 
-  defp against_nested(container, context, reference, api_version, deadline) do
+  defp against_nested(matches, context, reference, api_version, deadline) do
     target = "/v#{api_version}/containers/#{URI.encode(reference, &URI.char_unreserved?/1)}/json"
 
     case EngineRequest.json(context, "GET", target, nil, deadline) do
       {:ok, 404, _} ->
-        {:native, container}
+        case matches do
+          [container] -> {:native, container}
+          _ -> ambiguous(reference)
+        end
 
       {:ok, 200, %{"Id" => id, "Name" => nested_name}} ->
         if id == reference or nested_name == "/" <> String.trim_leading(reference, "/"),
