@@ -82,6 +82,9 @@ defmodule Opsmaru.Containers.Docker.TelemetryTest do
 
   setup do
     detach_all()
+    # Handlers outlive the test that attached them. A leaked blocking :stop
+    # handler would hold every later suite's exchange observers.
+    on_exit(&detach_all/0)
     TelemetryCapture.attach()
     engine = EngineFixture.start()
     context = %{EngineFixture.context(engine) | identity: "secret-identity-marker"}
