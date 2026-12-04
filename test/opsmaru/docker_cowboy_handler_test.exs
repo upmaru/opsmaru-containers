@@ -11,6 +11,7 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
   alias Opsmaru.Containers.TestSupport.{
     CowboyFixture,
     EngineFixture,
+    GoClient,
     TelemetryCapture,
     TLSFixture
   }
@@ -77,8 +78,12 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
   end
 
   # The engine-side 101 after it read the exec start request.
-  defp accept_upgrade(engine, tail) do
-    backend = EngineFixture.accept(engine)
+  # A Go client is a freshly built binary: its first launch can take
+  # seconds on a loaded macOS host before it dials, so its tests wait longer.
+  @go_dial_timeout 10_000
+
+  defp accept_upgrade(engine, tail, timeout \\ 2_000) do
+    backend = EngineFixture.accept(engine, timeout)
     {head, body, rest} = EngineFixture.read_request(backend)
     :ok = :gen_tcp.send(backend, EngineFixture.upgraded(tail))
     {backend, head, body, rest}
@@ -86,6 +91,13 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
 
   defp no_events do
     refute_receive {:docker_event, _, _, _}, 100
+  end
+
+  defp recv_until(_socket, remaining) when remaining <= 0, do: ""
+
+  defp recv_until(socket, remaining) do
+    {:ok, data} = :ssl.recv(socket, remaining, 5_000)
+    data
   end
 
   describe "2.1 compiled with :cowboy_req" do
@@ -560,20 +572,73 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
     end
   end
 
+  describe "repeated request headers" do
+    test "BuildKit session methods reach the engine as separate headers", %{engine: engine} do
+      listener = tls_listener(engine)
+      socket = CowboyFixture.connect_tls(listener)
+
+      methods = [
+        "/moby.filesync.v1.FileSync/DiffCopy",
+        "/moby.filesync.v1.FileSync/TarStream",
+        "/grpc.health.v1.Health/Check"
+      ]
+
+      headers =
+        [{"Connection", "Upgrade"}, {"Upgrade", "h2c"}, {"X-Docker-Expose-Session-Uuid", "s1"}] ++
+          Enum.map(methods, &{"X-Docker-Expose-Session-Grpc-Method", &1})
+
+      :ok = :ssl.send(socket, request("POST", "/session", headers))
+      assert_receive {:dialed, _relay}, 2_000
+
+      backend = EngineFixture.accept(engine)
+      {head, _body, _rest} = EngineFixture.read_request(backend)
+
+      forwarded =
+        for line <- String.split(head, "\r\n"),
+            [name, value] <- [String.split(line, ": ", parts: 2)],
+            String.downcase(name) == "x-docker-expose-session-grpc-method",
+            do: value
+
+      assert forwarded == methods
+      assert head =~ "\r\nx-docker-expose-session-uuid: s1"
+
+      # The engine accepts the session as dockerd does, and the upgrade
+      # completes end to end.
+      :ok =
+        :gen_tcp.send(
+          backend,
+          "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\nengine-h2"
+        )
+
+      {client_head, client_rest} = CowboyFixture.recv_head(:ssl, socket)
+      assert client_head =~ ~r/\AHTTP\/1\.1 101 Switching Protocols\r\n/
+      assert client_head =~ "\r\nupgrade: h2c"
+
+      assert client_rest <> recv_until(socket, byte_size("engine-h2") - byte_size(client_rest)) ==
+               "engine-h2"
+
+      :ok = :ssl.send(socket, "client-h2")
+      assert {:ok, "client-h2"} = :gen_tcp.recv(backend, byte_size("client-h2"), 5_000)
+
+      :ssl.close(socket)
+      :gen_tcp.close(backend)
+    end
+  end
+
   describe "2.4 half-close" do
     @tag :go
     test "TLS: engine EOF first sends close_notify and the client's later bytes still arrive",
          %{engine: engine} do
-      client = go_client!()
+      client = GoClient.build!()
       listener = tls_listener(engine)
-      port = go_run(client, listener, "engine-first")
+      port = GoClient.run(client, listener, "engine-first")
 
-      {backend, _head, _body, rest} = accept_upgrade(engine, "")
+      {backend, _head, _body, rest} = accept_upgrade(engine, "", @go_dial_timeout)
       assert rest == ""
       :ok = :gen_tcp.send(backend, "all-output")
       :ok = :gen_tcp.shutdown(backend, :write)
 
-      lines = go_lines(port)
+      lines = GoClient.lines(port)
       assert lines["OUTPUT"] == "all-output"
       assert lines["READ"] == "ok"
       assert lines["WROTE"] == "ok"
@@ -587,11 +652,11 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
     @tag :go
     test "TLS: client close_notify first forwards EOF; a later failed write is :caller_closed",
          %{engine: engine} do
-      client = go_client!()
+      client = GoClient.build!()
       listener = tls_listener(engine)
-      port = go_run(client, listener, "client-first")
+      port = GoClient.run(client, listener, "client-first")
 
-      {backend, _head, _body, rest} = accept_upgrade(engine, "")
+      {backend, _head, _body, rest} = accept_upgrade(engine, "", @go_dial_timeout)
       {input, :eof} = EngineFixture.read_to_eof(backend, rest)
       assert input == "client-input"
 
@@ -600,7 +665,7 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
       :ok = :gen_tcp.send(backend, "output-after-client-eof")
       :ok = :gen_tcp.shutdown(backend, :write)
 
-      lines = go_lines(port)
+      lines = GoClient.lines(port)
       assert lines["WROTE"] == "ok"
       assert lines["CLOSEWRITE"] == "ok"
       refute lines["OUTPUT"] =~ "output-after-client-eof"
@@ -819,54 +884,6 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
     |> case do
       {conn, status, body, true} -> {conn, status, body}
       {conn, status, body, false} -> h2_response(conn, ref, status, body)
-    end
-  end
-
-  # --- Go TLS client --------------------------------------------------------
-
-  defp go_client! do
-    go = System.find_executable("go")
-    if is_nil(go), do: flunk("Go is required for the TLS half-close fixture (mise install)")
-
-    output = Path.join(System.tmp_dir!(), "occ-go-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(output)
-    on_exit(fn -> File.rm_rf(output) end)
-    binary = Path.join(output, "tls_hijack_client")
-    source = Path.expand("../support/go/tls_hijack_client.go", __DIR__)
-
-    {log, status} =
-      System.cmd(go, ["build", "-o", binary, source],
-        stderr_to_stdout: true,
-        env: [{"GOFLAGS", "-mod=mod"}, {"GO111MODULE", "off"}]
-      )
-
-    assert status == 0, log
-    binary
-  end
-
-  defp go_run(binary, listener, mode) do
-    Port.open({:spawn_executable, binary}, [
-      :binary,
-      :exit_status,
-      {:line, 65_536},
-      args: ["127.0.0.1:#{listener.port}", listener.identity.cafile, mode]
-    ])
-  end
-
-  defp go_lines(port, acc \\ %{}) do
-    receive do
-      {^port, {:data, {:eol, line}}} ->
-        [key, value] = String.split(line, " ", parts: 2)
-        {unquoted, _} = Code.eval_string(value)
-        go_lines(port, Map.put(acc, key, unquoted))
-
-      {^port, {:exit_status, 0}} ->
-        acc
-
-      {^port, {:exit_status, status}} ->
-        flunk("Go client exited #{status}: #{inspect(acc)}")
-    after
-      10_000 -> flunk("Go client timed out: #{inspect(acc)}")
     end
   end
 end

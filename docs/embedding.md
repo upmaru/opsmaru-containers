@@ -116,26 +116,134 @@ request.
   dockerd writes `101 UPGRADED`. The headers are identical. Docker clients
   check the status code only.
 
-The 101 is sent only after the engine accepted the upgrade. If the handler
+The 101 is sent only after the engine accepted the upgrade, and the
+handler commits it to the exchange when it casts the switch. If the handler
 process dies first, or Cowboy does not take over within `:handoff_timeout`,
 the relay closes the backend. The upstream request may already have been
 accepted, so it is never retried.
 
 ### TLS half-close
 
-On TLS the relay owns the socket through `Transport.CowboyStream`. Engine
-EOF is sent to the client as TLS `close_notify`, and the client can keep
-writing afterwards. When the client sends `close_notify` first, the relay
-forwards EOF to the engine at once. OTP does not deliver later server
-writes on that connection, though it can still accept some of them. The
-relay therefore writes nothing to a TLS connection after the client's
-`close_notify`. Output the engine sends after client EOF is lost, and the
-exchange ends with `reason: :caller_closed`, never as a silent success. Whether the pinned Docker
-CLI half-closes its hijacked TLS connection with `close_notify` or with a
-TCP write shutdown beneath TLS is still being measured (task 2.5 of
-`add-cowboy-gateway-embedding`). Until then, treat `docker exec -i` with
-redirected stdin and `docker attach` over TLS as affected. Plain TCP keeps
-the opposite direction open in both orders.
+On TLS the relay owns the socket through `Transport.CowboyStream`, which
+takes its socket message tags from the Ranch transport's `messages/0`.
+Engine EOF is sent to the client as TLS `close_notify`, and the client can
+keep writing afterwards, on every transport. What happens when the client
+sends `close_notify` first depends on the transport:
+
+- **OTP `:ssl` (`:ranch_ssl`):** the relay forwards EOF to the engine at
+  once. OTP does not deliver later server writes on that connection, though
+  it can still accept some of them. The relay therefore writes nothing to a
+  TLS connection after the client's `close_notify`. Output the engine sends
+  after client EOF is lost, and the exchange ends with
+  `reason: :caller_closed`, never as a silent success. The Docker CLI ends
+  stdin this way, so `docker exec -i` with redirected stdin, `docker run -i`
+  and `docker attach` lose output on an OTP `:ssl` listener.
+- **teals (`Teals.Ranch`):** teals reports the client's `close_notify` as
+  read EOF with writing still open. The relay forwards EOF to the engine and
+  keeps delivering the engine's output, then ends with its own
+  `close_notify`. A client that closes TCP without answering the server's
+  `close_notify` is reported by teals as a truncation, and the exchange ends
+  with `reason: :caller_closed`. Go's `crypto/tls`, which the Docker CLI
+  uses, answers it.
+- **Plain TCP:** both directions stay open after one side's EOF.
+
+To serve on teals, add `{:teals, "~> 0.1.0"}` to the host, run the listener
+on `Teals.Ranch` and put `Teals.Cowboy.StreamHandler` first in its stream
+handlers, so `:cowboy_req.cert/1` reports the client certificate:
+
+```elixir
+{:ok, tls} = Teals.config(certfile: certfile, keyfile: keyfile, verify: :request, alpn: ["http/1.1"])
+
+:ranch.child_spec(MyApp.Gateway, Teals.Ranch,
+  %{socket_opts: [port: 8443, config: tls]},
+  :cowboy_clear,
+  %{env: %{dispatch: dispatch},
+    stream_handlers: [Teals.Cowboy.StreamHandler, :cowboy_stream_h]})
+```
+
+The library does not depend on teals. It only handles the messages of the
+transport Cowboy hands it.
+
+### End a peer's Docker streams
+
+After the handoff a relay runs in a process the handler spawned. Ending the
+Cowboy request process does not end it. Long Plug responses, such as
+`docker run`'s `POST /containers/{id}/wait`, followed logs, events and
+streaming stats, run in the adapter's request process, and on Cowboy ending
+that process finishes the response cleanly and keeps the connection. To end
+every Docker stream of a peer, for example when the host revokes a client
+certificate, start a `Registry` with duplicate keys in the host's
+supervision tree and pass its name as `:relay_registry` to both the handler
+and the Plug:
+
+```elixir
+children = [{Registry, keys: :duplicate, name: MyApp.DockerRelays}, ...]
+
+# Docker.CowboyHandler options
+[host: MyApp.DockerHost, fallback: fallback, relay_registry: MyApp.DockerRelays,
+ host_peer: fingerprint]
+
+# in the router, after setting conn.private[:opsmaru_containers_peer] to the same term
+plug Opsmaru.Containers.Docker.Plug, host: MyApp.DockerHost, relay_registry: MyApp.DockerRelays
+```
+
+Each raw relay registers under the handler's `host_peer`, and each Plug
+request under `conn.private[:opsmaru_containers_peer]`, before the host
+policy runs for that request. Use the same term for both, such as the client
+certificate's fingerprint; a host that wraps the handler can pass a
+per-request `host_peer`. A Plug request is unregistered when it ends.
+`Opsmaru.Containers.Docker.Relays.cancel(MyApp.DockerRelays, peer)` then
+ends everything registered under that key and waits for each to exit:
+
+- a raw relay still in admission, the dial or the upstream handshake is
+  answered with a Docker-shaped 403 and never retried;
+- once the engine has accepted a raw upgrade, its 101 is committed: a relay
+  cancelled after that, even before Cowboy writes the 101, sends the 101
+  and then closes the connection with no stream bytes;
+- a raw relay that is streaming closes its engine stream and its client
+  connection at once;
+- a Plug request on Plug.Cowboy over HTTP/1.1 closes its engine stream and
+  its client connection. A response already started ends without its
+  terminating chunk, so the client reads it as truncated, never complete. A
+  request that has not answered yet gets a Docker-shaped 403 with
+  `connection: close` first. A request whose response head is already on
+  its way, for example in a `before_send` callback, sends that head and
+  then closes; an ordinary request never gets a 101;
+- a Plug request on another adapter, or on HTTP/2, gets the exit signal
+  `{:shutdown, :cancelled}`; how its connection ends is up to the adapter;
+- each exchange's stop event reports `reason: :cancelled`.
+
+`cancel` kills a raw relay still running after half its timeout. It never
+kills a Plug request's guard, nor the request process the guard saved: on an
+adapter that reuses request processes, that process may already be serving
+a later request. The guard ends its own request within about 1.5 seconds,
+and carries on after `cancel` returns, so a timeout shorter than that
+returns `{:error, :timeout}` while the request is still ending.
+
+On TLS, OTP `:ssl` and teals end a cancelled connection with `close_notify`,
+so a client reads a clean end of a raw stream. `docker exec` then takes its
+exit code from `ExecInspect`, which is 0 while the command still runs. Update
+the host policy before calling `cancel`: that call is then refused and the
+CLI exits non-zero, and a relay or request that registers after `cancel`
+read the registry runs the host policy afterwards, so the updated policy
+refuses it.
+
+If a relay or Plug request cannot register, because the registry is not
+running, it is refused with a Docker-shaped 503 before admission. With a
+registry configured the key must be set: a raw relay without `host_peer`, or
+a Plug request without `conn.private[:opsmaru_containers_peer]`, is refused
+with a Docker-shaped 503 "Docker request peer is not set". Under `nil` it
+would share one key with every other such request, and a cancel for the
+peer's real key would never reach it. The
+registry must take duplicate keys. The library cannot tell a unique-key
+registry apart: with one, the first registration for a key works, and only
+a second concurrent one for the same key is refused with a 503. The library
+starts no process for the registry; a Plug request's registration is a small
+guard process spawned for that request. The guard is linked to the
+registry: if the registry stops, each guarded Plug request ends as if
+cancelled, with a 503 in place of the 403 and `reason: :not_ready`, so no
+request keeps running where `cancel` cannot find it. Without `:relay_registry` nothing
+registers. `Relays.list/2` returns what is registered under a key.
 
 ## Reach dockerd through Incus exec
 
@@ -260,6 +368,7 @@ interrupted mutation reports `:uncertain` or `:sent` and is never retried.
 | `:deadline` | a stream deadline passed |
 | `:handoff_timeout` | Cowboy did not take over the connection in time |
 | `:killed` | the owning process exited without finishing |
+| `:cancelled` | the host ended the relay or Plug request with `Docker.Relays.cancel/3` |
 
 Events never carry:
 
