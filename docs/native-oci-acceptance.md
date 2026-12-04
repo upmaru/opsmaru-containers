@@ -7,6 +7,7 @@ Task 7 of [add-native-oci-engine](../openspec/changes/add-native-oci-engine/task
 - The nested engine from the Docker spike: Docker Engine 29.10.0 with `skopeo` and `umoci`, in project `macus-docker-spike`.
 - A new native project `native-oci-accept` with its own images and profiles. Its default profile had a 256 MiB root on the default pool and `eth0` on `incusbr0`.
 - Shim: linux/arm64 `30d1d3ab…`, the README digest, built by the README recipe.
+  The shim changed after this run (2026-12-05, from the PR review: it creates a missing working directory for the main process and scans the newest log on restart without holding its records), so the README now lists other digests. This report does not cover that build.
 - Client: the pinned Docker CLI 29.10.0 with a fresh configuration. Image: `alpine:3.22` (`49340b34…`), already in the nested engine.
 - Listener: [`scripts/acceptance/native_listener.exs`](../scripts/acceptance/native_listener.exs) served this checkout on two owner-private Unix sockets. Creates on `nested.sock` stayed nested, and creates on `native.sock` ran native. Every bind source mapped to one directory that both servers could see.
 - **Dependency patch:** `opsmaru_incus` 0.2.10 was patched locally to open an exec session's `control` websocket first (see findings). Without it, the image handoff failed every time. Native containers need an `opsmaru_incus` release with that fix before they ship.

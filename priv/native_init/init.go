@@ -87,6 +87,9 @@ func runInit(paths Paths, system System) int {
 	if err != nil {
 		return fail(&startError{128, err.Error()})
 	}
+	if failure := makeCwd(spec.Cwd); failure != nil {
+		return fail(failure)
+	}
 	env := dockerEnv(spec.Hostname, identity.Home, spec.Env)
 	path, err := lookPath(spec.Argv[0], env, spec.Cwd)
 	if err != nil {
@@ -193,8 +196,23 @@ func runInit(paths Paths, system System) int {
 	return code
 }
 
-// cwdError names a missing working directory as runc does; the error from
-// starting the process names only the program.
+// makeCwd creates a missing working directory for the main process, as
+// dockerd's SetupWorkingDirectory does before each start: mode 0755, owned by
+// the container's root (the shim). A path that exists as something other
+// than a directory fails with dockerd's message and its exit code for a
+// failed start. An exec's working directory is never created.
+func makeCwd(cwd string) *startError {
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		if info, statErr := os.Stat(cwd); statErr == nil && !info.IsDir() {
+			return &startError{128, fmt.Sprintf("Cannot mkdir: %s is not a directory", cwd)}
+		}
+		return &startError{128, err.Error()}
+	}
+	return nil
+}
+
+// cwdError names a working directory the process cannot enter as runc does;
+// the error from starting the process names only the program.
 func cwdError(cwd string, err error) error {
 	if _, statErr := os.Stat(cwd); statErr != nil {
 		var pathErr *os.PathError

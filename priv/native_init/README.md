@@ -37,6 +37,7 @@ Everything is under `/.opsmaru`, a root-owned directory with mode 0700.
 
 - Unknown fields are rejected, and the file may be at most 1 MiB.
 - `argv` is executed exactly. A first element without `/` is looked up in the process's `PATH`.
+- `cwd` is created when missing, with mode 0755 and owned by root, as dockerd creates a container's working directory. A `cwd` that exists but is not a directory fails the start with dockerd's `Cannot mkdir` message and exit code 128.
 - `env` is applied the way dockerd and runc apply it:
   1. the environment starts with `PATH` (a default) and `HOSTNAME`;
   2. each `env` entry replaces a variable or appends a new one, and an entry without `=` removes that variable;
@@ -113,8 +114,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `a4453dda189ec8e639c4e284e21402ae69d932657fbd14eb8980801c45675734` |
-| linux/arm64 | `9462c4187b58d3c1e4ad7b527751f36e5b8b9a5ba6c95bd758b981f8da32f6f3` |
+| linux/amd64 | `c1c46561a46649caae3952884dd4e2aa3d744646a96071a1188aa4ef40b1c1cf` |
+| linux/arm64 | `a2dd38f728a1acafbf5893fea8f1b76bb19a5aa8862e7aefd8a9811606e25a10` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 

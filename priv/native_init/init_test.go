@@ -132,14 +132,14 @@ func TestInitStartFailures(t *testing.T) {
 		"missing path":   {[]string{"/no/such/file"}, "", 127, "no such file"},
 		"not executable": {[]string{"/etc/hosts"}, "", 126, "permission denied"},
 		"unknown user":   {[]string{"/bin/true"}, "nobody-here", 128, "unable to find user nobody-here"},
-		"missing cwd":    {[]string{"/bin/true"}, "", 127, `chdir to cwd ("/no/such/dir") set in config.json failed`},
+		"cwd is a file":  {[]string{"/bin/true"}, "", 128, "Cannot mkdir: /etc/hosts is not a directory"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			root := shortRoot(t)
 			spec := map[string]any{"argv": c.argv}
-			if name == "missing cwd" {
-				spec["cwd"] = "/no/such/dir"
+			if name == "cwd is a file" {
+				spec["cwd"] = "/etc/hosts"
 			}
 			if c.user != "" {
 				spec["user"] = c.user
@@ -153,6 +153,23 @@ func TestInitStartFailures(t *testing.T) {
 				t.Fatalf("%+v %v", record, err)
 			}
 		})
+	}
+}
+
+// As dockerd, a missing working directory is created for the main process.
+func TestInitCreatesAMissingWorkingDirectory(t *testing.T) {
+	root := shortRoot(t)
+	cwd := filepath.Join(root, "new", "work")
+	writeSpec(t, root, map[string]any{"argv": []string{"/bin/sh", "-c", "touch here"}, "cwd": cwd})
+	if code := runInit(testPaths(root), hostSystem{}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	info, err := os.Stat(cwd)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&^0o755 != 0 {
+		t.Fatalf("%v %v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "here")); err != nil {
+		t.Fatalf("process did not run in %s: %v", cwd, err)
 	}
 }
 
