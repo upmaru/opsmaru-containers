@@ -21,14 +21,18 @@ defmodule Opsmaru.Containers.Native.Exec do
 
   # -- Create ----------------------------------------------------------------------
 
-  @doc "Docker exec create: validates and stores the record, then answers its ID."
-  def create(context, container, body, deadline) do
+  @doc """
+  Docker exec create: validates and stores the record, then answers its ID.
+  `reference` is the container as the request named it, which dockerd's
+  paused conflict repeats.
+  """
+  def create(context, container, reference, body, deadline) do
     native = context.target.native
 
     with {:ok, config} <- decode(body),
          :ok <- validate(config),
          {:ok, state} <- Lifecycle.instance_state(native, container, deadline),
-         :ok <- runnable(container, state["status"]) do
+         :ok <- runnable(container, reference, state["status"]) do
       id = Container.new_id()
       record = new_record(config, id)
 
@@ -70,11 +74,11 @@ defmodule Opsmaru.Containers.Native.Exec do
     end
   end
 
-  defp runnable(container, "Frozen"),
-    do: {:error, 409, "Container #{container.id} is paused, unpause the container before exec"}
+  defp runnable(_, reference, "Frozen"),
+    do: {:error, 409, "Container #{reference} is paused, unpause the container before exec"}
 
-  defp runnable(_, status) when status in @running, do: :ok
-  defp runnable(container, _), do: {:error, 409, "container #{container.id} is not running"}
+  defp runnable(_, _, status) when status in @running, do: :ok
+  defp runnable(container, _, _), do: {:error, 409, "container #{container.id} is not running"}
 
   defp new_record(config, id) do
     %{

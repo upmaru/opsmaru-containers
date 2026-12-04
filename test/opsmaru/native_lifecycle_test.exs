@@ -348,7 +348,7 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       assert {400, %{"message" => "Invalid signal: SIGNOPE"}} =
                call(context, "POST", "/containers/web/kill?signal=SIGNOPE")
 
-      assert {409, %{"message" => "Container #{@old} is not running"}} ==
+      assert {409, %{"message" => "container #{@old} is not running"}} ==
                call(context, "POST", "/containers/old/kill")
 
       ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, "oc-aaaa11111111", "Frozen"))
@@ -384,19 +384,21 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
   end
 
   describe "pause, rename, remove and inspect" do
-    test "pause and unpause freeze and unfreeze with dockerd's conflicts", %{context: context} do
+    test "pause and unpause freeze and unfreeze with dockerd's errors", %{context: context} do
       assert {204, ""} = call(context, "POST", "/containers/web/pause")
       assert_received {:incus, {:update_state, "oc-aaaa11111111", "freeze", false}}
 
-      assert {409, %{"message" => "Container #{@web} is already paused"}} ==
+      # dockerd 29.10.0 daemon/pause.go and container.GetRunningTask: 409.
+      assert {409, %{"message" => "container #{@web} is already paused"}} ==
                call(context, "POST", "/containers/web/pause")
 
       assert {204, ""} = call(context, "POST", "/containers/web/unpause")
 
-      assert {409, %{"message" => "Container #{@web} is not paused"}} ==
+      # daemon/unpause.go returns a plain error, which dockerd answers as 500.
+      assert {500, %{"message" => "Container #{@web} is not paused"}} ==
                call(context, "POST", "/containers/web/unpause")
 
-      assert {409, %{"message" => "Container #{@old} is not running"}} ==
+      assert {409, %{"message" => "container #{@old} is not running"}} ==
                call(context, "POST", "/containers/old/pause")
     end
 

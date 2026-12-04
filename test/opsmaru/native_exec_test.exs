@@ -115,10 +115,10 @@ defmodule Opsmaru.Containers.Native.ExecTest do
       assert {409, %{"message" => "container #{@job} is not running"}} ==
                call(context, "POST", "/containers/job/exec", %{"Cmd" => ["sh"]})
 
+      # dockerd repeats the container as the request named it.
       assert {409,
-              %{
-                "message" => "Container #{@frozen} is paused, unpause the container before exec"
-              }} == call(context, "POST", "/containers/frozen/exec", %{"Cmd" => ["sh"]})
+              %{"message" => "Container frozen is paused, unpause the container before exec"}} ==
+               call(context, "POST", "/containers/frozen/exec", %{"Cmd" => ["sh"]})
     end
   end
 

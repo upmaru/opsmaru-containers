@@ -351,7 +351,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   defp deliver(native, container, signal, deadline) do
     cond do
       container.status not in ["Frozen" | @running] ->
-        {:error, 409, "Container #{container.id} is not running"}
+        {:error, 409, "container #{container.id} is not running"}
 
       container.status == "Frozen" and signal != "SIGKILL" ->
         {:error, 409,
@@ -379,24 +379,27 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         with :ok <- force(native, container, deadline), do: {:ok, 204}
 
       {:failed, _} ->
-        {:error, 409, "Container #{container.id} is not running"}
+        {:error, 409, "container #{container.id} is not running"}
     end
   end
 
   # -- Pause, unpause --------------------------------------------------------------
 
+  # dockerd 29.10.0's answers: pause conflicts are 409 with a lowercase
+  # "container"; unpause of a container that is not paused is a plain error,
+  # so dockerd answers 500 with a capitalised one.
   def pause(context, container, deadline) do
     case container.status do
-      "Frozen" -> {:error, 409, "Container #{container.id} is already paused"}
+      "Frozen" -> {:error, 409, "container #{container.id} is already paused"}
       status when status in @running -> changed(context, container, "freeze", deadline)
-      _ -> {:error, 409, "Container #{container.id} is not running"}
+      _ -> {:error, 409, "container #{container.id} is not running"}
     end
   end
 
   def unpause(context, container, deadline) do
     if container.status == "Frozen",
       do: changed(context, container, "unfreeze", deadline),
-      else: {:error, 409, "Container #{container.id} is not paused"}
+      else: {:error, 500, "Container #{container.id} is not paused"}
   end
 
   defp changed(context, container, action, deadline) do

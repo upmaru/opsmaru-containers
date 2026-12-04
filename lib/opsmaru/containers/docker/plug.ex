@@ -32,6 +32,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       Exchange,
       HTTP,
       Relays,
+      Route,
       Routing
     }
 
@@ -325,7 +326,8 @@ if Code.ensure_loaded?(Plug.Conn) do
           case read_checked_body(conn) do
             {:ok, body, conn} ->
               Exchange.request_bytes(current_exchange(), byte_size(body))
-              reply(conn, admission, Exec.create(context, container, body, deadline))
+              reference = Route.reference(admission.route, admission.decoded_path)
+              reply(conn, admission, Exec.create(context, container, reference, body, deadline))
 
             {:error, status, message} ->
               refuse(conn, status, message)
