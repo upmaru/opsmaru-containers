@@ -3,7 +3,7 @@ defmodule Opsmaru.Containers.Native.ExecTest do
 
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.{Plug, Raw}
-  alias Opsmaru.Containers.Native.Container
+  alias Opsmaru.Containers.Native.{Container, Exec, Resolver}
   alias Opsmaru.Containers.TestSupport.{EngineFixture, ScriptedIncus}
   alias Opsmaru.Containers.Transport.Stream
 
@@ -300,6 +300,32 @@ defmodule Opsmaru.Containers.Native.ExecTest do
 
       assert {200, %{"Running" => false, "ExitCode" => nil}} =
                call(context, "GET", "/exec/#{id}/json")
+    end
+
+    test "starts that read the record before either wrote it run the command once", %{
+      context: context,
+      native: native
+    } do
+      id = create(context, %{"Cmd" => ["true"]})
+
+      # Both starts hold the container as read before either start.
+      {:native, container} = Resolver.resolve_exec(context, id, deadline())
+      assert container.execs[id]["Started"] == false
+
+      assert {:ok, 200} = Exec.start_detached(context, container, id, deadline())
+
+      assert {:error, 409, "exec command #{id} is already running"} ==
+               Exec.start_detached(context, container, id, deadline())
+
+      assert {:error, 409, "exec command #{id} is already running"} ==
+               Exec.start_attached(context, container, id, %{console: nil}, deadline())
+
+      assert_received {:incus, {:exec_detached, @web_instance, _}}
+      refute_received {:incus, {:exec_detached, _, _}}
+      refute_received {:incus, {:exec_session, _, _}}
+
+      record = Jason.decode!(config(native, @web_instance)[Container.exec_key(id)])
+      assert %{"Started" => true, "Running" => true, "Operation" => "/1.0/" <> _} = record
     end
 
     test "a detached start through the raw adapter answers plain HTTP", %{context: context} do

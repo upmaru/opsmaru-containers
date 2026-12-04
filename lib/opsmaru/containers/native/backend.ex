@@ -31,6 +31,19 @@ defmodule Opsmaru.Containers.Native.Backend do
               :ok | {:error, term()}
   @doc "Merges keys into the instance config. An empty value removes a key."
   @callback patch_config(Incus.t(), String.t(), map(), deadline()) :: :ok | {:error, term()}
+  @doc """
+  A compare-and-set on the instance config. `fun` gets the current config and
+  answers `{:ok, keys, result}` to merge `keys` (as `patch_config/4`) only if
+  the config is unchanged since it was read, or `{:refuse, reason}`. A lost
+  race reads again and calls `fun` again. Returns `{:ok, result}`,
+  `{:refused, reason}` or an error.
+  """
+  @callback update_config(
+              Incus.t(),
+              String.t(),
+              (map() -> {:ok, map(), term()} | {:refuse, term()}),
+              deadline()
+            ) :: {:ok, term()} | {:refused, term()} | {:error, term()}
   @callback head_file(Incus.t(), String.t(), Path.t(), deadline()) :: result(map())
   @doc "Writes a file (iodata) or creates a directory (`:directory`) owned by root."
   @callback push_file(
@@ -303,18 +316,35 @@ defmodule Opsmaru.Containers.Native.Incus do
   # instance's ETag is read first. A write that lost a race to another change
   # (412) is read and sent again: each patch names only its own keys.
   def patch_config(client, instance, config, deadline) do
-    with {:ok, client} <- scope(client, deadline), do: patch_etag(client, instance, config, 5)
+    case update_config(client, instance, fn _ -> {:ok, config, :ok} end, deadline) do
+      {:ok, :ok} -> :ok
+      error -> error
+    end
   end
 
-  defp patch_etag(client, instance, config, attempts) do
+  @impl true
+  # The same conditional write, with the keys decided from the config read
+  # under the ETag, so a lost race decides again from the newer config.
+  def update_config(client, instance, fun, deadline) do
+    with {:ok, client} <- scope(client, deadline), do: update_etag(client, instance, fun, 5)
+  end
+
+  defp update_etag(client, instance, fun, attempts) do
     case Incus.call(client, "GetInstance", %{"name" => instance}) do
-      {:ok, %Response{etag: etag}} when etag != "" ->
-        client
-        |> Incus.call("PatchInstance", %{"name" => instance},
-          body: %{"config" => config},
-          etag: etag
-        )
-        |> patched(client, instance, config, attempts)
+      {:ok, %Response{etag: etag, metadata: %Model{data: %{"config" => config}}}}
+      when etag != "" and is_map(config) ->
+        case fun.(config) do
+          {:ok, keys, result} ->
+            client
+            |> Incus.call("PatchInstance", %{"name" => instance},
+              body: %{"config" => keys},
+              etag: etag
+            )
+            |> updated(client, instance, fun, attempts, result)
+
+          {:refuse, reason} ->
+            {:refused, reason}
+        end
 
       {:error, %Error{http_status: 404}} ->
         {:error, :not_found}
@@ -327,19 +357,19 @@ defmodule Opsmaru.Containers.Native.Incus do
     end
   end
 
-  defp patched({:ok, _}, _, _, _, _), do: :ok
+  defp updated({:ok, _}, _, _, _, _, result), do: {:ok, result}
 
-  defp patched({:error, %Error{http_status: 412}}, client, instance, config, attempts)
+  defp updated({:error, %Error{http_status: 412}}, client, instance, fun, attempts, _)
        when attempts > 1,
-       do: patch_etag(client, instance, config, attempts - 1)
+       do: update_etag(client, instance, fun, attempts - 1)
 
-  defp patched({:error, %Error{http_status: 404}}, _, _, _, _), do: {:error, :not_found}
+  defp updated({:error, %Error{http_status: 404}}, _, _, _, _, _), do: {:error, :not_found}
 
-  defp patched({:error, %Error{kind: :native, http_status: status}}, _, _, _, _)
+  defp updated({:error, %Error{kind: :native, http_status: status}}, _, _, _, _, _)
        when status < 500,
        do: {:error, :rejected}
 
-  defp patched({:error, _}, _, _, _, _), do: {:error, :uncertain}
+  defp updated({:error, _}, _, _, _, _, _), do: {:error, :uncertain}
 
   @impl true
   def head_file(client, instance, path, deadline) do

@@ -281,20 +281,40 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   @impl true
   def patch_config(client, instance, config, _deadline) do
     report(client, {:patch_config, instance, config})
+    update(client, &merge_config(&1, instance, config))
+  end
 
-    update(client, fn state ->
-      instances =
-        Enum.map(state.instances, fn
-          %{"name" => ^instance} = found ->
-            merged = Map.merge(found["config"], config)
-            %{found | "config" => for({k, v} <- merged, v != "", into: %{}, do: {k, v})}
-
-          other ->
-            other
-        end)
-
-      %{state | instances: instances}
+  @impl true
+  # Reads, decides and merges in one Agent call, so it is atomic as the ETag
+  # makes it against Incus. A merge is reported as `patch_config/4`'s.
+  def update_config(%Incus{server: agent}, instance, fun, _deadline) do
+    Agent.get_and_update(agent, fn state ->
+      case Enum.find(state.instances, &(&1["name"] == instance)) do
+        nil -> {{:error, :not_found}, state}
+        found -> decide_config(state, instance, fun.(found["config"]))
+      end
     end)
+  end
+
+  defp decide_config(state, instance, {:ok, keys, result}) do
+    send(state.observer, {:incus, {:patch_config, instance, keys}})
+    {{:ok, result}, merge_config(state, instance, keys)}
+  end
+
+  defp decide_config(state, _, {:refuse, reason}), do: {{:refused, reason}, state}
+
+  defp merge_config(state, instance, config) do
+    instances =
+      Enum.map(state.instances, fn
+        %{"name" => ^instance} = found ->
+          merged = Map.merge(found["config"], config)
+          %{found | "config" => for({k, v} <- merged, v != "", into: %{}, do: {k, v})}
+
+        other ->
+          other
+      end)
+
+    %{state | instances: instances}
   end
 
   @impl true

@@ -201,12 +201,9 @@ defmodule Opsmaru.Containers.Native.Exec do
   @doc "Docker exec start with `Detach: true`: an Incus exec without channels."
   def start_detached(context, container, exec_id, deadline) do
     native = context.target.native
-    record = container.execs[exec_id]
 
-    with :ok <- startable(exec_id, record),
-         started = %{record | "Started" => true, "Running" => true},
-         :ok <- put_record(native, container, exec_id, started, deadline) do
-      body = exec_body(record, nil)
+    with {:ok, started} <- claim(native, container, exec_id, deadline) do
+      body = exec_body(started, nil)
 
       case native.backend.exec_detached(native.client, container.instance, body, deadline) do
         {:ok, url} ->
@@ -249,6 +246,38 @@ defmodule Opsmaru.Containers.Native.Exec do
     end
   end
 
+  # Marks the exec started unless another start already has. The record is
+  # read again and written under the instance's ETag (a compare-and-set in
+  # Incus), so of two starts on any node exactly one runs the command; the
+  # other reads the started record and gets dockerd's 409.
+  defp claim(native, container, exec_id, deadline) do
+    key = Container.exec_key(exec_id)
+
+    claim = fn config ->
+      with {:ok, record} <- stored(config[key], exec_id),
+           :ok <- startable(exec_id, record) do
+        started = Map.merge(record, %{"Started" => true, "Running" => true})
+        {:ok, %{key => Jason.encode!(started)}, started}
+      else
+        {:error, status, message} -> {:refuse, {status, message}}
+      end
+    end
+
+    case native.backend.update_config(native.client, container.instance, claim, deadline) do
+      {:ok, started} -> {:ok, started}
+      {:refused, {status, message}} -> {:error, status, message}
+      {:error, :not_found} -> {:error, 404, "No such container: #{container.id}"}
+      _ -> {:error, 500, "native engine: Incus could not update container #{container.id}"}
+    end
+  end
+
+  defp stored(value, exec_id) do
+    case is_binary(value) and Jason.decode(value) do
+      {:ok, %{"Cmd" => [_ | _]} = record} -> {:ok, record}
+      _ -> {:error, 404, "No such exec instance: #{exec_id}"}
+    end
+  end
+
   defp source(native, container, exec_id, record, options, deadline) do
     backend = native.backend
     tty = record["Tty"]
@@ -257,39 +286,11 @@ defmodule Opsmaru.Containers.Native.Exec do
     %{
       start: fn pipe ->
         with :yes <- :global.register_name(name(exec_id), self()),
-             started = %{record | "Started" => true, "Running" => true},
-             :ok <- status(put_record(native, container, exec_id, started, deadline)),
-             {:ok, session} <-
-               backend.exec_session(
-                 native.client,
-                 container.instance,
-                 exec_body(record, console),
-                 deadline
-               ) do
-          if not record["AttachStdin"], do: backend.session_close_input(session)
-
-          finish = fn code ->
-            put_record(
-              native,
-              container,
-              exec_id,
-              %{started | "Running" => false, "ExitCode" => code},
-              deadline
-            )
-
-            :global.unregister_name(name(exec_id))
-          end
-
-          spawn_link(fn -> relay(pipe, backend, session, record, finish, deadline) end)
-          {:ok, %{session: session}}
+             {:ok, started} <- status(claim(native, container, exec_id, deadline)) do
+          session(pipe, native, container, exec_id, started, console, deadline)
         else
-          :no ->
-            {:error, :running}
-
-          {:error, _} = error ->
-            failed = %{record | "Started" => true, "ExitCode" => 126}
-            put_record(native, container, exec_id, failed, deadline)
-            error
+          :no -> {:error, :running}
+          {:error, _} = error -> error
         end
       end,
       input: fn state, bytes ->
@@ -309,8 +310,39 @@ defmodule Opsmaru.Containers.Native.Exec do
     }
   end
 
-  defp status(:ok), do: :ok
+  defp status({:ok, started}), do: {:ok, started}
   defp status({:error, status, message}), do: {:error, {:status, status, message}}
+
+  # Runs a claimed exec in an Incus session owned by the pipe.
+  defp session(pipe, native, container, exec_id, started, console, deadline) do
+    backend = native.backend
+    body = exec_body(started, console)
+
+    case backend.exec_session(native.client, container.instance, body, deadline) do
+      {:ok, session} ->
+        if not started["AttachStdin"], do: backend.session_close_input(session)
+
+        finish = fn code ->
+          put_record(
+            native,
+            container,
+            exec_id,
+            %{started | "Running" => false, "ExitCode" => code},
+            deadline
+          )
+
+          :global.unregister_name(name(exec_id))
+        end
+
+        spawn_link(fn -> relay(pipe, backend, session, started, finish, deadline) end)
+        {:ok, %{session: session}}
+
+      {:error, _} = error ->
+        failed = %{started | "Running" => false, "ExitCode" => 126}
+        put_record(native, container, exec_id, failed, deadline)
+        error
+    end
+  end
 
   # Reads every output channel until each ends, then records the exit code
   # before ending the stream.
