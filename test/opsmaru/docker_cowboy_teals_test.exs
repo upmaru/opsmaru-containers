@@ -444,12 +444,17 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       :ok = :gen_tcp.send(backend, EngineFixture.upgraded())
       eventually(fn -> Process.info(handler, :message_queue_len) != {:message_queue_len, 0} end)
 
+      # Nothing is committed until the handler takes the upgrade: a relay
+      # killed before handing it over is answered with the 403 it reports.
+      refute_receive {:docker_event, [:opsmaru_containers, :docker, :request], _, _}, 200
+
       assert {:ok, 1} = Relays.cancel(registry, opts.host_peer)
       assert {"", :eof} = EngineFixture.read_to_eof(backend)
       true = :erlang.resume_process(handler)
 
-      # The engine accepted the upgrade, so the 101 was already committed;
-      # the connection then closes with no stream bytes.
+      # The relay handed the upgrade over before the cancel, so the handler
+      # commits and writes the 101; the connection then closes with no
+      # stream bytes.
       {head, rest} = CowboyFixture.recv_head(:ssl, socket)
       assert head =~ "HTTP/1.1 101 Switching Protocols"
       assert rest == ""

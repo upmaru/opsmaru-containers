@@ -64,12 +64,12 @@ An exit signal works in every phase, including inside `Raw.open/3`, which cannot
 
 During admission, the dial or the upstream handshake, the handler sees the relay exit with `{:shutdown, :cancelled}` and replies 403 `{"message":"Docker stream cancelled by the host"}`, committed with `reason: :cancelled`. An upstream request already sent is never retried.
 
-Once the engine has accepted the upgrade, `Raw.open/3` commits its 101 to the exchange and the relay sends `{:upgrade, response}` to the handler. A cancel from then on is not turned into a 403:
+Once the engine has accepted the upgrade, the relay sends `{:upgrade, response}` to the handler. The handler, not the relay, commits the 101 to the exchange, as it casts `switch_protocol` (`Raw.open/3` is called with `commit_upgrade: false`). A relay's messages reach the handler before its `:DOWN`, so there are two cases:
 
-- the request event has already reported status 101, and the engine has accepted the stream;
-- after the handler casts `switch_protocol`, Cowboy writes the 101 whatever the handler does, so checking for the relay's exit before the cast would only narrow the window, not close it.
+- The relay sent the upgrade before the cancel: the handler commits and casts the switch, and Cowboy writes the 101 whatever the handler does after that, so checking for the relay's exit before the cast would only narrow the window, not close it. `CowboyTunnel.takeover/7` finds the relay gone and closes the connection with no stream bytes, and the exchange stops with status 101 and `reason: :cancelled`.
+- The relay died after the engine accepted but before it sent the upgrade: the handler sees only the `:DOWN` and answers the 403, and the exchange stops with status 403, `outcome: :sent` (the engine saw the request) and `reason: :cancelled`.
 
-So the 101 goes out, `CowboyTunnel.takeover/7` finds the relay gone and closes the connection with no stream bytes, and the exchange stops with status 101 and `reason: :cancelled`.
+Either way the status the exchange reports is the one the client receives. In review of the 0.3.0 release, `Raw.open/3` committed the 101 itself, so a cancel in that window reported 101 while the client got the 403.
 
 ### 4. Plug requests register a guard
 

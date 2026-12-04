@@ -14,8 +14,11 @@
   `host_peer` before the host policy runs, and `Relays.cancel/3` ends every
   relay for a key. It closes the engine stream and the client connection,
   answers a relay still in admission, the dial or the upstream handshake
-  with a 403 (after the engine accepted the upgrade, the 101 is sent and the
-  connection closes), and reports the new telemetry reason `:cancelled`.
+  with a 403 (once the relay has handed the engine's accepted upgrade to the
+  handler, the 101 is sent and the connection closes), and reports the new
+  telemetry reason `:cancelled`. The reported status is always the one the
+  client receives. `Raw.open/3` takes `commit_upgrade: false` for listeners
+  that commit the upgrade where they write it.
   The registry must take duplicate keys.
 - `Docker.Plug` takes the same `:relay_registry`, so `Relays.cancel/3` also
   ends a peer's long Plug responses, such as `docker run`'s `wait`

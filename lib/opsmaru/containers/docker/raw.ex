@@ -43,6 +43,13 @@ defmodule Opsmaru.Containers.Docker.Raw do
   read past its response head. The `backend` is returned unclosed: the
   caller owns it and delivers it to `run/4`. Any other result is
   `{:http, status, headers, body}` with the backend already closed.
+
+  On `{:upgrade, ...}` the response status is committed to the exchange
+  here. A listener that writes the head in another process passes
+  `commit_upgrade: false` and commits it with
+  `Opsmaru.Containers.Docker.Exchange.commit/3` when that process takes the
+  response, so a relay that dies before handing it over reports the status
+  the client actually receives.
   """
   @spec open(module(), map(), keyword()) ::
           {:upgrade, map(), Stream.t(), binary()}
@@ -60,7 +67,9 @@ defmodule Opsmaru.Containers.Docker.Raw do
          {:ok, backend} <- dial(admission.context, deadline) do
       Exchange.sent(exchange, Exchange.dialed_outcome(request.method))
 
-      exchange_phase(request, admission, backend, protocol, framing, deadline, exchange)
+      request
+      |> exchange_phase(admission, backend, protocol, framing, deadline, exchange)
+      |> commit_upgrade(exchange, Keyword.get(options, :commit_upgrade, true))
     else
       {:error, status, message} ->
         refuse(exchange, status, message, Exchange.refusal_reason(status, message))
@@ -69,6 +78,13 @@ defmodule Opsmaru.Containers.Docker.Raw do
         refuse(exchange, status, message, reason)
     end
   end
+
+  defp commit_upgrade({:upgrade, response, _, _} = upgrade, exchange, true) do
+    Exchange.commit(exchange, response.status)
+    upgrade
+  end
+
+  defp commit_upgrade(result, _exchange, _commit?), do: result
 
   defp refuse(exchange, status, message, reason) do
     body = Jason.encode!(%{message: message})
@@ -123,7 +139,6 @@ defmodule Opsmaru.Containers.Docker.Raw do
         # The engine accepted the upgrade: whatever happens from here, the
         # request was seen.
         Exchange.sent(exchange, :sent)
-        Exchange.commit(exchange, response.status)
 
         {:upgrade, normalized_response(response, protocol, admission.maximum), backend,
          response.buffer}
