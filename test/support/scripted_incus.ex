@@ -158,9 +158,13 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   @impl true
-  def exec(client, instance, command, _deadline) do
+  def exec(client, instance, command, deadline) do
     report(client, {:exec, instance, command})
-    get(client, :exec).(instance, command)
+
+    # As in `Native.Incus`, a call past its deadline never reaches Incus.
+    if System.monotonic_time(:millisecond) >= deadline,
+      do: {:error, :deadline},
+      else: get(client, :exec).(instance, command)
   end
 
   @impl true

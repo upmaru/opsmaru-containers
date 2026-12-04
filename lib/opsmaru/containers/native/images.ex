@@ -15,6 +15,7 @@ defmodule Opsmaru.Containers.Native.Images do
   @image_id ~r/\Asha256:([0-9a-f]{64})\z/
   @architectures %{"arm64" => "aarch64", "amd64" => "x86_64"}
   @work "/var/lib/opsmaru-containers/handoff"
+  @cleanup_timeout 10_000
   @metadata_limit 16_777_216
   @lock_interval 50
 
@@ -144,10 +145,16 @@ defmodule Opsmaru.Containers.Native.Images do
           end)
         end
       after
-        backend.exec(engine, instance, ["rm", "-rf", dir], deadline)
+        backend.exec(engine, instance, ["rm", "-rf", dir], cleanup_deadline(deadline))
       end
     end
   end
+
+  # A conversion or upload that used up the request's deadline must still
+  # remove its files, or failed handoffs of different images fill the
+  # engine's disk. Cleanup gets at least its own short bound.
+  defp cleanup_deadline(deadline),
+    do: max(deadline, System.monotonic_time(:millisecond) + @cleanup_timeout)
 
   defp tools(backend, engine, instance, deadline) do
     case backend.exec(engine, instance, ["sh", "-c", @tools], deadline) do

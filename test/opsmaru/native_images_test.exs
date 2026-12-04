@@ -145,6 +145,34 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
     assert_received {:incus, {:exec, "engine", ["rm", "-rf", @dir]}}
   end
 
+  test "a handoff that used up its deadline still removes its files", %{
+    context: context,
+    engine_client: engine_client
+  } do
+    test = self()
+
+    ScriptedIncus.update(engine_client, fn state ->
+      exec = fn
+        _, ["sh", "-c", _, "handoff" | _] ->
+          Process.sleep(300)
+          {:ok, %{status: 1, stdout: "", stderr: "context deadline exceeded"}}
+
+        _, ["rm", "-rf", dir] ->
+          send(test, {:removed, dir})
+          {:ok, %{status: 0, stdout: "", stderr: ""}}
+
+        _, _ ->
+          {:ok, %{status: 0, stdout: "", stderr: ""}}
+      end
+
+      %{state | exec: exec}
+    end)
+
+    deadline = System.monotonic_time(:millisecond) + 200
+    assert {:error, 500, _} = Images.ensure_image(context, @image_id, "arm64", deadline)
+    assert_received {:removed, @dir}
+  end
+
   test "concurrent handoffs of one image upload it once", %{
     context: context,
     native: native,
