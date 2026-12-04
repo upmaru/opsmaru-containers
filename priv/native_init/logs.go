@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -47,41 +48,55 @@ func (record logRecord) encode() []byte {
 	return out
 }
 
-// decodeLogs reads one log file: the magic, then records until EOF.
-func decodeLogs(reader io.Reader) ([]logRecord, error) {
+// scanLogs reads one log file: the magic, then records until EOF. It calls
+// visit with each whole record and returns how many it read. One buffer is
+// reused, so a record's Data is valid only during its call, and scanning a
+// file of any size holds one record at a time.
+func scanLogs(reader io.Reader, visit func(logRecord)) (int, error) {
 	magic := make([]byte, len(logMagic))
 	if _, err := io.ReadFull(reader, magic); err != nil {
-		return nil, fmt.Errorf("read magic: %w", err)
+		return 0, fmt.Errorf("read magic: %w", err)
 	}
 	if string(magic) != logMagic {
-		return nil, errors.New("bad log magic")
+		return 0, errors.New("bad log magic")
 	}
-	var records []logRecord
 	header := make([]byte, recordHeader)
+	data := make([]byte, recordMax)
+	count := 0
 	for {
 		if _, err := io.ReadFull(reader, header); err != nil {
 			if errors.Is(err, io.EOF) {
-				return records, nil
+				return count, nil
 			}
-			return records, err
+			return count, err
 		}
 		size := binary.BigEndian.Uint32(header[14:18])
 		stream := header[0]
 		if size == 0 || size > recordMax || (stream != streamStdout && stream != streamStderr) || header[1]&^partialFlag != 0 {
-			return records, errors.New("malformed log record")
+			return count, errors.New("malformed log record")
 		}
-		data := make([]byte, size)
-		if _, err := io.ReadFull(reader, data); err != nil {
-			return records, io.ErrUnexpectedEOF
+		if _, err := io.ReadFull(reader, data[:size]); err != nil {
+			return count, io.ErrUnexpectedEOF
 		}
-		records = append(records, logRecord{
+		visit(logRecord{
 			Stream: stream,
 			Flags:  header[1],
 			Run:    binary.BigEndian.Uint32(header[2:6]),
 			Time:   int64(binary.BigEndian.Uint64(header[6:14])),
-			Data:   data,
+			Data:   data[:size],
 		})
+		count++
 	}
+}
+
+// decodeLogs reads one log file into memory, for tests and small files.
+func decodeLogs(reader io.Reader) ([]logRecord, error) {
+	var records []logRecord
+	_, err := scanLogs(reader, func(record logRecord) {
+		record.Data = slices.Clone(record.Data)
+		records = append(records, record)
+	})
+	return records, err
 }
 
 // Logger owns the log directory. One goroutine writes records in the order
@@ -221,15 +236,15 @@ func (logger *Logger) openCurrent() error {
 	if err != nil {
 		return logger.openNext()
 	}
-	records, decodeErr := decodeLogsFile(file)
-	if len(records) > 0 {
-		logger.lastRun = records[len(records)-1].Run
-	}
+	// Only the newest run and whether the file is whole matter here, so the
+	// records are scanned, not kept: a large file must not cost its size in
+	// memory before the process starts.
+	count, decodeErr := scanLogsFile(file, func(record logRecord) { logger.lastRun = record.Run })
 	info, statErr := file.Stat()
 	if decodeErr != nil || statErr != nil || info.Size() >= logger.maxSize {
 		file.Close()
 		if decodeErr != nil {
-			warn("log file %s is damaged after %d records; starting a new file", path, len(records))
+			warn("log file %s is damaged after %d records; starting a new file", path, count)
 		}
 		return logger.openNext()
 	}
@@ -242,11 +257,11 @@ func (logger *Logger) openCurrent() error {
 	return nil
 }
 
-func decodeLogsFile(file *os.File) ([]logRecord, error) {
+func scanLogsFile(file *os.File, visit func(logRecord)) (int, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+		return 0, err
 	}
-	return decodeLogs(file)
+	return scanLogs(bufio.NewReaderSize(file, 64<<10), visit)
 }
 
 func (logger *Logger) openNext() error {

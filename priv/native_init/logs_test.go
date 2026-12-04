@@ -138,6 +138,33 @@ func TestRotationKeepsNumberedFiles(t *testing.T) {
 	logger.Close()
 }
 
+// Continuing a log scans it without keeping its records: the allocations
+// of opening a file of 20 000 records do not grow with the records.
+func TestContinuingALogDoesNotHoldItsRecords(t *testing.T) {
+	dir := t.TempDir()
+	var buffer bytes.Buffer
+	buffer.WriteString(logMagic)
+	for i := 0; i < 20_000; i++ {
+		buffer.Write(logRecord{Stream: streamStdout, Run: uint32(1 + i/10_000), Time: int64(i), Data: []byte("line\n")}.encode())
+	}
+	mustWrite(t, filepath.Join(dir, "0000000003.log"), buffer.String())
+
+	logger := &Logger{dir: dir, maxSize: 1 << 30, maxFiles: 5}
+	allocs := testing.AllocsPerRun(3, func() {
+		logger.lastRun = 0
+		if err := logger.openCurrent(); err != nil {
+			t.Fatal(err)
+		}
+		logger.file.Close()
+	})
+	if logger.lastRun != 2 || logger.number != 3 || logger.size != int64(buffer.Len()) {
+		t.Fatalf("continued %d run %d size %d", logger.number, logger.lastRun, logger.size)
+	}
+	if allocs > 100 {
+		t.Fatalf("%v allocations to continue a log", allocs)
+	}
+}
+
 func TestDamagedFileStartsANewOne(t *testing.T) {
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "0000000004.log"), logMagic+"garbage")
