@@ -11,6 +11,7 @@ Task 7 of [add-native-oci-engine](../openspec/changes/add-native-oci-engine/task
 - Client: the pinned Docker CLI 29.10.0 with a fresh configuration. Image: `alpine:3.22` (`49340b34…`), already in the nested engine.
 - Listener: [`scripts/acceptance/native_listener.exs`](../scripts/acceptance/native_listener.exs) served this checkout on two owner-private Unix sockets. Creates on `nested.sock` stayed nested, and creates on `native.sock` ran native. Every bind source mapped to one directory that both servers could see.
 - **Dependency patch:** `opsmaru_incus` 0.2.10 was patched locally to open an exec session's `control` websocket first (see findings). Without it, the image handoff failed every time. Native containers need an `opsmaru_incus` release with that fix before they ship.
+  opsmaru_incus 0.2.11 (2026-12-04) has that fix, and the library now requires `~> 0.2.11`. This run has not been repeated on the unpatched release.
 - Raw logs, reports and telemetry are kept in the consumer's ignored spike directory.
 
 **Verdict:** on the final code, the differential passed 21 of 21 runs (7 cases, 3 runs each), plus 24 more runs of the two foreground cases, with native timings close to nested. The native-only checks below passed. Reaching that took fixes for the real-Incus findings below. Fixes in the library's own modules have fixture tests that fail without them. Fixes inside `Native.Incus`, the adapter over `opsmaru_incus`, are exercised only against real Incus, as before.

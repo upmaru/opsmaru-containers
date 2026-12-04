@@ -63,6 +63,6 @@ Not in this change:
   - `Nested.Target` or a sibling target carrying the native project and shim binaries;
   - admission and route dispatch (per-container resolution);
   - `priv/docker/routes.json` (a `native` field on container routes) and the evidence ledger.
-- **Dependencies:** `opsmaru_incus ~> 0.2.10` stays the only route to Incus. Native containers use its instance, exec, files, SFTP, events and split image upload. The Incus server needs `instance_oci`. The engine image needs skopeo and umoci.
+- **Dependencies:** `opsmaru_incus ~> 0.2.11` stays the only route to Incus. 0.2.11 opens an exec session's control channel first, which the image handoff needs. Native containers use its instance, exec, files, SFTP, events and split image upload. The Incus server needs `instance_oci`. The engine image needs skopeo and umoci.
 - **Hosts** opt in per container. Hosts that never implement `select_engine/2` keep today's behaviour exactly. Hosts that do opt in build the shim for each guest architecture. They also choose the native project's root size and network.
 - **Evidence:** fixture, real-Incus and consumer evidence per native route. A native route also needs a differential case that runs the same workflow against nested and native containers and compares results. Nested passthrough evidence never counts for a native route.

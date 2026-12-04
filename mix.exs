@@ -48,7 +48,7 @@ defmodule OpsmaruContainers.MixProject do
     [
       # The only route to Incus. This library never opens its own backend
       # connection; hosts pass opsmaru_incus connections on every call.
-      {:opsmaru_incus, "~> 0.2.10"},
+      {:opsmaru_incus, "~> 0.2.11"},
       {:jason, "~> 1.4"},
       {:yamerl, "~> 0.10"},
       {:telemetry, "~> 1.3", optional: true},
