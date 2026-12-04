@@ -120,8 +120,12 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       "Content-Length: #{byte_size(@exec_body)}\r\n\r\n" <> @exec_body <> extra
   end
 
-  defp accept_upgrade(engine, tail) do
-    backend = EngineFixture.accept(engine)
+  # A Go client is a freshly built binary: its first launch can take
+  # seconds on a loaded macOS host before it dials, so its tests wait longer.
+  @go_dial_timeout 10_000
+
+  defp accept_upgrade(engine, tail, timeout \\ 2_000) do
+    backend = EngineFixture.accept(engine, timeout)
     {head, body, rest} = EngineFixture.read_request(backend)
     :ok = :gen_tcp.send(backend, EngineFixture.upgraded(tail))
     {backend, head, body, rest}
@@ -222,7 +226,7 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       listener = teals_listener(engine)
       port = GoClient.run(GoClient.build!(), listener, "client-first")
 
-      {backend, _head, _body, rest} = accept_upgrade(engine, "")
+      {backend, _head, _body, rest} = accept_upgrade(engine, "", @go_dial_timeout)
       assert {"client-input", :eof} = EngineFixture.read_to_eof(backend, rest)
 
       # Written after the client's stdin EOF: lost on OTP :ssl, kept on teals.
@@ -247,7 +251,7 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       listener = teals_listener(engine)
       port = GoClient.run(GoClient.build!(), listener, "no-stdin")
 
-      {backend, _head, _body, rest} = accept_upgrade(engine, "")
+      {backend, _head, _body, rest} = accept_upgrade(engine, "", @go_dial_timeout)
       assert {"", :eof} = EngineFixture.read_to_eof(backend, rest)
 
       :ok = :gen_tcp.send(backend, "first ")
@@ -268,7 +272,7 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       listener = teals_listener(engine)
       port = GoClient.run(GoClient.build!(), listener, "big-stdin")
 
-      {backend, _head, _body, rest} = accept_upgrade(engine, "")
+      {backend, _head, _body, rest} = accept_upgrade(engine, "", @go_dial_timeout)
       {input, :eof} = EngineFixture.read_to_eof(backend, rest, 5_000)
       expected = for i <- 0..(1_048_576 - 1), into: <<>>, do: <<rem(i, 251)>>
       assert input == expected
@@ -290,7 +294,7 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       listener = teals_listener(engine)
       port = GoClient.run(GoClient.build!(), listener, "engine-first")
 
-      {backend, _head, _body, ""} = accept_upgrade(engine, "")
+      {backend, _head, _body, ""} = accept_upgrade(engine, "", @go_dial_timeout)
       :ok = :gen_tcp.send(backend, "all-output")
       :ok = :gen_tcp.shutdown(backend, :write)
 
@@ -383,7 +387,7 @@ defmodule Opsmaru.Containers.Docker.CowboyTealsTest do
       for start <- [&CowboyFixture.start_tls/1, &CowboyFixture.start_teals/1] do
         listener = start.(peer_opts(context, :go, relay_registry: registry))
         port = GoClient.run(client, listener, "hold")
-        {backend, _head, _body, _rest} = accept_upgrade(engine, "")
+        {backend, _head, _body, _rest} = accept_upgrade(engine, "", @go_dial_timeout)
         :ok = :gen_tcp.send(backend, "partial-output")
         eventually(fn -> Relays.list(registry, {context, self(), :go}) != [] end)
         Process.sleep(100)
