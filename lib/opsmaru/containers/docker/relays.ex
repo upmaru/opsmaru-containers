@@ -66,11 +66,13 @@ defmodule Opsmaru.Containers.Docker.Relays do
   connection closes once the socket's owner is gone (OTP `:ssl` at once,
   teals within its `close_timeout`). The exchange's stop event reports
   `reason: :cancelled`. A relay cancelled during admission, the dial or the
-  upstream handshake is answered with a Docker-shaped 403. Once the engine
-  has accepted the upgrade the 101 is committed, so a relay cancelled after
-  that, even before Cowboy writes the 101, sends the 101 and then closes the
-  connection. An upstream request that may have been accepted is never
-  retried.
+  upstream handshake is answered with a Docker-shaped 403. Once the relay
+  has handed the engine's accepted upgrade to the handler, a relay cancelled
+  after that, even before Cowboy writes the 101, sends the 101 and then
+  closes the connection. A cancel between the engine's acceptance and that
+  handoff still gets the 403, with `outcome: :sent`: the status the exchange
+  reports is always the one the client receives. An upstream request that
+  may have been accepted is never retried.
 
   On TLS both OTP `:ssl` and teals end a cancelled connection with
   `close_notify`, so a client reads a clean end of a raw stream. `docker
@@ -107,7 +109,7 @@ defmodule Opsmaru.Containers.Docker.Relays do
 
   @doc false
   # The exit reason `cancel/3` sends; the handler answers a relay that exits
-  # with it before the engine accepted the upgrade with a 403.
+  # with it before handing over an accepted upgrade with a 403.
   def exit_reason, do: @exit
 
   @doc false

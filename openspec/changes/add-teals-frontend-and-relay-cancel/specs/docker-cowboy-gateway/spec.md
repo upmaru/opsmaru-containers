@@ -28,7 +28,7 @@ The Cowboy frontend stream SHALL take its socket message tags from the Ranch tra
 
 ### Requirement: Host cancellation of raw relays
 
-`Docker.CowboyHandler` SHALL accept an optional `:relay_registry`, the name of a host-started `Registry` with duplicate keys. With it, each raw relay SHALL register itself under the request's `host_peer` before the host policy runs for that request. If registration fails, or `host_peer` is unset, the relay SHALL answer a Docker-shaped 503 with `reason: :not_ready` and SHALL NOT dial. `Opsmaru.Containers.Docker.Relays` SHALL list the relays registered under a key and SHALL cancel them. A cancelled relay SHALL end in any phase, close its backend and its client connection, and stop its exchange with `reason: :cancelled`. A relay cancelled during admission, the dial or the upstream handshake SHALL be answered with a Docker-shaped 403 and SHALL NOT be retried. A relay cancelled after the engine accepted the upgrade SHALL send the committed 101 and then close the connection with no stream bytes. The library SHALL start no process for the registry. Without `:relay_registry`, the handler SHALL behave as before.
+`Docker.CowboyHandler` SHALL accept an optional `:relay_registry`, the name of a host-started `Registry` with duplicate keys. With it, each raw relay SHALL register itself under the request's `host_peer` before the host policy runs for that request. If registration fails, or `host_peer` is unset, the relay SHALL answer a Docker-shaped 503 with `reason: :not_ready` and SHALL NOT dial. `Opsmaru.Containers.Docker.Relays` SHALL list the relays registered under a key and SHALL cancel them. A cancelled relay SHALL end in any phase, close its backend and its client connection, and stop its exchange with `reason: :cancelled`. A relay cancelled during admission, the dial or the upstream handshake SHALL be answered with a Docker-shaped 403 and SHALL NOT be retried. A relay cancelled after it handed the engine's accepted upgrade to the handler SHALL send the 101 and then close the connection with no stream bytes. The status the exchange reports SHALL be the status the client receives. The library SHALL start no process for the registry. Without `:relay_registry`, the handler SHALL behave as before.
 
 #### Scenario: Certificate revoked during streams
 
@@ -47,8 +47,8 @@ The Cowboy frontend stream SHALL take its socket message tags from the Ranch tra
 
 #### Scenario: Cancelled after the engine accepted the upgrade
 
-- **WHEN** the host cancels a relay after the engine accepted the upgrade but before the handler cast the switch to Cowboy
-- **THEN** the client receives the 101 followed by a closed connection with no stream bytes, and the exchange stops with status 101 and `reason: :cancelled`
+- **WHEN** the host cancels a relay after the engine accepted the upgrade and the relay handed it to the handler, but before the handler cast the switch to Cowboy
+- **THEN** the client receives the 101 followed by a closed connection with no stream bytes, the exchange reports no status before the handler takes the upgrade, and it stops with status 101 and `reason: :cancelled`
 
 #### Scenario: Registry not running for a raw relay
 

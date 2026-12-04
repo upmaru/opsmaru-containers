@@ -116,7 +116,8 @@ request.
   dockerd writes `101 UPGRADED`. The headers are identical. Docker clients
   check the status code only.
 
-The 101 is sent only after the engine accepted the upgrade. If the handler
+The 101 is sent only after the engine accepted the upgrade, and the
+handler commits it to the exchange when it casts the switch. If the handler
 process dies first, or Cowboy does not take over within `:handoff_timeout`,
 the relay closes the backend. The upstream request may already have been
 accepted, so it is never retried.

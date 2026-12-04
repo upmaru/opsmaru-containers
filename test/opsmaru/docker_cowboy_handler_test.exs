@@ -78,8 +78,12 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
   end
 
   # The engine-side 101 after it read the exec start request.
-  defp accept_upgrade(engine, tail) do
-    backend = EngineFixture.accept(engine)
+  # A Go client is a freshly built binary: its first launch can take
+  # seconds on a loaded macOS host before it dials, so its tests wait longer.
+  @go_dial_timeout 10_000
+
+  defp accept_upgrade(engine, tail, timeout \\ 2_000) do
+    backend = EngineFixture.accept(engine, timeout)
     {head, body, rest} = EngineFixture.read_request(backend)
     :ok = :gen_tcp.send(backend, EngineFixture.upgraded(tail))
     {backend, head, body, rest}
@@ -629,7 +633,7 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
       listener = tls_listener(engine)
       port = GoClient.run(client, listener, "engine-first")
 
-      {backend, _head, _body, rest} = accept_upgrade(engine, "")
+      {backend, _head, _body, rest} = accept_upgrade(engine, "", @go_dial_timeout)
       assert rest == ""
       :ok = :gen_tcp.send(backend, "all-output")
       :ok = :gen_tcp.shutdown(backend, :write)
@@ -652,7 +656,7 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
       listener = tls_listener(engine)
       port = GoClient.run(client, listener, "client-first")
 
-      {backend, _head, _body, rest} = accept_upgrade(engine, "")
+      {backend, _head, _body, rest} = accept_upgrade(engine, "", @go_dial_timeout)
       {input, :eof} = EngineFixture.read_to_eof(backend, rest)
       assert input == "client-input"
 

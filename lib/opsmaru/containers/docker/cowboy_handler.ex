@@ -93,9 +93,11 @@ if Code.ensure_loaded?(:cowboy_req) do
     `:relay_registry`, the host can end every relay registered under a
     `host_peer` with `Opsmaru.Containers.Docker.Relays.cancel/3`. A relay
     cancelled during admission, the dial or the upstream handshake is
-    answered with a Docker-shaped 403. Once the engine has accepted the
-    upgrade the 101 is committed, so a later cancel closes the connection
-    after the 101.
+    answered with a Docker-shaped 403. Once the relay has handed the
+    engine's accepted upgrade to the handler, the 101 is committed and a
+    later cancel closes the connection after it. A cancel in the brief
+    window after the engine accepted but before that handoff still gets the
+    403, with `outcome: :sent` because the engine saw the request.
     """
 
     @behaviour :cowboy_handler
@@ -410,7 +412,11 @@ if Code.ensure_loaded?(:cowboy_req) do
       end
     end
 
+    # The 101 is committed here, where Cowboy is told to write it, not in
+    # the relay: a relay cancelled before it handed the upgrade over is
+    # answered with a 403, and that is the status the exchange reports.
     defp switch(req, exchange, relay, ref, response) do
+      Exchange.commit(exchange, response.status)
       Exchange.transfer(exchange, relay)
       send(relay, {ref, :handoff})
 
@@ -434,11 +440,13 @@ if Code.ensure_loaded?(:cowboy_req) do
       {:ok, req, :caller_closed}
     end
 
-    # `Relays.cancel/3` ended the relay before the engine accepted the
-    # upgrade. The exchange already recorded `:cancelled`. A relay cancelled
-    # after it sent `{:upgrade, _}` is not seen here: the 101 is already
-    # committed, Cowboy still writes it, and `CowboyTunnel.takeover/7` finds
-    # the relay gone and closes the connection.
+    # `Relays.cancel/3` ended the relay before it handed an accepted upgrade
+    # to this handler. The exchange already recorded `:cancelled`; if the
+    # engine had accepted the upgrade, its outcome is `:sent`. A relay
+    # cancelled after it sent `{:upgrade, _}` is not seen here: that message
+    # arrives before its `:DOWN`, so the handler commits and writes the 101,
+    # and `CowboyTunnel.takeover/7` finds the relay gone and closes the
+    # connection.
     defp relay_down(req, exchange, reason) do
       if reason == Relays.exit_reason() do
         reply_refusal(req, exchange, 403, "Docker stream cancelled by the host", :cancelled)
@@ -495,7 +503,8 @@ if Code.ensure_loaded?(:cowboy_req) do
         Raw.open(state.host, request,
           admission_deadline: state.admission_deadline,
           deadline: state.open_deadline,
-          exchange: state.exchange
+          exchange: state.exchange,
+          commit_upgrade: false
         )
 
       send(watcher, :opened)

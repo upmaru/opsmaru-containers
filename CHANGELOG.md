@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-04
 
 - `Docker.CowboyHandler` serves raw streams on `Teals.Ranch` listeners
   (the `teals` package, a rustls TLS 1.3 Ranch transport).
@@ -14,8 +14,11 @@
   `host_peer` before the host policy runs, and `Relays.cancel/3` ends every
   relay for a key. It closes the engine stream and the client connection,
   answers a relay still in admission, the dial or the upstream handshake
-  with a 403 (after the engine accepted the upgrade, the 101 is sent and the
-  connection closes), and reports the new telemetry reason `:cancelled`.
+  with a 403 (once the relay has handed the engine's accepted upgrade to the
+  handler, the 101 is sent and the connection closes), and reports the new
+  telemetry reason `:cancelled`. The reported status is always the one the
+  client receives. `Raw.open/3` takes `commit_upgrade: false` for listeners
+  that commit the upgrade where they write it.
   The registry must take duplicate keys.
 - `Docker.Plug` takes the same `:relay_registry`, so `Relays.cancel/3` also
   ends a peer's long Plug responses, such as `docker run`'s `wait`
@@ -32,13 +35,20 @@
   `reason: :not_ready`. A relay or request that cannot register is refused
   with a 503 before any dial, and so is one without a peer key (`host_peer`
   or `:opsmaru_containers_peer` unset) while a registry is configured.
-
 - `Docker.CowboyHandler` forwards repeated `X-Docker-Expose-Session-Grpc-Method`
   request headers as separate headers. Cowboy joins repeated headers into one
   value, which hid every BuildKit session method from dockerd, so
   `docker buildx build` with the Docker driver failed with
   `no local sources enabled`. Found by Macus's qualification spike on an
   owner-private Unix socket.
+- Evidence for this release is fixture tests: loopback OTP `:ssl`, TCP and
+  `Teals.Ranch` listeners against a scripted engine, with OTP and Go
+  `crypto/tls` clients. Separately, Macus's own acceptance of `develop` at
+  `5d839dc` on its isolated teals runtime passed 3 of 3 runs: its Docker CLI
+  gate cases, BuildKit, a two-peer cancel covering raw relays and Plug
+  requests, and the 503 for a client without a peer key. That evidence is
+  Macus-owned; it did not exercise the 403 during admission or the
+  `:not_ready` ending after a registry stops.
 
 ## 0.2.0 — 2026-11-26
 
