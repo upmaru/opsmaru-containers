@@ -151,3 +151,16 @@ Tasks 2.1 and 2.2 are library code with unit tests. Tasks 2.3 to 2.10 run with e
   - Result: the README's design summary and status cover native containers. `docs/embedding.md` has opt-in, shim, engine and project preparation, translation and refusals, recorded differences (container-written logs and exit status, forced stops, init, hostname files, health checks, volumes, `/dev/shm`, names, listing), images and auto-remove, keeping Compose nested, and how to run the native acceptance.
 - [x] 7.4 Run `mise run check`.
   - Result: passed, with 265 tests, the reference and ledger check, strict OpenSpec validation and both Go helper checks.
+- [ ] 7.5 Add differential cases for the routes that have fixture and real-Incus evidence but no differential: pause and unpause, restart, exec resize and container prune. With explicit opt-in, run them against isolated Incus before recording differential evidence for those routes. Leave unchecked until run.
+  - Cases added 2026-12-05 to `test/acceptance/native_differential.mjs`, not yet run against real Incus:
+    - pause and unpause with their conflicts, the paused listing and exec while paused;
+    - restart of a running and of a stopped container;
+    - a TTY exec's console size, a resize while attached and a resize after it ends. The CLI resizes only from a terminal, so this case sends the CLI's requests through the Engine API;
+    - container prune with a label filter over created, exited, running and differently labelled containers.
+  - Prune's reclaimed space is normalised, a recorded difference. The resize case's HTTP and upgrade handling was checked against a local fake engine only, which is not evidence.
+  - Reading dockerd 29.10.0's source for these cases found native answers that differed. They now follow dockerd, with fixture tests:
+    - lowercase `container … is already paused` and `container … is not running` for pause and kill;
+    - 500 for unpause of a container that is not paused;
+    - the paused-exec conflict naming the container as the request did.
+
+    `coverage.json` keeps these routes without differential evidence.

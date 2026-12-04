@@ -19,6 +19,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { request as httpRequest } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -66,6 +67,82 @@ function dockerAsync(engine, args) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The Engine API directly, for what the CLI only does from a terminal.
+function api(engine, method, path, body) {
+  const payload = body === undefined ? "" : JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const call = httpRequest(
+      {
+        socketPath: sockets[engine],
+        method,
+        path,
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+      },
+      (response) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => (text += chunk));
+        response.on("end", () => resolve({ status: response.statusCode, body: parsed(text) }));
+      },
+    );
+    call.on("error", reject);
+    call.end(payload);
+  });
+}
+
+function parsed(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+// An attached exec start: the upgrade's status and media type, and the raw
+// TTY output until the engine closes the stream.
+function hijack(engine, path, body) {
+  const payload = JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const call = httpRequest({
+      socketPath: sockets[engine],
+      method: "POST",
+      path,
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload),
+        Connection: "Upgrade",
+        Upgrade: "tcp",
+      },
+    });
+    call.on("upgrade", (response, socket, head) => {
+      const stream = { status: response.statusCode, type: response.headers["content-type"], output: head.toString() };
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk) => (stream.output += chunk));
+      stream.socket = socket;
+      stream.done = new Promise((done) => socket.on("close", done));
+      resolve(stream);
+    });
+    call.on("response", (response) => {
+      let text = "";
+      response.on("data", (chunk) => (text += chunk));
+      response.on("end", () =>
+        resolve({ status: response.statusCode, type: response.headers["content-type"], output: text, done: Promise.resolve() }),
+      );
+    });
+    call.on("error", reject);
+    call.end(payload);
+  });
+}
+
+async function within(condition, timeout = 10_000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (condition()) return true;
+    await sleep(100);
+  }
+  return false;
+}
 
 async function until(engine, name, predicate, timeout = 20_000) {
   const end = Date.now() + timeout;
@@ -209,6 +286,119 @@ const cases = {
     const rm = docker(engine, ["rm", "--force", `${name}-renamed`]);
     return { create: create.exit, fields, start: start.exit, inside, rename: rename.exit, renamed, rm: rm.exit };
   },
+
+  async "pause and unpause, their conflicts, exec while paused"(engine) {
+    const name = `${tag}-pause`;
+    docker(engine, ["run", "-d", "--name", name, image, "sh", "-c", "echo ready; exec sleep 600"]);
+    await until(engine, name, (logs) => logs.stdout.includes("ready"));
+    const fields = ["State.Status", "State.Running", "State.Paused"];
+    const paused = () =>
+      docker(engine, ["ps", "--filter", "status=paused", "--format", "{{.Names}} {{.State}}"])
+        .stdout.split("\n")
+        .filter((line) => line.includes(tag));
+    const pause = docker(engine, ["pause", name]);
+    const pausedState = pick(inspect(engine, name), fields);
+    const listed = paused();
+    const pauseAgain = docker(engine, ["pause", name]);
+    const execPaused = docker(engine, ["exec", name, "true"]);
+    const unpause = docker(engine, ["unpause", name]);
+    const unpausedState = pick(inspect(engine, name), fields);
+    const unpauseAgain = docker(engine, ["unpause", name]);
+    const execUnpaused = docker(engine, ["exec", name, "echo", "alive"]);
+    docker(engine, ["create", "--name", `${name}-created`, image, "true"]);
+    const pauseCreated = docker(engine, ["pause", `${name}-created`]);
+    const rm = docker(engine, ["rm", "--force", name, `${name}-created`]);
+    return {
+      pause,
+      pausedState,
+      listed,
+      pauseAgain,
+      execPaused,
+      unpause,
+      unpausedState,
+      unpauseAgain,
+      execUnpaused,
+      pauseCreated,
+      relisted: paused(),
+      rm: rm.exit,
+    };
+  },
+
+  async "restart a running and a stopped container"(engine) {
+    const name = `${tag}-restart`;
+    const script = 'trap "echo bye; exit 0" TERM; echo start; while :; do sleep 0.1; done';
+    const starts = (count) => (logs) => logs.stdout.split("start").length > count;
+    docker(engine, ["run", "-d", "--name", name, image, "sh", "-c", script]);
+    const ready = await until(engine, name, starts(1));
+    const fields = ["State.Status", "State.Running", "State.ExitCode", "RestartCount"];
+    const restart = docker(engine, ["restart", "--timeout", "5", name]);
+    const restarted = await until(engine, name, starts(2));
+    const running = pick(inspect(engine, name), fields);
+    const stop = docker(engine, ["stop", "--timeout", "5", name]);
+    const stopped = pick(inspect(engine, name), fields);
+    const restartStopped = docker(engine, ["restart", "--timeout", "5", name]);
+    const again = await until(engine, name, starts(3));
+    const runningAgain = pick(inspect(engine, name), fields);
+    const logs = docker(engine, ["logs", name]);
+    const rm = docker(engine, ["rm", "--force", name]);
+    return { ready, restart, restarted, running, stop, stopped, restartStopped, again, runningAgain, logs, rm: rm.exit };
+  },
+
+  // The CLI resizes an exec only from a terminal, so this case sends the
+  // CLI's requests itself: create and start with a console size, resize while
+  // attached, and the late resize the CLI can send after a short exec ends.
+  async "TTY exec console size, resize while attached, late resize"(engine) {
+    const name = `${tag}-resize`;
+    docker(engine, ["run", "-d", "--name", name, image, "sh", "-c", "echo ready; exec sleep 600"]);
+    await until(engine, name, (logs) => logs.stdout.includes("ready"));
+    const create = await api(engine, "POST", `/containers/${name}/exec`, {
+      AttachStdin: true,
+      AttachStdout: true,
+      AttachStderr: true,
+      Tty: true,
+      ConsoleSize: [40, 100],
+      Cmd: ["sh", "-c", "stty size; sleep 2; stty size"],
+    });
+    const id = create.body.Id;
+    const stream = await hijack(engine, `/exec/${id}/start`, { Detach: false, Tty: true, ConsoleSize: [40, 100] });
+    const sized = await within(() => stream.output.includes("\n"));
+    const resize = await api(engine, "POST", `/exec/${id}/resize?h=30&w=90`);
+    const ended = await Promise.race([stream.done.then(() => true), sleep(20_000).then(() => false)]);
+    if (!ended) stream.socket?.destroy();
+    const exec = pick((await api(engine, "GET", `/exec/${id}/json`)).body, ["Running", "ExitCode", "ProcessConfig.tty"]);
+    const lateResize = await api(engine, "POST", `/exec/${id}/resize?h=30&w=90`);
+    const rm = docker(engine, ["rm", "--force", name]);
+    return {
+      create: create.status,
+      start: { status: stream.status, type: stream.type, output: stream.output },
+      sized,
+      resize,
+      ended,
+      exec,
+      lateResize,
+      rm: rm.exit,
+    };
+  },
+
+  async "container prune with a label filter"(engine) {
+    const name = `${tag}-prune`;
+    const label = (value) => ["--label", `opsmaru.differential=${value}`];
+    docker(engine, ["create", "--name", `${name}-created`, ...label(tag), image, "true"]);
+    docker(engine, ["run", "--name", `${name}-exited`, ...label(tag), image, "true"]);
+    docker(engine, ["run", "--name", `${name}-keep`, ...label(`${tag}-keep`), image, "true"]);
+    docker(engine, ["run", "-d", "--name", `${name}-running`, ...label(tag), image, "sh", "-c", "echo ready; exec sleep 600"]);
+    await until(engine, `${name}-running`, (logs) => logs.stdout.includes("ready"));
+    const remaining = () =>
+      docker(engine, ["ps", "-a", "--filter", "label=opsmaru.differential", "--format", "{{.Names}} {{.State}}"])
+        .stdout.split("\n")
+        .filter((line) => line.includes(tag))
+        .sort();
+    const before = remaining();
+    const prune = docker(engine, ["container", "prune", "--force", "--filter", `label=opsmaru.differential=${tag}`]);
+    const after = remaining();
+    const rm = docker(engine, ["rm", "--force", `${name}-keep`, `${name}-running`]);
+    return { before, prune, after, rm: rm.exit };
+  },
 };
 
 // Differences recorded in docs/embedding.md, applied to both engines' results.
@@ -218,6 +408,10 @@ const normalisations = [
     apply: (text) => text.replace(/\b[0-9a-f]{64}\b/g, "<id>").replace(/\boc-[0-9a-f]{12}\b/g, "<instance>"),
   },
   { name: "run-scoped names", apply: (text) => text.replaceAll(tag, "<tag>") },
+  {
+    name: "prune's SpaceReclaimed counts only the nested engine",
+    apply: (text) => text.replace(/Total reclaimed space: [^\\"]*/g, "Total reclaimed space: <reclaimed>"),
+  },
 ];
 
 function normalise(value) {
@@ -261,7 +455,10 @@ try {
   }
 } finally {
   for (const engine of ["nested", "native"]) {
-    for (const suffix of ["fg", "stop", "kill", "exec", "logs", "fields", "fields-renamed"]) {
+    for (const suffix of [
+      "fg", "stop", "kill", "exec", "logs", "fields", "fields-renamed", "pause", "pause-created", "restart",
+      "resize", "prune-created", "prune-exited", "prune-keep", "prune-running",
+    ]) {
       docker(engine, ["rm", "--force", `${tag}-${suffix}`]);
     }
   }

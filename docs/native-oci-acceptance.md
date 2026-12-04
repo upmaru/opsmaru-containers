@@ -53,7 +53,7 @@ These ran against the native socket alone, after the differential, on the final 
 `priv/docker/coverage.json` records native evidence in a separate `native` object on every route that has a `native` field. The routes come from the listener's telemetry for one more differential pass and the native-only checks, not from reasoning about the CLI.
 
 - **Fixture, differential and real-Incus evidence:** create, list, inspect, start, stop, kill, wait, logs, attach, rename, remove, exec create, exec start and exec inspect.
-- **Fixture and real-Incus evidence only,** so not verified for native: pause, unpause, restart, prune and exec resize. The differential has no case for them yet.
+- **Fixture and real-Incus evidence only,** so not verified for native: pause, unpause, restart, prune and exec resize. The differential had no case for them in this run. Cases were added on 2026-12-05 (task 7.5) and have not been run yet.
 - **Refusals answered against real Incus:** `GET /archive`, `export`, `changes`, `top`, `stats` and `update`. The `top` refusal also has a fixture test.
 - **No native evidence:** `HEAD` and `PUT /archive`, websocket attach and container resize. They share the refusal path, but no check sent them.
 
