@@ -318,6 +318,35 @@ defmodule Opsmaru.Containers.Native.TranslateTest do
     assert t.config["limits.cpu.allowance"] == "50ms/200ms"
   end
 
+  test "a CPU limit keeps its exact ratio in whole milliseconds, or is refused" do
+    allowance = fn host ->
+      {:ok, prepared} = Translate.prepare(%{"Image" => "a", "HostConfig" => host}, nil)
+      {:ok, t} = Translate.finish(prepared, @image)
+      t.config["limits.cpu.allowance"]
+    end
+
+    # 1.5 ms per 100 ms is scaled, never rounded up to 2ms/100ms.
+    assert allowance.(%{"NanoCpus" => 15_000_000}) == "3ms/200ms"
+    assert allowance.(%{"NanoCpus" => 10_000_000}) == "1ms/100ms"
+    assert allowance.(%{"NanoCpus" => 2_500_000_000}) == "250ms/100ms"
+    assert allowance.(%{"CpuQuota" => 1_500, "CpuPeriod" => 100_000}) == "3ms/200ms"
+    assert allowance.(%{"CpuQuota" => 25_000, "CpuPeriod" => 12_500}) == "50ms/25ms"
+
+    # No factor makes both whole within a 1 s period.
+    assert {:error, ["HostConfig.NanoCpus"]} =
+             Native.eligibility(%{"HostConfig" => %{"NanoCpus" => 15_500_000}})
+
+    assert {:error, ["HostConfig.CpuQuota"]} =
+             Native.eligibility(%{
+               "HostConfig" => %{"CpuQuota" => 12_345, "CpuPeriod" => 100_000}
+             })
+
+    assert {:error, ["HostConfig.CpuQuota"]} =
+             Native.eligibility(%{
+               "HostConfig" => %{"CpuQuota" => 1_500, "CpuPeriod" => 1_000_000}
+             })
+  end
+
   test "translated fields with values native cannot honour are refused by name" do
     cases = [
       {"HostConfig.NetworkMode", %{"HostConfig" => %{"NetworkMode" => "host"}}},

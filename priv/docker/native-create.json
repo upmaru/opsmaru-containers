@@ -35,8 +35,8 @@
     {"field": "HostConfig.BlkioDeviceWriteBps", "class": "refused", "reason": "block I/O limits are not translated"},
     {"field": "HostConfig.BlkioDeviceReadIOps", "class": "refused", "reason": "block I/O limits are not translated"},
     {"field": "HostConfig.BlkioDeviceWriteIOps", "class": "refused", "reason": "block I/O limits are not translated"},
-    {"field": "HostConfig.CpuPeriod", "class": "translated", "to": "with CpuQuota, limits.cpu.allowance as quota/period"},
-    {"field": "HostConfig.CpuQuota", "class": "translated", "to": "with CpuPeriod (default 100 ms), limits.cpu.allowance as quota/period"},
+    {"field": "HostConfig.CpuPeriod", "class": "translated", "to": "with CpuQuota, limits.cpu.allowance as quota/period in whole milliseconds, both scaled by the smallest factor that keeps the ratio exact with a period of at most 1 s. A ratio with no such factor is refused"},
+    {"field": "HostConfig.CpuQuota", "class": "translated", "to": "with CpuPeriod (default 100 ms), limits.cpu.allowance as quota/period in whole milliseconds, scaled as for CpuPeriod. A ratio with no such factor is refused"},
     {"field": "HostConfig.CpuRealtimePeriod", "class": "refused", "reason": "real-time scheduling is not translated"},
     {"field": "HostConfig.CpuRealtimeRuntime", "class": "refused", "reason": "real-time scheduling is not translated"},
     {"field": "HostConfig.CpusetCpus", "class": "translated", "to": "limits.cpu as a CPU set"},
@@ -47,7 +47,7 @@
     {"field": "HostConfig.MemoryReservation", "class": "refused", "reason": "soft memory limits are not translated"},
     {"field": "HostConfig.MemorySwap", "class": "refused", "reason": "swap limits are not translated. 0 is the default"},
     {"field": "HostConfig.MemorySwappiness", "class": "refused", "reason": "swappiness is not translated. -1 is also the default"},
-    {"field": "HostConfig.NanoCpus", "class": "translated", "to": "limits.cpu.allowance"},
+    {"field": "HostConfig.NanoCpus", "class": "translated", "to": "limits.cpu.allowance: dockerd's quota over a 100 ms period, scaled as for CpuPeriod. A ratio with no such factor is refused"},
     {"field": "HostConfig.OomKillDisable", "class": "refused", "reason": "the OOM killer cannot be disabled for native containers"},
     {"field": "HostConfig.Init", "class": "ignored", "reason": "native containers always run under the shim, as with --init (see differences)"},
     {"field": "HostConfig.PidsLimit", "class": "translated", "to": "limits.processes. 0 and -1 mean unlimited, as in Docker"},
@@ -104,6 +104,7 @@
     {"topic": "Image health checks", "difference": "A HEALTHCHECK in the image config is not run, so inspect shows no Health state."},
     {"topic": "Image volumes", "difference": "VOLUME paths in the image config stay in the container's root filesystem. No anonymous volumes are created."},
     {"topic": "Shared memory", "difference": "/dev/shm is the one Incus provides, not Docker's 64 MiB tmpfs."},
+    {"topic": "CPU period", "difference": "Incus takes the CPU allowance in whole milliseconds, so a quota or period that is not one is scaled by the smallest factor that keeps the ratio (NanoCpus 15000000 runs as 3 ms per 200 ms, not Docker's 1.5 ms per 100 ms). The share of CPU is the same; the cgroup's cpu.max shows the scaled pair."},
     {"topic": "Generated names", "difference": "A create without a name gets its instance name (oc- and the first 12 hex characters of its ID), not one of Docker's generated adjective_surname names."}
   ]
 }

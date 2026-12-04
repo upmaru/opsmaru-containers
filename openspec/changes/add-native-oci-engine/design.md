@@ -331,7 +331,7 @@ The table also records its API version, what counts as a default value, and the 
 | `Labels` | `user.opsmaru.containers.labels` |
 | `HostConfig.Binds`, `Mounts` of type `bind` | each source mapped by `map_bind_source/2`, then an Incus `disk` device with `path` and `readonly`. Without the callback, refused as today. A target under `/.opsmaru` is refused |
 | `HostConfig.Memory` | `limits.memory` |
-| `HostConfig.NanoCpus`, `CpuQuota`/`CpuPeriod` | `limits.cpu.allowance` |
+| `HostConfig.NanoCpus`, `CpuQuota`/`CpuPeriod` | `limits.cpu.allowance`, in whole milliseconds: quota and period scaled by the smallest factor that keeps the ratio exact with a period of at most 1 s, else refused |
 | `HostConfig.CpusetCpus` | `limits.cpu` |
 | `HostConfig.PidsLimit` | `limits.processes` |
 | `HostConfig.Dns`, `DnsSearch` | `oci.dns.nameservers`, `oci.dns.search` |
@@ -352,6 +352,7 @@ Translation happens before any Incus mutation. A refused field never leaves a ha
 - **Init:** the Docker process is not PID 1 (the spike saw PIDs 12 to 14), so default signal dispositions apply. Under Docker without `--init`, a PID 1 with no SIGTERM handler ignores `docker stop` and is killed after the timeout (exit 137). Natively it exits on SIGTERM (exit 143), as under `docker run --init`.
 - **Hostname files:** the kernel hostname is set, but `/etc/hostname` and `/etc/hosts` are the image's or Incus's, not Docker's generated files.
 - **Image health checks, image volumes and `/dev/shm`:** an image `HEALTHCHECK` is not run, image `VOLUME` paths stay in the root filesystem, and `/dev/shm` is Incus's rather than Docker's 64 MiB tmpfs.
+- **CPU period:** Incus takes the CPU allowance in whole milliseconds, so a quota or period that is not one is scaled by the smallest factor that keeps the ratio exact (`--cpus 0.015` runs as 3 ms per 200 ms). The CPU share is the same; `cpu.max` shows the scaled pair.
 - **Generated names:** a create without a name gets its instance name (`oc-` and 12 hex characters), not one of Docker's `adjective_surname` names.
 
 **Order of checks.** A native create checks, in order: the body (refused fields, values a translated field cannot honour, a missing `Image`), each bind source through `map_bind_source/2`, the name in both engines, then the image handoff and the shim for the image's architecture. Only then is the instance created and the shim pushed. A failed push deletes the instance. `Opsmaru.Containers.Native.eligibility/1` runs the body checks alone, so a host's `select_engine/2` can route only eligible bodies to native.

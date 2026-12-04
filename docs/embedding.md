@@ -496,6 +496,12 @@ Recorded differences from a Docker container:
 - **Image health checks, image volumes and `/dev/shm`:** a `HEALTHCHECK` is
   not run, `VOLUME` paths stay in the root filesystem, and `/dev/shm` is
   Incus's rather than Docker's 64 MiB tmpfs.
+- **CPU period:** Incus takes the CPU allowance in whole milliseconds, so a
+  quota or period that is not one is scaled by the smallest factor that
+  keeps the ratio exact: `--cpus 0.015` runs as 3 ms per 200 ms rather than
+  1.5 ms per 100 ms. The CPU share is the same, but `cpu.max` shows the
+  scaled pair. A ratio with no factor that keeps the period within 1 s is
+  refused.
 - **Generated names:** a create without a name gets its instance name (`oc-`
   and 12 hex characters), not an `adjective_surname` name.
 - **Listing:** native entries carry no `SizeRw` or `SizeRootFs`, `ancestor`

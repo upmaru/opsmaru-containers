@@ -245,10 +245,13 @@ defmodule Opsmaru.Containers.Native.Translate do
   defp optional?(value, _) when value in [nil, ""], do: true
   defp optional?(value, valid?), do: valid?.(value)
 
-  defp nano_cpus?(host),
-    do:
-      not (positive?(host["NanoCpus"]) and
-             (positive?(host["CpuQuota"]) or positive?(host["CpuPeriod"])))
+  defp nano_cpus?(host) do
+    cond do
+      not positive?(host["NanoCpus"]) -> true
+      positive?(host["CpuQuota"]) or positive?(host["CpuPeriod"]) -> false
+      true -> cpu_allowance(host) != :error
+    end
+  end
 
   defp network_mode(host) do
     case host["NetworkMode"] || "" do
@@ -287,10 +290,14 @@ defmodule Opsmaru.Containers.Native.Translate do
       not optional_integer?(quota, 0) or not optional_integer?(period, 0) -> false
       positive?(period) and not positive?(quota) -> false
       positive?(period) and period not in 1_000..1_000_000 -> false
-      positive?(quota) -> quota >= 1_000
+      positive?(quota) -> quota_allowance?(host)
       true -> true
     end
   end
+
+  # At least 1 ms, and a ratio Incus can hold exactly.
+  defp quota_allowance?(host),
+    do: host["CpuQuota"] >= 1_000 and cpu_allowance(host) != :error
 
   defp endpoints?(nil, _), do: true
   defp endpoints?(endpoints, _) when endpoints == %{}, do: true
@@ -398,22 +405,36 @@ defmodule Opsmaru.Containers.Native.Translate do
   defp joined(_), do: nil
 
   # NanoCpus is CPUs in billionths; CpuQuota and CpuPeriod are microseconds.
+  # dockerd runs NanoCpus as a quota over a 100 ms period, truncated to whole
+  # microseconds. Returns `nil` without a limit and `:error` for a ratio Incus
+  # cannot hold exactly.
   defp cpu_allowance(host) do
     cond do
       positive?(host["NanoCpus"]) ->
-        allowance(host["NanoCpus"] * 100 / 1.0e9, 100)
+        allowance(div(host["NanoCpus"] * 100_000, 1_000_000_000), 100_000)
 
       positive?(host["CpuQuota"]) ->
         period = if positive?(host["CpuPeriod"]), do: host["CpuPeriod"], else: 100_000
-        allowance(host["CpuQuota"] / 1_000, period / 1_000)
+        allowance(host["CpuQuota"], period)
 
       true ->
         nil
     end
   end
 
-  defp allowance(quota_ms, period_ms),
-    do: "#{max(round(quota_ms), 1)}ms/#{max(round(period_ms), 1)}ms"
+  # Incus takes `limits.cpu.allowance` in whole milliseconds. The quota and
+  # period are scaled by the smallest factor that makes both whole while the
+  # period stays within the kernel's 1 s limit, so the ratio is kept exactly
+  # (1.5 ms per 100 ms becomes 3ms/200ms). A ratio with no such factor is
+  # refused rather than rounded.
+  defp allowance(quota, period) when quota > 0 and period in 1..1_000_000 do
+    Enum.find_value(1..div(1_000_000, period)//1, :error, fn factor ->
+      if rem(quota * factor, 1_000) == 0 and rem(period * factor, 1_000) == 0,
+        do: "#{div(quota * factor, 1_000)}ms/#{div(period * factor, 1_000)}ms"
+    end)
+  end
+
+  defp allowance(_, _), do: :error
 
   defp network(top, host) do
     if network_mode(host) == :none or top["NetworkDisabled"] == true,
