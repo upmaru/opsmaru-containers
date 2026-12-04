@@ -445,6 +445,36 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       assert frames(drain(stream)) == [{1, "after\n"}]
     end
 
+    test "a closed attach ends its reader and session while the container stays quiet", %{
+      context: context,
+      native: native
+    } do
+      ScriptedIncus.update(native, fn state ->
+        state
+        |> put_log(@job_instance, log(1), file([rec(:stdout, 1, @t, "before\n")]))
+        |> ScriptedIncus.put_file(@job_instance, @record, run_record(1, nil))
+        |> ScriptedIncus.put_status(@job_instance, "Running")
+      end)
+
+      assert {:upgrade, _, stream, ""} = attach(context, "job", "stream=1&stdout=1")
+      worker = :sys.get_state(stream.handle).state
+      watch = Process.monitor(worker)
+
+      # The reader holds a session while it follows the running container.
+      Process.sleep(250)
+      assert {:incus, {:sftp_open, @job_instance}} in messages()
+
+      Stream.close(stream)
+      assert_receive {:DOWN, ^watch, :process, ^worker, :normal}, 1_000
+
+      sessions =
+        for {:incus, {call, @job_instance}} <- messages(),
+            call in [:sftp_open, :sftp_close],
+            do: call
+
+      assert List.last(sessions) == :sftp_close
+    end
+
     test "a run recorded right after a stale stopped read does not end the attach", %{
       context: context,
       native: native

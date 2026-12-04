@@ -341,7 +341,10 @@ defmodule Opsmaru.Containers.Native.Logs do
       Pipe.open(
         %{
           start: fn pipe ->
-            {:ok, spawn_link(fn -> attached(pipe, follower, position, nil) end)}
+            {:ok,
+             spawn_link(fn ->
+               attached(pipe, Map.put(follower, :watch, Process.monitor(pipe)), position, nil)
+             end)}
           end
         },
         deadline
@@ -406,7 +409,7 @@ defmodule Opsmaru.Containers.Native.Logs do
   # waits, holding none, for Incus to stop the instance.
   defp attach_step({:ok, %{"status" => status}}, pipe, %{exited: true} = follower, position, _)
        when status in @running do
-    Process.sleep(@attach_poll)
+    pause(follower, nil)
     attached(pipe, follower, position, nil)
   end
 
@@ -416,10 +419,10 @@ defmodule Opsmaru.Containers.Native.Logs do
 
     if session != nil and finished?(follower.native, session, follower.target) do
       close(follower.native, session)
-      Process.sleep(@attach_poll)
+      pause(follower, nil)
       attached(pipe, Map.put(follower, :exited, true), position, nil)
     else
-      Process.sleep(@attach_poll)
+      pause(follower, session)
       attached(pipe, follower, position, session)
     end
   end
@@ -435,7 +438,7 @@ defmodule Opsmaru.Containers.Native.Logs do
   end
 
   defp attach_step({:error, _}, pipe, follower, position, session) do
-    Process.sleep(@attach_poll)
+    pause(follower, session)
     attached(pipe, follower, position, session)
   end
 
@@ -480,17 +483,36 @@ defmodule Opsmaru.Containers.Native.Logs do
       Pipe.finish(pipe, :eof)
     else
       _ ->
-        Process.sleep(@attach_poll)
+        pause(follower, nil)
         attached(pipe, follower, position, nil)
     end
   end
 
-  defp push(pipe, follower, record, acc) do
-    if record.run >= follower.target and selected?(record, follower.options),
-      do: Pipe.push(pipe, format(record, %{})),
-      else: :ok
+  # Waits between polls. The pipe stops with `:normal` when the client goes
+  # away, which a linked worker does not notice, so the worker watches it and
+  # ends with its session instead of polling Incus until the deadline.
+  defp pause(follower, session) do
+    receive do
+      {:DOWN, ref, :process, _, _} when ref == follower.watch ->
+        close(follower.native, session)
+        exit(:normal)
+    after
+      @attach_poll -> :ok
+    end
+  end
 
-    {:cont, acc}
+  # A push to a closed pipe halts the read; the next pause ends the worker.
+  defp push(pipe, follower, record, acc) do
+    if record.run >= follower.target and selected?(record, follower.options) do
+      try do
+        Pipe.push(pipe, format(record, %{}))
+        {:cont, acc}
+      catch
+        :exit, _ -> {:halt, acc}
+      end
+    else
+      {:cont, acc}
+    end
   end
 
   # -- Reading -----------------------------------------------------------------------
