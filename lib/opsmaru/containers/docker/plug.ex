@@ -419,14 +419,14 @@ if Code.ensure_loaded?(Plug.Conn) do
       case Process.get(key) do
         {:pending, conn} ->
           Exchange.sent(current_exchange(), :sent)
-          Exchange.commit(current_exchange(), 200)
+          commit(200)
 
           conn =
             conn
             |> Plug.Conn.put_resp_content_type("application/vnd.docker.multiplexed-stream", nil)
             |> Plug.Conn.put_resp_header("api-version", admission.maximum)
 
-          Process.put(key, {:open, write_response(fn -> Plug.Conn.send_chunked(conn, 200) end)})
+          Process.put(key, {:open, write_head(fn -> Plug.Conn.send_chunked(conn, 200) end)})
           :ok
 
         {:open, _} ->
@@ -487,9 +487,9 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp reply(conn, admission, {:ok, status}) do
       Exchange.sent(current_exchange(), :sent)
-      Exchange.commit(current_exchange(), status)
+      commit(status)
       conn = Plug.Conn.put_resp_header(conn, "api-version", admission.maximum)
-      write_response(fn -> Plug.Conn.send_resp(conn, status, "") end)
+      write_head(fn -> Plug.Conn.send_resp(conn, status, "") end)
     end
 
     defp reply(conn, _, {:error, status, message}), do: refuse(conn, status, message)
@@ -502,14 +502,14 @@ if Code.ensure_loaded?(Plug.Conn) do
            {:ok, waiter} <- Wait.begin(admission.context, container, condition, deadline) do
         try do
           Exchange.sent(current_exchange(), :sent)
-          Exchange.commit(current_exchange(), 200)
+          commit(200)
 
           conn =
             conn
             |> Plug.Conn.put_resp_content_type("application/json", nil)
             |> Plug.Conn.put_resp_header("api-version", admission.maximum)
 
-          conn = write_response(fn -> Plug.Conn.send_chunked(conn, 200) end)
+          conn = write_head(fn -> Plug.Conn.send_chunked(conn, 200) end)
 
           with_client_monitor(conn, fn monitor ->
             case Wait.run(waiter, deadline, fn -> client_gone?(monitor) end) do
@@ -568,7 +568,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp json(conn, admission, status, body) do
       Exchange.sent(current_exchange(), :sent)
-      Exchange.commit(current_exchange(), status)
+      commit(status)
       encoded = Jason.encode!(body)
       Exchange.response_bytes(current_exchange(), byte_size(encoded))
 
@@ -577,7 +577,7 @@ if Code.ensure_loaded?(Plug.Conn) do
         |> Plug.Conn.put_resp_content_type("application/json", nil)
         |> Plug.Conn.put_resp_header("api-version", admission.maximum)
 
-      write_response(fn -> Plug.Conn.send_resp(conn, status, encoded) end)
+      write_head(fn -> Plug.Conn.send_resp(conn, status, encoded) end)
     end
 
     defp regular_request(conn, route) do

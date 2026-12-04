@@ -2,9 +2,9 @@ defmodule Opsmaru.Containers.Native.LogsTest do
   use ExUnit.Case, async: true
 
   alias Elixir.Plug.{Conn, Test}
-  alias Opsmaru.Containers.Docker.{Plug, Raw}
+  alias Opsmaru.Containers.Docker.{Plug, Raw, Relays}
   alias Opsmaru.Containers.Native.{Container, LogRecord, Logs}
-  alias Opsmaru.Containers.TestSupport.{EngineFixture, ScriptedIncus}
+  alias Opsmaru.Containers.TestSupport.{CowboyFixture, EngineFixture, ScriptedIncus}
   alias Opsmaru.Containers.Transport.Stream
 
   @web "aaaa1111" <> String.duplicate("1", 56)
@@ -36,6 +36,38 @@ defmodule Opsmaru.Containers.Native.LogsTest do
 
     @impl true
     def close(socket), do: :gen_tcp.close(socket)
+  end
+
+  defmodule PeerRouter do
+    @moduledoc false
+    # The host's Plug pipeline: it sets the peer and serves Docker HTTP.
+    def init(opts), do: opts
+
+    def call(conn, {plug_opts, peer}) do
+      conn
+      |> Conn.put_private(:opsmaru_containers_peer, peer)
+      |> Plug.call(plug_opts)
+    end
+  end
+
+  defmodule HeldHeadRouter do
+    @moduledoc false
+    # Like PeerRouter, with a `before_send` that reports the request and
+    # holds its response head until the test says `:go`.
+    def init(opts), do: opts
+
+    def call(conn, {plug_opts, peer, test}) do
+      conn
+      |> Conn.put_private(:opsmaru_containers_peer, peer)
+      |> Conn.register_before_send(fn conn ->
+        send(test, {:before_send, self()})
+
+        receive do
+          :go -> conn
+        end
+      end)
+      |> Plug.call(plug_opts)
+    end
   end
 
   setup do
@@ -211,6 +243,98 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       conn = Task.await(task)
 
       assert frames(conn.resp_body) == [{1, "one\n"}, {1, "three\n"}, {1, "last\n"}]
+    end
+
+    @tag :capture_log
+    test "a cancelled follow over Plug.Cowboy ends after its records, with no terminating chunk",
+         %{context: context, native: native} do
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Running"))
+      registry = :"native_logs_relays_#{System.unique_integer([:positive])}"
+      start_supervised!({Registry, keys: :duplicate, name: registry})
+      key = {context, self()}
+
+      plug_opts =
+        Plug.init(host: EngineFixture.AllowHost, relay_registry: registry, stream_timeout: 5_000)
+
+      listener =
+        CowboyFixture.start_tls(%{
+          host: EngineFixture.AllowHost,
+          host_peer: key,
+          relay_registry: registry,
+          fallback: {Elixir.Plug.Cowboy.Handler, {PeerRouter, {plug_opts, key}}}
+        })
+
+      socket = CowboyFixture.connect_tls(listener)
+
+      :ok =
+        :ssl.send(
+          socket,
+          "GET /v1.57/containers/web/logs?stdout=1&follow=1 HTTP/1.1\r\nHost: docker\r\n\r\n"
+        )
+
+      {head, rest} = CowboyFixture.recv_head(:ssl, socket)
+      assert head =~ "HTTP/1.1 200 OK"
+      assert head =~ ~r/\r\ntransfer-encoding: chunked/i
+
+      # The records written so far arrive while the run continues.
+      {written, rest} = recv_chunks(socket, rest, 2)
+      assert frames(written) == [{1, "one\n"}, {1, "three\n"}]
+
+      assert {:ok, 1} = Relays.cancel(registry, key)
+
+      # The response ends where it is: no 403 after the 200, and no
+      # terminating chunk, so a client reads it as truncated.
+      {after_cancel, :closed} = read_until_closed(socket, rest)
+      refute after_cancel =~ "403"
+      refute after_cancel =~ "0\r\n\r\n"
+      assert Relays.list(registry, key) == []
+    end
+
+    @tag :capture_log
+    test "a cancel while a follow's head is with before_send sends that head, never a 403",
+         %{context: context, native: native} do
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Running"))
+      registry = :"native_logs_relays_#{System.unique_integer([:positive])}"
+      start_supervised!({Registry, keys: :duplicate, name: registry})
+      key = {context, self()}
+
+      plug_opts =
+        Plug.init(host: EngineFixture.AllowHost, relay_registry: registry, stream_timeout: 5_000)
+
+      listener =
+        CowboyFixture.start_tls(%{
+          host: EngineFixture.AllowHost,
+          host_peer: key,
+          relay_registry: registry,
+          fallback: {Elixir.Plug.Cowboy.Handler, {HeldHeadRouter, {plug_opts, key, self()}}}
+        })
+
+      socket = CowboyFixture.connect_tls(listener)
+
+      :ok =
+        :ssl.send(
+          socket,
+          "GET /v1.57/containers/web/logs?stdout=1&follow=1 HTTP/1.1\r\nHost: docker\r\n\r\n"
+        )
+
+      # The guard knows the request is responding; its head has not reached
+      # Cowboy yet.
+      assert_receive {:before_send, request}, 2_000
+      [guard] = Relays.list(registry, key)
+      cancel = Task.async(fn -> Relays.cancel(registry, key) end)
+
+      eventually(fn ->
+        Process.info(guard, :current_function) == {:current_function, {Relays, :end_request, 3}}
+      end)
+
+      send(request, :go)
+      assert {:ok, 1} = Task.await(cancel)
+
+      {head, rest} = CowboyFixture.recv_head(:ssl, socket)
+      assert head =~ "HTTP/1.1 200 OK"
+      refute head =~ "403"
+      {_, :closed} = read_until_closed(socket, rest)
+      refute Process.alive?(request)
     end
 
     test "follow on a stopped container answers what is written and ends", %{context: context} do
@@ -419,6 +543,38 @@ defmodule Opsmaru.Containers.Native.LogsTest do
   end
 
   defp status(conn), do: {conn.status, conn.resp_body}
+
+  # Read `count` HTTP chunks; returns their joined data and what follows.
+  defp recv_chunks(socket, buffer, count, acc \\ "")
+  defp recv_chunks(_socket, buffer, 0, acc), do: {acc, buffer}
+
+  defp recv_chunks(socket, buffer, count, acc) do
+    with [size, rest] <- :binary.split(buffer, "\r\n"),
+         size = String.to_integer(size, 16),
+         <<data::binary-size(size), "\r\n", rest::binary>> <- rest do
+      recv_chunks(socket, rest, count - 1, acc <> data)
+    else
+      _ ->
+        {:ok, bytes} = :ssl.recv(socket, 0, 5_000)
+        recv_chunks(socket, buffer <> bytes, count, acc)
+    end
+  end
+
+  defp eventually(fun, attempts \\ 50) do
+    cond do
+      fun.() -> :ok
+      attempts == 0 -> flunk("condition not met")
+      true -> Process.sleep(20) && eventually(fun, attempts - 1)
+    end
+  end
+
+  defp read_until_closed(socket, acc) do
+    case :ssl.recv(socket, 0, 5_000) do
+      {:ok, bytes} -> read_until_closed(socket, acc <> bytes)
+      {:error, :closed} -> {acc, :closed}
+      {:error, reason} -> {acc, reason}
+    end
+  end
 
   defp attach(context, name, query) do
     Raw.open(EngineFixture.AllowHost, attach_request(context, name, query),
