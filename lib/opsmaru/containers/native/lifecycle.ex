@@ -52,7 +52,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, %{fingerprint: fingerprint, image: image}} <-
            Images.ensure(context, Translate.image(prepared), api_version, deadline),
          {:ok, shim} <- shim(native, image["Architecture"]),
-         {:ok, translated} <- Translate.finish(prepared, image) do
+         {:ok, translated} <- Translate.finish(prepared, image, native.log) do
       attributes = %{
         name: name,
         fingerprint: fingerprint,

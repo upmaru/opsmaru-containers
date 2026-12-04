@@ -23,11 +23,10 @@ defmodule Opsmaru.Containers.Native.Translate do
             fn field -> field |> String.split(".") |> List.last() end
           )
 
-  alias Opsmaru.Containers.Native.Signal
+  alias Opsmaru.Containers.Native.{Signal, Target}
 
   @init "/.opsmaru/init"
   @reserved "/.opsmaru"
-  @default_log %{"driver" => "local", "max_size" => 20_971_520, "max_files" => 5}
   @networks ["", "default", "bridge"]
 
   @doc "The table class of a field, such as `\"HostConfig.Memory\"`."
@@ -98,12 +97,15 @@ defmodule Opsmaru.Containers.Native.Translate do
   Merges a prepared body with the nested engine's image inspect. Returns
   `%{spec, hostname, config, devices, docker, labels, autoremove}`, where
   `spec` lacks only the hostname, whose default needs the container ID.
+  `log` is the host's default rotation (`Native.Target`'s `log`), which a
+  body's `max-size` and `max-file` override one by one, as dockerd merges
+  its `log-opts`.
   """
-  def finish(%{top: top, host: host} = prepared, image) do
+  def finish(%{top: top, host: host} = prepared, image, log \\ Target.default_log()) do
     with {:ok, process} <- process(top, host, image["Config"] || %{}) do
       {:ok,
        %{
-         spec: Map.put(process.spec, "log", log(host["LogConfig"])),
+         spec: Map.put(process.spec, "log", log(host["LogConfig"], log)),
          hostname: present(top["Hostname"]),
          config: Map.merge(oci(), limits(host)),
          devices: Map.merge(network(top, host), prepared.binds),
@@ -214,7 +216,7 @@ defmodule Opsmaru.Containers.Native.Translate do
     [
       {"HostConfig.NetworkMode", network_mode(host) != :error},
       {"HostConfig.RestartPolicy", restart?(host["RestartPolicy"])},
-      {"HostConfig.LogConfig", log_config(host["LogConfig"]) != :error},
+      {"HostConfig.LogConfig", log_config(host["LogConfig"], Target.default_log()) != :error},
       {"HostConfig.Binds", binds_valid?(host["Binds"])},
       {"HostConfig.Mounts", mounts_valid?(host["Mounts"])},
       {"HostConfig.NanoCpus", nano_cpus?(host)},
@@ -442,47 +444,53 @@ defmodule Opsmaru.Containers.Native.Translate do
       else: %{}
   end
 
-  defp log(config) do
-    case log_config(config) do
-      {:ok, log} -> log
-      _ -> @default_log
-    end
+  # `prepare/2` refused a log config this cannot read.
+  defp log(config, default) do
+    {:ok, log} = log_config(config, default)
+    log
   end
 
-  defp log_config(nil), do: {:ok, @default_log}
+  defp log_config(nil, default), do: {:ok, spec_log("local", default)}
 
-  defp log_config(%{} = config) do
+  defp log_config(%{} = config, default) do
     options = config["Config"] || %{}
 
     case config["Type"] || "" do
       "none" when options == %{} ->
-        {:ok, %{"driver" => "none", "max_size" => 20_971_520, "max_files" => 5}}
+        {:ok, spec_log("none", default)}
 
       type when type in ["", "json-file", "local"] ->
-        rotation(options)
+        rotation(options, default)
 
       _ ->
         :error
     end
   end
 
-  defp log_config(_), do: :error
+  defp log_config(_, _), do: :error
 
-  defp rotation(options) when is_map(options) do
+  # A body's options override the host's default one by one. The result must
+  # be one the shim accepts, or the create is refused rather than the start.
+  defp rotation(options, default) when is_map(options) do
     with [] <- Map.keys(options) -- ["max-size", "max-file"],
-         {:ok, size} <- size(options["max-size"]),
-         {:ok, files} <- files(options["max-file"]),
-         true <- size >= 4_096 do
-      {:ok, %{"driver" => "local", "max_size" => size, "max_files" => files}}
+         {:ok, size} <- size(options["max-size"], default.max_size),
+         {:ok, files} <- files(options["max-file"], default.max_files),
+         log = %{max_size: size, max_files: files},
+         true <- Target.log?(log) do
+      {:ok, spec_log("local", log)}
     else
       _ -> :error
     end
   end
 
-  defp rotation(_), do: :error
+  defp rotation(_, _), do: :error
+
+  defp spec_log(driver, %{max_size: size, max_files: files}),
+    do: %{"driver" => driver, "max_size" => size, "max_files" => files}
 
   # go-units `RAMInBytes`, which Docker's log options use.
-  defp size(nil), do: {:ok, 20_971_520}
+  defp size(nil, default), do: {:ok, default}
+  defp size(value, _), do: size(value)
 
   defp size(value) when is_binary(value) do
     case Regex.run(~r/\A(\d+(?:\.\d+)?) ?([kmgtp])?i?b?\z/i, value) do
@@ -501,7 +509,8 @@ defmodule Opsmaru.Containers.Native.Translate do
 
   defp size(_), do: :error
 
-  defp files(nil), do: {:ok, 5}
+  defp files(nil, default), do: {:ok, default}
+  defp files(value, _), do: files(value)
 
   defp files(value) when is_binary(value) do
     case Integer.parse(value) do

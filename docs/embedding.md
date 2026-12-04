@@ -394,12 +394,17 @@ today's behaviour exactly, and no Incus call is made for routing.
 
 ### Opt in
 
-- **Target:** build `Opsmaru.Containers.Native.Target.new/2` from a client
+- **Target:** build `Opsmaru.Containers.Native.Target.new/3` from a client
   for the native project and a map of guest architecture to shim binary
   path, such as `%{"aarch64" => "/path/to/native-init-arm64"}`. Put it in
   the nested target's `native` field, and build the capabilities snapshot
   with that same target. The native project must differ from the engine's
   project and share its Incus owner and identity.
+- **Log rotation:** the option `log: %{max_size: bytes, max_files: count}`
+  sets the default rotation for native containers, as dockerd's `log-opts`
+  do. A create's `max-size` or `max-file` overrides it key by key. Without
+  it the default is 20 MiB × 5, Docker's `local` driver default.
+  `max_size` must be at least 4,096 bytes and `max_files` 1 to 10,000.
 - **Choice:** implement the optional `select_engine/2` callback and return
   `:native` for the creates you want native. Call
   `Opsmaru.Containers.Native.eligibility/1` on the decoded body to choose
@@ -423,7 +428,7 @@ Every native container runs the library's init shim as its entrypoint. The
 package ships its source only, in `priv/native_init`, and no binary is built
 at compile time. Build it for each guest architecture you run with the
 recipe in [`priv/native_init/README.md`](../priv/native_init/README.md).
-The build is reproducible: `Native.Target.new/2` refuses a binary whose
+The build is reproducible: `Native.Target.new/3` refuses a binary whose
 SHA-256 is not the one the library lists for that architecture, and the
 README's digests come from `mise run check:init`. A create for an image
 architecture without a shim is refused before any instance is made. The

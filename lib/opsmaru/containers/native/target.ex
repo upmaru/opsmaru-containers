@@ -7,6 +7,11 @@ defmodule Opsmaru.Containers.Native.Target do
   engine's project and share its owner and identity. Build the target with
   `new/2`, which reads each shim binary once and refuses one whose SHA-256 is
   not listed in `priv/native_init/README.md` for its architecture.
+
+  The target also holds the host's default log rotation for native
+  containers, as dockerd's `log-opts` do: a create that sets no `max-size` or
+  `max-file` gets this size or count. Without the option it is 20 MiB × 5,
+  Docker's `local` driver default.
   """
 
   alias Opsmaru.Incus
@@ -37,42 +42,84 @@ defmodule Opsmaru.Containers.Native.Target do
   if map_size(@digests) != map_size(@architectures),
     do: raise("priv/native_init/README.md must list one digest per architecture")
 
+  # The shim's own bounds for rotation (`priv/native_init/spec.go`).
+  @min_log_size 4_096
+  @max_log_files 10_000
+  @default_log %{max_size: 20_971_520, max_files: 5}
+
   @enforce_keys [:client, :init]
   # `backend` is the module making Incus calls. Tests replace it.
-  defstruct [:client, :init, backend: Opsmaru.Containers.Native.Incus]
+  defstruct [:client, :init, log: @default_log, backend: Opsmaru.Containers.Native.Incus]
 
   @type architecture :: String.t()
   @type shim :: %{path: Path.t(), sha256: String.t()}
-  @type t :: %__MODULE__{client: Incus.t(), init: %{architecture() => shim()}, backend: module()}
+  @type log :: %{max_size: pos_integer(), max_files: pos_integer()}
+  @type t :: %__MODULE__{
+          client: Incus.t(),
+          init: %{architecture() => shim()},
+          log: log(),
+          backend: module()
+        }
 
   @doc """
   Verifies the shim binaries and returns the target.
 
   `init` maps Incus architecture names (`"aarch64"`, `"x86_64"`) to absolute
   paths. At least one architecture is required.
+
+  Options:
+
+    * `:log` - the default log rotation, `%{max_size: bytes, max_files: count}`.
+      Either key may be left out to keep its default (20 MiB and 5 files).
+      `max_size` must be at least 4,096 bytes and `max_files` 1 to 10,000.
   """
-  @spec new(Incus.t(), %{architecture() => Path.t()}) :: {:ok, t()} | {:error, term()}
-  def new(client, init), do: build(client, init, @digests)
+  @spec new(Incus.t(), %{architecture() => Path.t()}, keyword()) ::
+          {:ok, t()} | {:error, term()}
+  def new(client, init, options \\ []), do: build(client, init, @digests, options)
 
   @doc false
   def digests, do: @digests
 
   @doc false
-  def build(%Incus{} = client, init, digests) when is_map(init) and map_size(init) > 0 do
-    init
-    |> Enum.reduce_while({:ok, %{}}, fn {architecture, path}, {:ok, verified} ->
+  def default_log, do: @default_log
+
+  @doc false
+  # Whether a rotation is one the shim accepts.
+  def log?(%{max_size: size, max_files: files} = log)
+      when map_size(log) == 2 and is_integer(size) and size >= @min_log_size and
+             is_integer(files) and files in 1..@max_log_files,
+      do: true
+
+  def log?(_), do: false
+
+  @doc false
+  def build(client, init, digests, options \\ [])
+
+  def build(%Incus{} = client, init, digests, options)
+      when is_map(init) and map_size(init) > 0 and is_list(options) do
+    with {:ok, log} <- log_option(Keyword.get(options, :log, %{})),
+         {:ok, verified} <- verify_all(init, digests) do
+      {:ok, %__MODULE__{client: client, init: verified, log: log}}
+    end
+  end
+
+  def build(_, _, _, _), do: {:error, :invalid_native_target}
+
+  defp verify_all(init, digests) do
+    Enum.reduce_while(init, {:ok, %{}}, fn {architecture, path}, {:ok, verified} ->
       case verify(architecture, path, digests) do
         {:ok, shim} -> {:cont, {:ok, Map.put(verified, architecture, shim)}}
         {:error, _} = error -> {:halt, error}
       end
     end)
-    |> case do
-      {:ok, verified} -> {:ok, %__MODULE__{client: client, init: verified}}
-      error -> error
-    end
   end
 
-  def build(_, _, _), do: {:error, :invalid_native_target}
+  defp log_option(option) when is_map(option) do
+    log = Map.merge(@default_log, option)
+    if log?(log), do: {:ok, log}, else: {:error, {:invalid_native_log, option}}
+  end
+
+  defp log_option(option), do: {:error, {:invalid_native_log, option}}
 
   defp verify(architecture, path, digests) do
     with {:ok, expected} <- Map.fetch(digests, architecture) |> known(architecture),
@@ -126,6 +173,7 @@ defmodule Opsmaru.Containers.Native.Target do
             context: %Context{owner: owner, identity: identity}
           },
           init: init,
+          log: log,
           backend: backend
         },
         %Incus{
@@ -134,7 +182,7 @@ defmodule Opsmaru.Containers.Native.Target do
         }
       )
       when is_map(init) and map_size(init) > 0 and is_atom(backend) and not is_nil(backend) do
-    is_binary(project) and project != "" and project != nested_project and
+    is_binary(project) and project != "" and project != nested_project and log?(log) and
       Enum.all?(init, &verified?/1)
   end
 

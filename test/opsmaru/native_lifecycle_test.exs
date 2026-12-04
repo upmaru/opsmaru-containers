@@ -74,6 +74,10 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       create_context: context,
       shim: shim
     } do
+      # The host's default rotation applies to a body without log options.
+      log = %{max_size: 1_048_576, max_files: 2}
+      context = with_native(context, %{context.target.native | log: log})
+
       body =
         ~s({"Image":"nginx","Cmd":["printf","%s|","$HOME","a b"],"HostConfig":{"Memory":268435456,"NanoCpus":500000000,"Binds":["/data:/data:ro"]}})
 
@@ -107,6 +111,7 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       assert spec["argv"] == ["/docker-entrypoint.sh", "printf", "%s|", "$HOME", "a b"]
       assert spec["hostname"] == binary_part(id, 0, 12)
       assert spec["user"] == "nginx"
+      assert spec["log"] == %{"driver" => "local", "max_size" => 1_048_576, "max_files" => 2}
 
       assert {:ok, container} =
                context.target.native

@@ -61,6 +61,36 @@ defmodule Opsmaru.Containers.Native.TargetTest do
     assert {:error, :invalid_native_target} = Native.Target.build(native, %{}, digests)
   end
 
+  test "takes the host's default log rotation, within the shim's bounds", %{tmp_dir: dir} do
+    {arm, digest} = binary(dir, "arm", "arm64 shim")
+    digests = %{"aarch64" => digest}
+    native = client("native")
+    init = %{"aarch64" => arm}
+
+    assert {:ok, %{log: %{max_size: 20_971_520, max_files: 5}}} =
+             Native.Target.build(native, init, digests)
+
+    assert {:ok, %{log: %{max_size: 1_048_576, max_files: 5}}} =
+             Native.Target.build(native, init, digests, log: %{max_size: 1_048_576})
+
+    assert {:ok, %{log: %{max_size: 4_096, max_files: 10_000}}} =
+             Native.Target.build(native, init, digests,
+               log: %{max_size: 4_096, max_files: 10_000}
+             )
+
+    for invalid <- [
+          %{max_size: 4_095},
+          %{max_files: 0},
+          %{max_files: 10_001},
+          %{max_size: "10m"},
+          %{compress: true},
+          [max_size: 1_048_576]
+        ] do
+      assert {:error, {:invalid_native_log, ^invalid}} =
+               Native.Target.build(native, init, digests, log: invalid)
+    end
+  end
+
   test "the README digests are what new/2 checks against", %{tmp_dir: dir} do
     {path, _} = binary(dir, "arm", "not the released shim")
 
@@ -84,6 +114,8 @@ defmodule Opsmaru.Containers.Native.TargetTest do
           %{native | init: %{"aarch64" => %{shim | sha256: String.duplicate("0", 64)}}},
           %{native | init: %{"aarch64" => %{shim | path: "init"}}},
           %{native | init: %{"x86_64" => shim}},
+          %{native | log: %{max_size: 100, max_files: 5}},
+          %{native | log: nil},
           :native
         ] do
       assert Context.validate(context(invalid)) == {:error, :invalid_context}

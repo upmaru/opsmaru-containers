@@ -307,6 +307,40 @@ defmodule Opsmaru.Containers.Native.TranslateTest do
     assert t.spec["env"] == ["PATH", "HOSTNAME", "MODE=x", "NGINX_VERSION=1.29.3"]
   end
 
+  test "the host's default rotation applies key by key under the body's log options" do
+    host = %{max_size: 1_048_576, max_files: 2}
+
+    log = fn log_config ->
+      {:ok, prepared} =
+        Translate.prepare(%{"Image" => "a", "HostConfig" => %{"LogConfig" => log_config}}, nil)
+
+      {:ok, t} = Translate.finish(prepared, @image, host)
+      t.spec["log"]
+    end
+
+    assert log.(nil) == %{"driver" => "local", "max_size" => 1_048_576, "max_files" => 2}
+
+    assert log.(%{"Type" => "json-file", "Config" => %{"max-size" => "10m"}}) ==
+             %{"driver" => "local", "max_size" => 10_485_760, "max_files" => 2}
+
+    assert log.(%{"Type" => "local", "Config" => %{"max-file" => "7"}}) ==
+             %{"driver" => "local", "max_size" => 1_048_576, "max_files" => 7}
+
+    assert log.(%{"Type" => "none"}) ==
+             %{"driver" => "none", "max_size" => 1_048_576, "max_files" => 2}
+
+    # Without a host default, Docker's local driver default.
+    {:ok, prepared} = Translate.prepare(%{"Image" => "a"}, nil)
+    {:ok, t} = Translate.finish(prepared, @image)
+    assert t.spec["log"] == %{"driver" => "local", "max_size" => 20_971_520, "max_files" => 5}
+
+    # A count the shim would refuse at start is refused at create.
+    assert {:error, ["HostConfig.LogConfig"]} =
+             Native.eligibility(%{
+               "HostConfig" => %{"LogConfig" => %{"Config" => %{"max-file" => "10001"}}}
+             })
+  end
+
   test "CPU quota and period become an allowance" do
     {:ok, prepared} =
       Translate.prepare(

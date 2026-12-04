@@ -2,7 +2,7 @@ defmodule Opsmaru.Containers.Native.Shim do
   @moduledoc false
   # Pushes the init shim and the process spec into a created, never-started
   # instance (design decision 4). The shim's bytes are read from the host's
-  # file and hashed again here, so a file changed since `Target.new/2` is
+  # file and hashed again here, so a file changed since `Target.new/3` is
   # never pushed.
 
   @root "/.opsmaru"
