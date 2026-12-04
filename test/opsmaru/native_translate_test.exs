@@ -217,7 +217,10 @@ defmodule Opsmaru.Containers.Native.TranslateTest do
     assert {:ok, t} = Translate.finish(prepared, @image)
 
     assert t.spec["argv"] == ["printf", "%s|", "$HOME", "a b"]
-    assert t.spec["env"] == ["MODE=create", "EXTRA=1", "PATH=/usr/local/bin:/usr/bin:/bin"]
+
+    assert t.spec["env"] ==
+             ["MODE=create", "EXTRA=1", "NGINX_VERSION", "PATH=/usr/local/bin:/usr/bin:/bin"]
+
     assert t.spec["cwd"] == "/work"
     assert t.spec["user"] == "101:101"
     assert t.spec["group_add"] == ["audio"]
@@ -294,6 +297,14 @@ defmodule Opsmaru.Containers.Native.TranslateTest do
       {:ok, t} = Translate.finish(prepared, @image)
       assert t.devices == %{"eth0" => %{"type" => "none"}}
     end
+  end
+
+  test "a bare Env entry reaches the spec, so the shim unsets its own default too" do
+    {:ok, prepared} =
+      Translate.prepare(%{"Image" => "a", "Env" => ["PATH", "HOSTNAME", "MODE=x"]}, nil)
+
+    {:ok, t} = Translate.finish(prepared, @image)
+    assert t.spec["env"] == ["PATH", "HOSTNAME", "MODE=x", "NGINX_VERSION=1.29.3"]
   end
 
   test "CPU quota and period become an allowance" do

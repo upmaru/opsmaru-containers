@@ -117,6 +117,11 @@ func TestDockerEnv(t *testing.T) {
 	if !slices.Equal(env, want) {
 		t.Fatalf("got %q want %q", env, want)
 	}
+	// Docker's Env ["PATH", "HOSTNAME"] removes the defaults as well.
+	env = dockerEnv("abc", "/root", []string{"PATH", "HOSTNAME", "X=1"})
+	if !slices.Equal(env, []string{"X=1", "HOME=/root"}) {
+		t.Fatalf("got %q", env)
+	}
 	env = dockerEnv("abc", "/root", []string{"HOME=/custom", "HOSTNAME=mine"})
 	if !slices.Equal(env, []string{"PATH=" + defaultPath, "HOSTNAME=mine", "HOME=/custom"}) {
 		t.Fatalf("got %q", env)

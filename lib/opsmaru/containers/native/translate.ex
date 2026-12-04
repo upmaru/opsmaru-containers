@@ -334,8 +334,9 @@ defmodule Opsmaru.Containers.Native.Translate do
       "version" => 1,
       "argv" => argv,
       # An entry without `=` unsets the name, as moby's
-      # `ReplaceOrAppendEnvValues` does at start.
-      "env" => Enum.filter(env, &String.contains?(&1, "=")),
+      # `ReplaceOrAppendEnvValues` does at start. It stays in the spec so the
+      # shim also removes its own defaults (`PATH`, `HOSTNAME`) by that name.
+      "env" => env,
       "cwd" => inherited(top, image, "WorkingDir") || "/",
       "user" => inherited(top, image, "User") || "",
       "group_add" => host["GroupAdd"] || [],
