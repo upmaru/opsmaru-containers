@@ -84,6 +84,15 @@ record() {
   esac
 }
 
+# printed: fail the last run step if its log is empty. An exit code alone
+# passes a step whose output was lost on the way back.
+printed() {
+  if [ ! -s "$log" ]; then
+    failures=$((failures + 1))
+    printf 'FAIL %s: no output (%s)\n' "$name" "$log"
+  fi
+}
+
 # A one-off run on a terminal. util-linux script needs -c for the command and
 # -e for its exit code; the BSD script takes the command as arguments and
 # returns its exit code. Stdin stays open until script exits, so the
@@ -145,14 +154,23 @@ run port-worker-1 0 -- compose port --index 1 worker 8000
 run port-worker-2 0 -- compose port --index 2 worker 8000
 run port-worker-udp 0 -- compose port --index 1 --protocol udp worker 9000
 run dns-worker 0 -- compose exec -T worker getent hosts db cache www web worker
+printed
 run dns-web 0 -- compose exec -T web sh -c 'getent hosts db upstream.reference.test host.docker.internal; cat /etc/resolv.conf'
+printed
 run internal-egress any -- compose exec -T cache sh -c 'wget -q -T 3 -O /dev/null http://192.0.2.1/ && echo reachable || echo unreachable'
+printed
 run http-web 0 -- compose exec -T worker wget -q -O - http://www/
+printed
 run mounts-web 0 -- compose exec -T web sh -c 'grep -E " /run/cache | /dev/shm " /proc/mounts'
+printed
 run mounts-db 0 -- compose exec -T db sh -c 'grep -E " /var/lib/postgresql/data | /dev/shm " /proc/mounts'
+printed
 run logs 0 -- compose logs --no-color --timestamps --tail 5
+printed
 run exec-stdin 0 -- sh -c "printf 'from stdin\n' | \"$docker_bin\" compose -f \"$file\" -p \"$project\" exec -T web cat"
+printed
 run run-oneoff 0 -- compose --profile tools run --rm -T tools sh -c 'getent hosts db; echo one-off'
+printed
 run run-tty 0 -- run_tty
 run restart 0 -- compose restart web
 run pause 0 -- compose pause cache
