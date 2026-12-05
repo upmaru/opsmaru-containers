@@ -218,8 +218,10 @@ defmodule Opsmaru.Containers.Docker.PlugTest do
     context = engine([])
     stale = put_in(context.capabilities.expires_at, now() - 1)
 
-    assert response(call("GET", "/_ping", stale)) ==
-             {503, %{"message" => "Docker engine is not ready"}}
+    conn = call("GET", "/_ping", stale)
+    assert response(conn) == {503, %{"message" => "Docker engine is not ready"}}
+    # Exactly dockerd's media type: the CLI decodes no other error body.
+    assert Conn.get_resp_header(conn, "content-type") == ["application/json"]
 
     for decision <- [:deny, :raise, {:sleep, 100}] do
       conn = call("GET", "/_ping", context, "", decision, admission_timeout: 40)

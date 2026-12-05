@@ -402,6 +402,26 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
                call(context, "POST", "/containers/old/pause")
     end
 
+    test "native errors carry dockerd's exact content type and the API version", %{
+      context: context
+    } do
+      assert {204, ""} = call(context, "POST", "/containers/web/pause")
+
+      # The Docker CLI decodes an error body only for exactly
+      # `application/json`; a charset parameter makes it print the raw JSON.
+      for {method, path, status} <- [
+            {"POST", "/containers/web/pause", 409},
+            {"GET", "/containers/web/top", 501}
+          ] do
+        conn = conn(context, method, path)
+        assert conn.status == status
+        assert Conn.get_resp_header(conn, "content-type") == ["application/json"]
+      end
+
+      conn = conn(context, "POST", "/containers/web/pause")
+      assert Conn.get_resp_header(conn, "api-version") == ["1.57"]
+    end
+
     test "rename rewrites the name key after checking both engines", %{
       engine: engine,
       context: context,
@@ -661,13 +681,16 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
   end
 
   defp call(context, method, path) do
-    conn =
-      method
-      |> Test.conn(path, "")
-      |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
-      |> Plug.call(Plug.init(host: EngineFixture.AllowHost, stream_timeout: 5_000))
+    conn = conn(context, method, path)
 
     {conn.status, if(conn.resp_body == "", do: "", else: Jason.decode!(conn.resp_body))}
+  end
+
+  defp conn(context, method, path) do
+    method
+    |> Test.conn(path, "")
+    |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
+    |> Plug.call(Plug.init(host: EngineFixture.AllowHost, stream_timeout: 5_000))
   end
 
   defp instances(native) do

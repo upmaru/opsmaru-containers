@@ -494,7 +494,12 @@ if Code.ensure_loaded?(Plug.Conn) do
       write_head(fn -> Plug.Conn.send_resp(conn, status, "") end)
     end
 
-    defp reply(conn, _, {:error, status, message}), do: refuse(conn, status, message)
+    # dockerd names its API version on every reply, errors included.
+    defp reply(conn, admission, {:error, status, message}) do
+      conn
+      |> Plug.Conn.put_resp_header("api-version", admission.maximum)
+      |> refuse(status, message)
+    end
 
     # dockerd sends the status line before it waits, so a client sees the
     # wait begin. The result follows as the only body chunk. A client that
@@ -989,7 +994,9 @@ if Code.ensure_loaded?(Plug.Conn) do
       commit(status, reason)
       Exchange.response_bytes(current_exchange(), byte_size(body))
 
-      conn = Plug.Conn.put_resp_content_type(conn, "application/json")
+      # Exactly `application/json`, as dockerd sends it: the Docker CLI
+      # decodes an error body only for that media type, without a charset.
+      conn = Plug.Conn.put_resp_content_type(conn, "application/json", nil)
       write_head(fn -> Plug.Conn.send_resp(conn, status, body) end)
     end
 
