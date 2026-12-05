@@ -4,7 +4,7 @@ This change builds on add-native-oci-engine and starts after its task 7.5 is rec
 
 ## 1. What Compose sends
 
-- [ ] 1.1 Add reference Compose projects under `test/acceptance/compose/`: a web service and a database with a named volume and a health check, `depends_on` with each condition, a scaled worker, two networks with an internal one, fixed and ephemeral published ports, restart policies `always` and `on-failure:2`, an image with `VOLUME`, `extra_hosts`, `tmpfs` and `shm_size`, and a `run` one-off.
+- [x] 1.1 Add reference Compose projects under `test/acceptance/compose/`: a web service and a database with a named volume and a health check, `depends_on` with each condition, a scaled worker, two networks with an internal one, fixed and ephemeral published ports, restart policies `always` and `on-failure:2`, an image with `VOLUME`, `extra_hosts`, `tmpfs` and `shm_size`, and a `run` one-off.
 - [ ] 1.2 Run them with the pinned Compose 5.8.0 against the nested engine through the listener, and record every request and its body shape (routes, network and volume create bodies, endpoint aliases, attach and events options). Correct the design where Compose differs from what it assumes.
 
 ## 2. Qualification spike (isolated Incus 7.0.1, explicit opt-in)
