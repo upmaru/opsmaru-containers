@@ -11,7 +11,7 @@ This change builds on add-native-oci-engine and starts after its task 7.5 is rec
 
 Record each result in `docs/native-compose-spike.md`, against an isolated project with `instance_oci`, `features.networks` and `features.storage.volumes`.
 
-The [reference results](../../../docs/native-compose-spike.md) establish the DNS and mount mechanics in limited configurations. Gate 2.3 failed because Incus rejected a project-owned managed bridge. Replan the network model and qualify it on exOS before tasks 3 to 9.
+The [reference results](../../../docs/native-compose-spike.md) establish the DNS and mount mechanics in limited configurations. Gate 2.3 failed because Incus rejected a project-owned managed bridge. The exOS LTS follow-up verified host-owned managed bridges and restricted project allowlists. Routed traffic isolation and hot-added OCI address configuration remain open before tasks 3 to 9.
 
 - [ ] 2.1 **Gate: service DNS.** A prototype shim binds `127.0.0.11:53` in an OCI container, bind-mounts a generated `/etc/resolv.conf`, answers from a records file, re-reads it after a push to the running instance, and forwards other names to the bridge's dnsmasq. Check `getent`, glibc, musl and Go resolvers.
 - [ ] 2.2 **Gate: mounts.** In an unprivileged OCI container, the shim bind-mounts a custom volume from its staging path over a target, mounts tmpfs and `/dev/shm`, and copies image content into an empty volume with ownership as seen inside the container. Check that the custom volume is idmapped, that two containers share one volume, that a stopped instance keeps the volume's data, and that two containers started at once on one new volume copy it once: the second blocks on the marker's `flock` until the copy is complete.
