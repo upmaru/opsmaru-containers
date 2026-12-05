@@ -151,8 +151,8 @@ Tasks 2.1 and 2.2 are library code with unit tests. Tasks 2.3 to 2.10 run with e
   - Result: the README's design summary and status cover native containers. `docs/embedding.md` has opt-in, shim, engine and project preparation, translation and refusals, recorded differences (container-written logs and exit status, forced stops, init, hostname files, health checks, volumes, `/dev/shm`, names, listing), images and auto-remove, keeping Compose nested, and how to run the native acceptance.
 - [x] 7.4 Run `mise run check`.
   - Result: passed, with 265 tests, the reference and ledger check, strict OpenSpec validation and both Go helper checks.
-- [ ] 7.5 Add differential cases for the routes that have fixture and real-Incus evidence but no differential: pause and unpause, restart, exec resize and container prune. With explicit opt-in, run them against isolated Incus before recording differential evidence for those routes. Leave unchecked until run.
-  - Cases added 2026-12-05 to `test/acceptance/native_differential.mjs`, not yet run against real Incus:
+- [x] 7.5 Add differential cases for the routes that have fixture and real-Incus evidence but no differential: pause and unpause, restart, exec resize and container prune. With explicit opt-in, run them against isolated Incus before recording differential evidence for those routes. Leave unchecked until run.
+  - Cases added 2026-12-05 to `test/acceptance/native_differential.mjs`:
     - pause and unpause with their conflicts, the paused listing and exec while paused;
     - restart of a running and of a stopped container;
     - a TTY exec's console size, a resize while attached and a resize after it ends. The CLI resizes only from a terminal, so this case sends the CLI's requests through the Engine API;
@@ -163,4 +163,5 @@ Tasks 2.1 and 2.2 are library code with unit tests. Tasks 2.3 to 2.10 run with e
     - 500 for unpause of a container that is not paused;
     - the paused-exec conflict naming the container as the request did.
 
-    `coverage.json` keeps these routes without differential evidence.
+    `coverage.json` initially kept these routes without differential evidence.
+  - Follow-up on 2026-12-06 ICT: all 11 cases passed once on isolated exOS LTS Incus 7.0.2 with published `opsmaru_incus` 0.2.11 and the current Linux arm64 shim. The nested engine used a temporary static address to work around draft DHCP failure. This records the measured library behavior on 7.0.2; the separate 7.0.1 result above retains its original scope. See the [follow-up report](../../../docs/native-oci-acceptance.md#follow-up-differential-on-exos-lts--2026-12-06-ict).
