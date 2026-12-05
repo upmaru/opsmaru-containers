@@ -18,12 +18,17 @@ The shim SHALL run a native container's health check, from the create body merge
 
 ### Requirement: Native restart policies
 
-The shim SHALL apply `always`, `unless-stopped` and `on-failure` with an optional maximum retry count when the child exits, with dockerd's backoff, and SHALL NOT restart after a Docker stop. Each restart SHALL start a new run, and inspect SHALL report `RestartCount` and `Restarting`. For restarts of the Incus host, `always` SHALL start the instance, `unless-stopped` SHALL restore its last state, and `no` and `on-failure` SHALL NOT start it.
+The shim SHALL apply `always`, `unless-stopped` and `on-failure` with an optional maximum retry count when the child exits, with dockerd's backoff, and SHALL NOT restart after a Docker stop. Each restart SHALL start a new run, and inspect SHALL report `RestartCount` and `Restarting`. The shim SHALL keep a bounded history of exit records so that wait and events see every run's exit even when several runs end between two reads. For restarts of the Incus host, `always` SHALL start the instance, `unless-stopped` SHALL restore its last state, and `no` and `on-failure` SHALL NOT start it.
 
 #### Scenario: On-failure limit
 
 - **WHEN** a native container with `on-failure:2` exits with code 1 every time
 - **THEN** it runs three times, inspect shows `RestartCount` 2 and exit code 1, and the instance stops
+
+#### Scenario: Restarts between reads
+
+- **WHEN** a native container with restart policy `always` exits three times within one second while `docker events` runs
+- **THEN** the stream shows `die` with each run's exit code and `start` for each restart, in order
 
 #### Scenario: Stop is not a failure
 
@@ -46,7 +51,12 @@ Port bindings and publish-all on a native container SHALL become Incus proxy dev
 
 ### Requirement: Native main-process stdin and TTY
 
-`Tty`, `OpenStdin`, `AttachStdin` and `StdinOnce` SHALL be translated. The shim SHALL run the child on a terminal or with a stdin pipe as requested and relay them through an attach socket, which attach requests SHALL reach through an Incus exec of the shim's `attach` mode, with resize and detach keys. A TTY container's output SHALL also be written to its logs.
+`Tty`, `OpenStdin`, `AttachStdin` and `StdinOnce` SHALL be translated. The shim SHALL run the child on a terminal or with a stdin pipe as requested and relay them through an attach socket. When an attach with stdin is registered before start, the shim SHALL hold the child until the attach connects or a bounded timeout passes, which attach requests SHALL reach through an Incus exec of the shim's `attach` mode, with resize and detach keys. A TTY container's output SHALL also be written to its logs.
+
+#### Scenario: Attach before start
+
+- **WHEN** a client runs `docker run -it alpine sh -c 'echo ready; read x; echo $x'` natively and types `hi`
+- **THEN** the client sees `ready` and then `hi`, and no output is lost to the attach arriving before the start
 
 #### Scenario: Compose run
 

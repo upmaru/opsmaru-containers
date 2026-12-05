@@ -12,13 +12,13 @@ This change builds on add-native-oci-engine and starts after its task 7.5 is rec
 Record each result in `docs/native-compose-spike.md`, against an isolated project with `instance_oci`, `features.networks` and `features.storage.volumes`.
 
 - [ ] 2.1 **Gate: service DNS.** A prototype shim binds `127.0.0.11:53` in an OCI container, bind-mounts a generated `/etc/resolv.conf`, answers from a records file, re-reads it after a push to the running instance, and forwards other names to the bridge's dnsmasq. Check `getent`, glibc, musl and Go resolvers.
-- [ ] 2.2 **Gate: mounts.** In an unprivileged OCI container, the shim bind-mounts a custom volume from its staging path over a target, mounts tmpfs and `/dev/shm`, and copies image content into an empty volume with ownership as seen inside the container. Check that the custom volume is idmapped, that two containers share one volume, and that a stopped instance keeps the volume's data.
+- [ ] 2.2 **Gate: mounts.** In an unprivileged OCI container, the shim bind-mounts a custom volume from its staging path over a target, mounts tmpfs and `/dev/shm`, and copies image content into an empty volume with ownership as seen inside the container. Check that the custom volume is idmapped, that two containers share one volume, that a stopped instance keeps the volume's data, and that two containers started at once on one new volume copy it once: the second blocks on the marker's `flock` until the copy is complete.
 - [ ] 2.3 **Gate: networks.** One managed bridge per network in the native project, `auto` and requested subnets, a static `ipv4.address` on a NIC of a created, running and stopped OCI container, hot-adding and removing a second NIC, and an internal network's egress ACL.
 - [ ] 2.4 Volumes: create, attach to a created container, delete while attached (the error), and the time to create and attach on ZFS.
 - [ ] 2.5 Ports: a `proxy` device on an OCI container with `bind=host`, TCP and UDP, the error when the port is taken, updating the device before start, and whether `nat=true` with a static address keeps the client address and can listen on a wildcard address. Choose NAT or not in the design.
 - [ ] 2.6 Restarts: `boot.autostart` true, unset and false across an Incus daemon restart, compared with dockerd's behaviour for each restart policy when it restarts.
 - [ ] 2.7 Events: the lifecycle events Incus 7.0.1 emits for network, storage volume, device, and exec changes, and what their `context` carries.
-- [ ] 2.8 Stdin and TTY: a child on a terminal relayed through an attach socket and an Incus exec of the shim's `attach` mode, with resize, stdin EOF and detach.
+- [ ] 2.8 Stdin and TTY: a child on a terminal relayed through an attach socket and an Incus exec of the shim's `attach` mode, with resize, stdin EOF and detach. Include attach before start, as `docker run -it` sends it: stdin typed before the start, output the child writes at once, a child that exits within 10 ms, and the 10 s timeout when no attach connects.
 - [ ] 2.9 Record the verdicts and update the design where a result differs.
 
 ## 3. Host contract and route table
@@ -31,11 +31,11 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 ## 4. Shim version 2
 
 - [ ] 4.1 Spec and run record version 2, read alongside version 1.
-- [ ] 4.2 Generated host files and the mounts of decision 7, with copy-up and its marker.
+- [ ] 4.2 Generated host files and the mounts of decision 7, with copy-up under the marker's `flock`, including concurrent populations and an interrupted copy.
 - [ ] 4.3 The DNS responder on `127.0.0.11` (UDP and TCP, A, AAAA and PTR, forwarding, file re-read).
 - [ ] 4.4 Health checks with Docker's state machine and `health.json`.
-- [ ] 4.5 Restart policies with Docker's backoff and `RestartCount`.
-- [ ] 4.6 The attach socket and `attach` mode.
+- [ ] 4.5 Restart policies with Docker's backoff and `RestartCount`, and the bounded exit history, with several restarts between two reads.
+- [ ] 4.6 The attach socket and `attach` mode, and holding the child for the first attach when `start.json` asks for it.
 - [ ] 4.7 Unit tests for each, README formats and new digests, and `mise run check:init`.
 
 ## 5. Networks and DNS
@@ -60,7 +60,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 ## 8. Events
 
 - [ ] 8.1 The merged event stream, the translation table of decision 12, filters and refusals, with a scripted event source.
-- [ ] 8.2 Run and health record polling for in-instance restarts and health changes.
+- [ ] 8.2 Exit history and health record polling for in-instance restarts and health changes, with a test that several restarts between polls each produce `die` and `start`.
 
 ## 9. Evidence and documentation
 

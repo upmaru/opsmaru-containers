@@ -139,7 +139,12 @@ The files live under `/.opsmaru/state/` and are rewritten in place, so a running
 
 Each volume mount becomes a `disk` device with `pool` and `source`, mounted by Incus at a staging path, `/.opsmaru/mnt/<n>`, not at its target. Before starting the child, the shim, for each entry of the spec's `mounts`, in order:
 
-1. for a volume that is empty and has no marker file, unless the mount sets `NoCopy`, copies the image's content at the target path into it, keeping ownership, mode, timestamps, extended attributes and symlinks, as dockerd's copy-up does. It then writes a marker file, `.opsmaru-populated`, at the volume's root, so a volume is populated at most once, as dockerd's flag outside the volume ensures;
+1. unless the mount sets `NoCopy`, populates the volume once, as dockerd's copy-up does. Several containers can start on one new volume at the same time, so the shim serializes on the volume itself. It opens (creating if missing) the marker file `.opsmaru-populated` at the volume's root and takes an exclusive `flock` on it, held across the check, the copy and the marker write:
+   - if the marker says `done`, nothing is copied;
+   - otherwise, if the volume holds nothing but the marker, the image's content at the target path is copied in, keeping ownership, mode, timestamps, extended attributes and symlinks, then synced, and the marker is written as `done` and synced;
+   - otherwise (content written another way, or a copy interrupted by a crash, which is copied again over itself) the marker is written as `done` without copying, as dockerd does not copy into a volume that is not empty.
+
+   A second container blocks on the lock until the first has finished, then sees `done` and starts on the complete volume;
 2. bind-mounts the staging path over the target, creating the target directory if missing, read-only when `ReadOnly` is set;
 3. for a tmpfs mount (`HostConfig.Tmpfs` or `Mounts` of type `tmpfs`), mounts a tmpfs with the size and mode;
 4. mounts `/dev/shm` as a tmpfs of `ShmSize`, 64 MiB by default, as dockerd does. This removes the native change's `/dev/shm` difference.
@@ -148,6 +153,7 @@ Bind mounts mapped by `map_bind_source/2` stay Incus `disk` devices at their tar
 
 - **Why the shim:** Incus mounts a disk device over its target, so the image's content there is hidden before any process could copy it. A staging path keeps it visible to the shim.
 - **Cost:** `incus config show` lists volumes at `/.opsmaru/mnt/<n>`; the inspect `Mounts` shows Docker's view. The marker file is a recorded difference: a process listing the volume's root sees it.
+- **Why a lock on the volume:** containers that share a volume share nothing else the shim can see, and the library starts no process that could coordinate them. A `flock` on a file in the shared filesystem is visible to every container that mounts it. Task 2.2 checks that it holds across two containers on idmapped mounts of one custom volume.
 - **Gate (task 2.2):** an unprivileged OCI container's root must be able to bind-mount and mount tmpfs in its own mount namespace, and custom volumes must be idmapped so copied ownership is right inside.
 
 ### 8. Published ports are Incus proxy devices
@@ -177,11 +183,13 @@ The shim runs each probe as `exec` mode does (N9): as the container's user, in i
 - `on-failure` only for a non-zero exit, and at most `MaximumRetryCount` times;
 - with a delay that starts at 100 ms and doubles on each consecutive restart up to 1 minute, and resets when the child ran for 10 s or more.
 
-During the delay, `run.json` (version 2) shows `restarting: true`. Each restart opens a new run, so logs, attach and wait keep telling runs apart. `RestartCount` is the number of restarts since the last Docker start. When the shim does not restart, it exits and Incus stops the instance, as today.
+During the delay, `run.json` (version 2) shows `restarting: true`. Each restart opens a new run, so logs, attach and wait keep telling runs apart.
+
+**Exit history.** `run.json` holds only the current run, and a short-lived child can exit and restart several times between two reads (the delays start at 100 ms). So the shim also appends each finished run's exit record (run number, start and finish times, exit code, signal, `oom_killed`) to `/.opsmaru/state/exits.log`, one bounded record per line, and keeps the newest 256 by rewriting the file atomically when it passes 512. A reader keeps the last run number it has handled and reads every record after it. A wait answers from the awaited run's record whether or not later runs replaced `run.json`; the event stream emits `die` and `start` for each run it has not seen, in order. If the oldest kept record is newer than the reader's position, runs were lost to the bound. Docker has no such case, so the event stream emits the runs it has and reports the gap through telemetry. With a 100 ms first delay doubling, fewer than ten runs fit in a second, far under the bound. `RestartCount` is the number of restarts since the last Docker start. When the shim does not restart, it exits and Incus stops the instance, as today.
 
 For restarts of the Incus host, `always` sets `boot.autostart=true`, `unless-stopped` leaves it unset (Incus restores the last state), and `no` and `on-failure` set it to `false`. Task 2.6 checks this against dockerd's behaviour when the daemon restarts.
 
-- **Wait and attach** answer at the awaited run's exit record, whether or not the shim restarts. A wait on a container with a restart policy polls the run record through the files API every second, because the instance stays running.
+- **Wait and attach** answer at the awaited run's exit record, from the exit history, whether or not the shim restarts. A wait on a container with a restart policy polls the exit history through the files API every second, because the instance stays running.
 - **Rejected: Incus `boot.autorestart`.** Its fixed limit is not Docker's backoff or retry count, and an OCI entrypoint's exit may not count as unexpected.
 
 ### 11. Main-process stdin and TTY
@@ -191,6 +199,14 @@ For restarts of the Incus host, `always` sets `boot.autostart=true`, `unless-sto
 `POST /containers/{id}/attach` with stdin, and attach to a TTY container, run an Incus exec of `/.opsmaru/init attach` with the exec's TTY when the container has one. That process connects to the socket and relays the streams; `POST /containers/{id}/resize` reaches it through the Incus control channel, as exec resize does. Detach keys are handled by the library on the client stream, as dockerd does. `StdinOnce` closes the child's stdin when the first attach ends.
 
 Output from a TTY container is also written to the log records as stdout, so `docker logs` works as it does for Docker's TTY containers.
+
+**Attach before start.** `docker run -it` and `compose run` send attach, then start, then wait. An Incus exec needs a running instance, so the attach cannot reach the socket when it arrives. The library therefore:
+
+1. answers the attach at once with the upgrade, as dockerd does, and registers it under `:global` by container ID, as attached exec is registered (N9). It reads up to 64 KiB of the client's stdin into a buffer and then stops reading, so the client's writes wait on the socket rather than being dropped;
+2. at start, when an attach with stdin is registered for the container, pushes `/.opsmaru/state/start.json` (`{"await_attach": true}`) before the Incus start. The shim then prepares the child's terminal or pipes but does not `execve` the child until the first connection to the attach socket, or until 10 s have passed, after which it starts the child anyway and records `attach_timeout` in the run record. A start with no attach registered pushes `{"await_attach": false}`;
+3. once the start has returned, opens the Incus exec of `/.opsmaru/init attach`, retrying while the instance is still starting, writes the buffered stdin and the client's terminal size, and then relays both ways.
+
+Because the child has not run before the attach connects, no output is produced that the attach could miss, and stdin typed before the start reaches the child in order. `docker start -a -i` on an existing container takes the same path. An attach to a container that is already running connects straight to the socket and, as in Docker, sees only output from then on.
 
 Container `resize` and attach with stdin move from refused to translated in the route table. `attach/ws` stays refused.
 
@@ -210,7 +226,7 @@ Container `resize` and attach with stdin move from refused to translated in the 
 | `instance-exec` for the shim's modes | `exec_create`, `exec_start`, and `exec_die` from the exec record; `kill` from `init kill` |
 | `network-created`, `network-deleted` with the role key | network `create`, `destroy` |
 | `storage-volume-created`, `storage-volume-deleted` with the role key | volume `create`, `destroy`; `mount` and `unmount` at start and stop |
-| run and health records, polled every second for running containers that have a restart policy or a health check | `die`, `start` and `restart` for in-instance restarts; `health_status` |
+| the exit history and health record, polled every second for running containers that have a restart policy or a health check | `die`, `start` and `restart` for in-instance restarts; `health_status` |
 
 Filters `type`, `container`, `event`, `label`, `network`, `volume` and `image` apply to both. Any other filter is refused with a Docker-shaped 400 while native objects exist. Events from the two sources are written in the order they arrive.
 
@@ -218,7 +234,7 @@ Filters `type`, `container`, `event`, `label`, `network`, `volume` and `image` a
 
 ### 13. Shim spec version 2
 
-`spec.json` gains `files`, `mounts`, `dns`, `healthcheck`, `restart`, `tty` and `open_stdin`, and becomes version 2. `run.json` gains `restarting` and `restart_count`. The shim refuses a spec version it does not know. The library writes version 2 for new containers and keeps reading version 1 run records, so containers created by the native change keep working with their own shim (N4: a container keeps its shim for life). The README's digests and `check:init` cover the new build.
+`spec.json` gains `files`, `mounts`, `dns`, `healthcheck`, `restart`, `tty` and `open_stdin`, and becomes version 2. `run.json` gains `restarting`, `restart_count` and `attach_timeout`, and the shim adds `exits.log` (decision 10) and reads `start.json` (decision 11). The shim refuses a spec version it does not know. The library writes version 2 for new containers and keeps reading version 1 run records, so containers created by the native change keep working with their own shim (N4: a container keeps its shim for life). The README's digests and `check:init` cover the new build.
 
 ### 14. Translation table
 
