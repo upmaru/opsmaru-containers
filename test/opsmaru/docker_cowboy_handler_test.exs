@@ -4,6 +4,8 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
   # scripted engine. Telemetry handlers are VM-global, so this runs serially.
   use ExUnit.Case, async: false
 
+  require Mint.HTTP
+
   import Opsmaru.Containers.TestSupport.TelemetryCapture, only: [assert_exchange: 0]
 
   alias Opsmaru.Containers.Docker.CowboyHandler
@@ -280,7 +282,11 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
           )
 
         {:ok, conn, ref} = Mint.HTTP.request(conn, "POST", path, [], nil)
+        unrelated = {:ssl_closed, make_ref()}
+        send(self(), unrelated)
+
         {conn, status, body} = h2_response(conn, ref)
+        assert_received ^unrelated
         assert status == 400
 
         assert Jason.decode!(body) == %{
@@ -866,10 +872,10 @@ defmodule Opsmaru.Containers.Docker.CowboyHandlerTest do
   # --- HTTP/2 client --------------------------------------------------------
 
   defp h2_response(conn, ref, status \\ nil, body \\ "") do
-    # Only the connection's socket messages: telemetry events share the mailbox.
+    # A previous connection's close event can arrive after opening the next one.
     {:ok, conn, responses} =
       receive do
-        message when is_tuple(message) and elem(message, 0) in [:ssl, :ssl_closed, :ssl_error] ->
+        message when Mint.HTTP.is_connection_message(conn, message) ->
           Mint.HTTP.stream(conn, message)
       after
         5_000 -> flunk("no HTTP/2 response")
