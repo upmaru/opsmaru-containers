@@ -440,15 +440,23 @@ defmodule Opsmaru.Containers.Native.Incus do
   end
 
   @impl true
-  def session_output(session, channel, timeout) do
-    case Session.output(session, channel, timeout) do
-      {:ok, {:binary, data}} -> {:ok, data}
-      {:ok, _frame} -> {:ok, ""}
-      :eof -> :eof
-      {:error, %Error{kind: kind}} when kind in [:deadline, :timeout] -> :timeout
-      {:error, _} = error -> error
-    end
-  end
+  def session_output(session, channel, timeout),
+    do: output_result(Session.output(session, channel, timeout))
+
+  @doc false
+  # One received frame as `session_output/3` answers it.
+  def output_result({:ok, {:binary, data}}), do: {:ok, data}
+  # Incus ends an output stream with an empty text frame, its write barrier.
+  # An interactive exec's ws 0 stays open after it, until the client sends
+  # its own barrier, so no close frame follows.
+  def output_result({:ok, {:text, ""}}), do: :eof
+  def output_result({:ok, _frame}), do: {:ok, ""}
+  def output_result(:eof), do: :eof
+
+  def output_result({:error, %Error{kind: kind}}) when kind in [:deadline, :timeout],
+    do: :timeout
+
+  def output_result({:error, _} = error), do: error
 
   @impl true
   def session_input(session, bytes), do: ok(Session.input(session, bytes))

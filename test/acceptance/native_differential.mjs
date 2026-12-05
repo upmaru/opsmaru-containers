@@ -404,8 +404,11 @@ const cases = {
 // Differences recorded in docs/embedding.md, applied to both engines' results.
 const normalisations = [
   {
-    name: "container IDs and generated names",
-    apply: (text) => text.replace(/\b[0-9a-f]{64}\b/g, "<id>").replace(/\boc-[0-9a-f]{12}\b/g, "<instance>"),
+    // Not word boundaries: in the JSON text an ID after a line break, as in
+    // prune's "Deleted Containers" list, follows the `n` of `\n`.
+    name: "container IDs, including those prune lists as deleted, and generated names",
+    apply: (text) =>
+      text.replace(/(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/g, "<id>").replace(/\boc-[0-9a-f]{12}\b/g, "<instance>"),
   },
   { name: "run-scoped names", apply: (text) => text.replaceAll(tag, "<tag>") },
   {

@@ -55,6 +55,16 @@ defmodule Opsmaru.Containers.Native.Pipe do
     :exit, _ -> {:error, :closed}
   end
 
+  @doc """
+  Ends the client's input as its write EOF would, once. Bytes the client
+  sends afterwards are discarded.
+  """
+  def close_input(pipe, timeout \\ 5_000) do
+    GenServer.call(pipe, :shutdown_write, timeout)
+  catch
+    :exit, _ -> {:error, :closed}
+  end
+
   # -- Stream --------------------------------------------------------------------
 
   @impl Stream
