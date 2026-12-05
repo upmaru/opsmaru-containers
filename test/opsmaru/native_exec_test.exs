@@ -464,4 +464,28 @@ defmodule Opsmaru.Containers.Native.ExecTest do
   end
 
   defp deadline, do: System.monotonic_time(:millisecond) + 4_000
+
+  describe "Incus output frames" do
+    alias Opsmaru.Containers.Native.Incus, as: Backend
+    alias Opsmaru.Incus.Error
+
+    test "an interactive exec's output ends at Incus's empty text barrier" do
+      # ws 0 of an interactive exec: output, then the barrier, and no close
+      # frame while the client's stdin stays open.
+      frames = [{:ok, {:binary, "40 100\r\n"}}, {:ok, {:text, ""}}]
+
+      assert Enum.map(frames, &Backend.output_result/1) == [{:ok, "40 100\r\n"}, :eof]
+    end
+
+    test "other frames, closes and errors" do
+      assert Backend.output_result({:ok, {:text, "{}"}}) == {:ok, ""}
+      assert Backend.output_result({:ok, {:ping, ""}}) == {:ok, ""}
+      assert Backend.output_result(:eof) == :eof
+      assert Backend.output_result({:error, %Error{kind: :timeout}}) == :timeout
+      assert Backend.output_result({:error, %Error{kind: :deadline}}) == :timeout
+
+      assert Backend.output_result({:error, %Error{kind: :closed}}) ==
+               {:error, %Error{kind: :closed}}
+    end
+  end
 end
