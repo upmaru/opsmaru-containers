@@ -2,6 +2,8 @@
 
 ## Context
 
+**Planning status.** Gate 2.3 failed on the Incus 7.0.1 Alpine reference appliance. Incus rejected a managed bridge in the network-isolated project. Decision 2 and its dependent network requirements need revision before implementation. The [spike evidence](../../../docs/native-compose-spike.md) records the observed behavior and the options to qualify on exOS.
+
 See [proposal.md](proposal.md) and the change this builds on, [add-native-oci-engine](../add-native-oci-engine/design.md) (called "the native change" below; its decisions are cited as N1 to N15). The native change runs a container as an Incus OCI application container with the library's init shim as its entrypoint. It routes container-scoped requests per container, and leaves networks, volumes and events on the nested engine. Its non-goals included Compose, because Compose needs those.
 
 ```
