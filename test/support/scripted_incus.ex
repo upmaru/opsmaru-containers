@@ -342,6 +342,11 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
 
   @impl true
   def next_event(agent, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    poll_event(agent, deadline)
+  end
+
+  defp poll_event(agent, deadline) do
     case Agent.get_and_update(agent, fn
            %{events: [event | rest]} = state -> {{:ok, event}, %{state | events: rest}}
            state -> {:none, state}
@@ -349,12 +354,15 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       {:ok, event} ->
         {:ok, event}
 
-      :none when timeout <= 0 ->
-        :timeout
-
       :none ->
-        Process.sleep(min(timeout, 10))
-        next_event(agent, timeout - 10)
+        remaining = deadline - System.monotonic_time(:millisecond)
+
+        if remaining <= 0 do
+          :timeout
+        else
+          Process.sleep(min(remaining, 10))
+          poll_event(agent, deadline)
+        end
     end
   end
 
