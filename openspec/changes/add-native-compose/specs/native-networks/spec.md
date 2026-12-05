@@ -23,12 +23,17 @@ A network create routed to native SHALL create one Incus managed bridge in the n
 
 ### Requirement: Native network endpoints
 
-Each network a native container joins SHALL be a NIC device on its instance with a static address that is kept for the life of the endpoint: the requested address when given and valid, otherwise the lowest free address in the network's range. Connect and disconnect SHALL add and remove the device on created, running and stopped containers. A container and a network of different engines SHALL NOT be connected, and the attempt SHALL be refused naming both. Removing a native network with endpoints SHALL produce dockerd's active-endpoints error.
+Each network a native container joins SHALL be a NIC device on its instance with a static address that is kept for the life of the endpoint: the requested address when given and valid, otherwise the lowest free address in the network's range. Concurrent creates and connects SHALL NOT give two endpoints on one network the same address. Connect and disconnect SHALL add and remove the device on created, running and stopped containers. A container and a network of different engines SHALL NOT be connected, and the attempt SHALL be refused naming both. Removing a native network with endpoints SHALL produce dockerd's active-endpoints error.
 
 #### Scenario: Address survives restart
 
 - **WHEN** a native container on a native network is restarted
 - **THEN** inspect shows the same address on that network before and after
+
+#### Scenario: Concurrent connects
+
+- **WHEN** two clients connect two native containers to one native network at the same time without requested addresses
+- **THEN** both connects succeed and inspect shows a different address for each
 
 #### Scenario: Cross-engine connect
 

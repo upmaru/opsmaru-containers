@@ -37,7 +37,7 @@ The shim SHALL apply `always`, `unless-stopped` and `on-failure` with an optiona
 
 ### Requirement: Native published ports
 
-Port bindings and publish-all on a native container SHALL become Incus proxy devices listening on the Incus host. An empty host port SHALL be chosen at start from the host-configured range, skipping ports the native project's proxy devices use. A start whose listen address is taken SHALL produce dockerd's port-allocated error and leave the container created. Inspect and listing SHALL report the bound ports, and an optional host callback SHALL be told the bound ports after start, stop, kill and remove without changing the response.
+Port bindings and publish-all on a native container SHALL become Incus proxy devices listening on the Incus host. An empty host port SHALL be chosen at start from the host-configured range, skipping ports the native project's proxy devices use. Concurrent starts SHALL NOT be given the same ephemeral port. A start whose listen address is taken SHALL produce dockerd's port-allocated error and leave the container created. Inspect and listing SHALL report the bound ports, and an optional host callback SHALL be told the bound ports after start, stop, kill and remove without changing the response.
 
 #### Scenario: Fixed port
 
@@ -48,6 +48,11 @@ Port bindings and publish-all on a native container SHALL become Incus proxy dev
 
 - **WHEN** a Compose service publishes `"80"` natively
 - **THEN** the container gets a host port from the configured range, `docker compose port` shows it, and the host callback receives it
+
+#### Scenario: Concurrent ephemeral ports
+
+- **WHEN** Compose starts two replicas of a service that publishes `"8000"` at the same time
+- **THEN** both start, and `docker compose port --index 1` and `--index 2` show different host ports
 
 ### Requirement: Native main-process stdin and TTY
 

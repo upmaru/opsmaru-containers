@@ -13,7 +13,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 
 - [ ] 2.1 **Gate: service DNS.** A prototype shim binds `127.0.0.11:53` in an OCI container, bind-mounts a generated `/etc/resolv.conf`, answers from a records file, re-reads it after a push to the running instance, and forwards other names to the bridge's dnsmasq. Check `getent`, glibc, musl and Go resolvers.
 - [ ] 2.2 **Gate: mounts.** In an unprivileged OCI container, the shim bind-mounts a custom volume from its staging path over a target, mounts tmpfs and `/dev/shm`, and copies image content into an empty volume with ownership as seen inside the container. Check that the custom volume is idmapped, that two containers share one volume, that a stopped instance keeps the volume's data, and that two containers started at once on one new volume copy it once: the second blocks on the marker's `flock` until the copy is complete.
-- [ ] 2.3 **Gate: networks.** One managed bridge per network in the native project, `auto` and requested subnets, a static `ipv4.address` on a NIC of a created, running and stopped OCI container, hot-adding and removing a second NIC, and an internal network's egress ACL.
+- [ ] 2.3 **Gate: networks.** One managed bridge per network in the native project, `auto` and requested subnets, a static `ipv4.address` on a NIC of a created, running and stopped OCI container, hot-adding and removing a second NIC, whether Incus refuses a second NIC with an address another NIC on the network holds, and an internal network's egress ACL.
 - [ ] 2.4 Volumes: create, attach to a created container, delete while attached (the error), and the time to create and attach on ZFS.
 - [ ] 2.5 Ports: a `proxy` device on an OCI container with `bind=host`, TCP and UDP, the error when the port is taken, updating the device before start, and whether `nat=true` with a static address keeps the client address and can listen on a wildcard address. Choose NAT or not in the design.
 - [ ] 2.6 Restarts: `boot.autostart` true, unset and false across an Incus daemon restart, compared with dockerd's behaviour for each restart policy when it restarts.
@@ -41,7 +41,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 ## 5. Networks and DNS
 
 - [ ] 5.1 Native network identity, create translation (driver, IPAM, IPv6, internal, options), refusals, inspect, remove and prune.
-- [ ] 5.2 Endpoints: static address allocation, endpoint records, create with several endpoints, connect and disconnect, and engine affinity.
+- [ ] 5.2 Endpoints: static address allocation under the network lock, endpoint records, create with several endpoints, connect and disconnect, and engine affinity. Test that concurrent connects and creates on one network get distinct addresses, and that a duplicate Incus refuses is chosen again.
 - [ ] 5.3 DNS records per container and their push at create, before start and on membership changes.
 - [ ] 5.4 Merged network listing and resolution, and cross-engine name checks.
 
@@ -52,7 +52,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 
 ## 7. Ports, health and restarts in the library
 
-- [ ] 7.1 Proxy devices, ephemeral ports at start, the port-allocated error, reporting in inspect and listing, and `ports_changed/3`.
+- [ ] 7.1 Proxy devices, ephemeral ports at start under the port lock (with a test that concurrent starts get distinct ports), the port-allocated error, reporting in inspect and listing, and `ports_changed/3`.
 - [ ] 7.2 `State.Health`, the `(healthy)` status and the `health` filter.
 - [ ] 7.3 Restart policy translation, `boot.autostart`, and wait and logs across in-instance restarts.
 - [ ] 7.4 Main-process attach with stdin and TTY, and container resize.

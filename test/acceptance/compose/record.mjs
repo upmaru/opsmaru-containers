@@ -4,8 +4,11 @@
 // (the library's host listener), and writes one JSON line per HTTP exchange:
 // method, path, query, the headers that shape the exchange, the decoded JSON
 // request body, its key shape, and the response status and content type.
-// After a 101 response (attach, exec start), both directions are relayed
-// raw and only their byte counts are recorded.
+// The response status is kept from the moment its head arrives, so a stream
+// that is still open when the connection closes (`/events`, logs with
+// `follow`) is recorded with its status and marked unfinished. After a 101
+// response (attach, exec start), both directions are relayed raw and only
+// their byte counts are recorded.
 //
 // Run it only in front of an isolated listener with disposable fixtures:
 //
@@ -52,17 +55,24 @@ const server = createServer((client) => {
     pending.push(record);
   });
 
-  const responses = parser("response", (message) => {
-    const record = pending.shift();
-    if (!record) return;
-    record.status = message.status;
-    record.response = pick(message.headers, ["content-type", "upgrade", "transfer-encoding"]);
-    if (message.status === 101) {
-      raw = true;
-      upgraded = record;
-      return "raw";
-    }
-    write(record);
+  // The head answers the oldest pending request; the message ends it.
+  const responses = parser("response", {
+    head(message) {
+      const record = pending[0];
+      if (!record) return;
+      record.status = message.status;
+      record.response = pick(message.headers, ["content-type", "upgrade", "transfer-encoding"]);
+    },
+    message(message) {
+      const record = pending.shift();
+      if (!record) return;
+      if (message.status === 101) {
+        raw = true;
+        upgraded = record;
+        return "raw";
+      }
+      write(record);
+    },
   }, () => pending[0]?.method);
 
   client.on("data", (bytes) => {
@@ -78,13 +88,20 @@ const server = createServer((client) => {
 
   const finish = () => {
     if (upgraded) write({ ...upgraded, raw: rawBytes });
-    for (const record of pending) write({ ...record, status: null, note: "no response before close" });
+    for (const record of pending) {
+      if (record.status === undefined) write({ ...record, status: null, note: "no response before close" });
+      else write({ ...record, note: "response unfinished at close" });
+    }
     pending.length = 0;
     upgraded = null;
   };
 
   client.on("end", () => upstream.end());
-  upstream.on("end", () => client.end());
+  upstream.on("end", () => {
+    // A response without a length or chunking ends with the connection.
+    if (!raw) responses.end();
+    client.end();
+  });
   client.on("close", () => { finish(); upstream.destroy(); });
   upstream.on("close", () => client.destroy());
   client.on("error", () => upstream.destroy());
@@ -136,8 +153,12 @@ function write(record) {
 
 // An incremental HTTP/1.1 parser for one direction of a connection. It finds
 // message boundaries by Content-Length, chunked encoding or, for responses,
-// the end of the connection, and keeps at most bodyLimit bytes of a body.
-function parser(kind, onMessage, requestMethod = () => null) {
+// the end of the connection (end()), and keeps at most bodyLimit bytes of a
+// body. A callback is a function called with each message, or an object
+// with `head` (called once the head is parsed) and `message`.
+function parser(kind, callbacks, requestMethod = () => null) {
+  const onHead = typeof callbacks === "function" ? () => {} : callbacks.head;
+  const onMessage = typeof callbacks === "function" ? callbacks : callbacks.message;
   let buffer = Buffer.alloc(0);
   let state = { phase: "head" };
   let mode = "http";
@@ -166,6 +187,7 @@ function parser(kind, onMessage, requestMethod = () => null) {
           const colon = line.indexOf(":");
           if (colon > 0) message.headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
         }
+        onHead(message);
         const length = message.headers["content-length"];
         const chunked = /chunked/i.test(message.headers["transfer-encoding"] || "");
         const bodiless = kind === "response" &&
@@ -231,6 +253,12 @@ function parser(kind, onMessage, requestMethod = () => null) {
       const bytes = leftover;
       leftover = 0;
       return bytes;
+    },
+    end() {
+      if (mode !== "http" || state.phase !== "close") return;
+      const { message } = state;
+      state = { phase: "head" };
+      emit(message);
     },
   };
 }
