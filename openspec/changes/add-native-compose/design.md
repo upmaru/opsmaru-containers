@@ -232,8 +232,13 @@ Container `resize` and attach with stdin move from refused to translated in the 
 
 Filters `type`, `container`, `event`, `label`, `network`, `volume` and `image` apply to both. Any other filter is refused with a Docker-shaped 400 while native objects exist. Events from the two sources are written in the order they arrive.
 
-- **Replay window:** Compose subscribes after its first start, with `since` set to when `up` began, so it needs the events in between (task 1.2). The library keeps the native events of the last 60 seconds per target in the event stream's owner, and a `since` inside that window replays them, merged with nested history by time. Native and nested times both come from the Incus host's clock.
-- **Recorded differences:** `since` and `until` older than the replay window replay nested history only, because Incus keeps no event history. Polled events arrive up to a second late and carry the time they were read.
+- **Replay window:** Compose subscribes after its first start, with `since` set to when `up` began, so it needs the events in between (task 1.2). Incus keeps no history, so the events must be collected before anyone subscribes:
+  - **Collector:** one process per target, registered under `:global` by target as attached exec is (N9), subscribed to the native project's Incus events. It translates them with the table above and keeps those of the last 60 seconds.
+  - **Start:** a native container create or start, or a native network or volume create, ensures the collector is running and subscribed before it calls Incus, so that request's own events are kept. `GET /events` ensures it too.
+  - **Lifetime:** the collector is not linked to the request that started it. It stops after 60 seconds with no running native instance and no open event stream; the next request of the list above starts a new one.
+  - **Replay:** an event stream reads the collector's window, then follows it. A `since` inside the window replays the kept native events, merged with nested history by time. Native and nested times both come from the Incus host's clock.
+  - **Host restart:** the window is lost when the collector's node stops, as the native change's attached execs are.
+- **Recorded differences:** `since` and `until` older than the replay window, or older than the collector's start, replay nested history only, because Incus keeps no event history. Polled events arrive up to a second late and carry the time they were read.
 
 ### 13. Shim spec version 2
 

@@ -70,7 +70,7 @@ Port bindings and publish-all on a native container SHALL become Incus proxy dev
 
 ### Requirement: Native events
 
-`GET /events` SHALL merge the nested engine's events with native container, network and volume events translated from Incus lifecycle events and the shim's run and health records, applying `type`, `container`, `event`, `label`, `network`, `volume` and `image` to both and refusing other filters while native objects exist. A native `die` event SHALL carry the run's exit code. Native events of the last 60 seconds SHALL be replayed for a `since` inside that window, and native events older than that SHALL NOT be replayed.
+`GET /events` SHALL merge the nested engine's events with native container, network and volume events translated from Incus lifecycle events and the shim's run and health records, applying `type`, `container`, `event`, `label`, `network`, `volume` and `image` to both and refusing other filters while native objects exist. A native `die` event SHALL carry the run's exit code. Native events SHALL be collected from before the first native create or start of a target, whether or not a stream is open. Native events of the last 60 seconds SHALL be replayed for a `since` inside that window, and native events older than that SHALL NOT be replayed.
 
 #### Scenario: Compose sees an exit
 

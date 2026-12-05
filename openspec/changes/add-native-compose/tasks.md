@@ -59,7 +59,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 
 ## 8. Events
 
-- [ ] 8.1 The merged event stream, the translation table of decision 12, the 60-second replay window for `since`, filters and refusals, with a scripted event source.
+- [ ] 8.1 The merged event stream, the translation table of decision 12, the per-target collector and its 60-second replay window for `since` (started before a native create or start, stopped when idle), filters and refusals, with a scripted event source.
 - [ ] 8.2 Exit history and health record polling for in-instance restarts and health changes, with a test that several restarts between polls each produce `die` and `start`.
 
 ## 9. Evidence and documentation

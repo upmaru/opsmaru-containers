@@ -66,7 +66,7 @@ Not sent at all: `POST /networks/{id}/connect` and `disconnect`, `POST /containe
 - **What Compose needs (`up`):** no network connect; all networks at create, with `NetworkMode` naming the first in sorted order; the alias rules of finding 2; volumes through `Binds`.
 - **Decision 2:** `ConfigFrom: null`, `ConfigOnly: false`, `IPAM: null` and `Options: null` are what Compose sends and must be accepted; only a set value is refused.
 - **Decision 3:** the endpoint for `HostConfig.NetworkMode` is `eth0`, and the others follow in `EndpointsConfig` order, not "the first in the request". Connect stays for `docker network connect`, which Compose does not use.
-- **Decision 12:** Compose subscribes after its first start and replays from `since`, so native events need a short replay window: the stream process keeps the native events of the last 60 seconds, and a `since` inside that window replays them, while an older `since` keeps the recorded difference.
+- **Decision 12:** Compose subscribes after its first start and replays from `since`, so native events need a short replay window. A per-target collector, started before a native create or start and stopped when idle, keeps the native events of the last 60 seconds. A `since` inside that window replays them, and an older `since` keeps the recorded difference.
 
 ## Fixes to the fixtures
 
