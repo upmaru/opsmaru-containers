@@ -242,6 +242,44 @@ defmodule Opsmaru.Containers.Native.ExecTest do
                call(context, "POST", "/exec/#{id}/resize?h=40&w=100")
     end
 
+    test "an interactive exec ends when its process exits, while the client keeps stdin open", %{
+      context: context,
+      native: native
+    } do
+      # Incus finishes an interactive exec only after the client ends
+      # stdin, so `docker exec -it` would wait for an input that never ends.
+      ScriptedIncus.update(native, fn state ->
+        %{
+          state
+          | session: fn _, _ -> %{output: [{"0", "40 100\r\n"}], exit: 3, hold_exit: true} end
+        }
+      end)
+
+      id =
+        create(context, %{
+          "Cmd" => ["sh", "-c", "stty size; exit 3"],
+          "Tty" => true,
+          "AttachStdin" => true,
+          "AttachStdout" => true
+        })
+
+      assert {:upgrade, _, stream, ""} = start(context, id, %{"Tty" => true})
+      assert drain(stream) == "40 100\r\n"
+      assert_received {:incus, :session_close_input}
+
+      assert {200, %{"Running" => false, "ExitCode" => 3}} =
+               call(context, "GET", "/exec/#{id}/json")
+
+      # The client may still type after the process exited: it is discarded.
+      assert :ok = Stream.send(stream, "late", deadline())
+      refute_received {:incus, {:session_input, "late"}}
+
+      assert {404, %{"message" => "NotFound: process does not exist #{id}: not found"}} ==
+               call(context, "POST", "/exec/#{id}/resize?h=30&w=90")
+
+      Stream.close(stream)
+    end
+
     test "a second start while the exec runs is a conflict", %{context: context, native: native} do
       ScriptedIncus.update(native, fn state ->
         %{state | session: fn _, _ -> %{output: [], echo: true, exit: 0} end}

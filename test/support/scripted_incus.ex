@@ -383,6 +383,10 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
           echo: script[:echo] == true,
           echo_to: if(body["interactive"], do: "0", else: "1"),
           exit: script[:exit] || 0,
+          # As Incus runs an interactive exec: the exit is known only once
+          # the client has ended stdin, even after the output ended.
+          hold_exit: script[:hold_exit] == true,
+          input_closed: false,
           observer: observer
         }
       end)
@@ -424,7 +428,7 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   def session_close_input(session) do
     Agent.update(session, fn state ->
       send(state.observer, {:incus, :session_close_input})
-      %{state | open: false}
+      %{state | open: false, input_closed: true}
     end)
   end
 
@@ -438,7 +442,21 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   @impl true
-  def session_exit(session, _deadline), do: {:ok, Agent.get(session, & &1.exit)}
+  def session_exit(session, deadline), do: session_exit(session, deadline, 1_000)
+
+  defp session_exit(session, deadline, budget) do
+    case Agent.get(session, &{&1.hold_exit and not &1.input_closed, &1.exit}) do
+      {false, code} ->
+        {:ok, code}
+
+      {true, _} when budget <= 0 ->
+        {:error, :exit_pending}
+
+      {true, _} ->
+        Process.sleep(10)
+        session_exit(session, deadline, budget - 10)
+    end
+  end
 
   @impl true
   def session_close(session) do

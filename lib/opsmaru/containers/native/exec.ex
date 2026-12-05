@@ -353,13 +353,8 @@ defmodule Opsmaru.Containers.Native.Exec do
   defp relay(pipe, backend, session, record, finish, deadline) do
     parent = self()
 
-    channels =
-      if record["Tty"],
-        do: [{"0", :raw, record["AttachStdout"] or record["AttachStderr"]}],
-        else: [{"1", 1, record["AttachStdout"]}, {"2", 2, record["AttachStderr"]}]
-
     readers =
-      for {channel, stream, attached} <- channels do
+      for {channel, stream, attached} <- channels(record) do
         spawn_link(fn ->
           send(
             parent,
@@ -370,15 +365,29 @@ defmodule Opsmaru.Containers.Native.Exec do
 
     results = for _ <- readers, do: receive(do: ({:channel, _, result} -> result))
 
-    code =
-      case backend.session_exit(session, deadline) do
-        {:ok, code} -> code
-        _ -> @lost_exit
-      end
+    # Incus reports an interactive exec's exit only after the client has
+    # closed its stdin websocket, while `docker exec -it` keeps stdin open
+    # until the stream ends. Once the output has ended the process is gone,
+    # so end the input here, through the pipe so later client bytes are
+    # discarded.
+    if record["Tty"] and record["AttachStdin"], do: Pipe.close_input(pipe)
 
-    finish.(code)
+    finish.(exit_code(backend, session, deadline))
 
     Pipe.finish(pipe, if(Enum.all?(results, &(&1 == :eof)), do: :eof, else: {:error, :exec}))
+  end
+
+  defp channels(%{"Tty" => true} = record),
+    do: [{"0", :raw, record["AttachStdout"] or record["AttachStderr"]}]
+
+  defp channels(record),
+    do: [{"1", 1, record["AttachStdout"]}, {"2", 2, record["AttachStderr"]}]
+
+  defp exit_code(backend, session, deadline) do
+    case backend.session_exit(session, deadline) do
+      {:ok, code} -> code
+      _ -> @lost_exit
+    end
   end
 
   defp read(pipe, backend, session, channel, stream, attached, deadline) do
