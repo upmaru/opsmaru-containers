@@ -1,0 +1,70 @@
+# Tasks
+
+This change builds on add-native-oci-engine and starts after its task 7.5 is recorded. Tasks 3 to 9 start only after tasks 1 and 2 are recorded. **Tasks 2.1 to 2.3 are gates:** if one fails, this change returns to planning.
+
+## 1. What Compose sends
+
+- [ ] 1.1 Add reference Compose projects under `test/acceptance/compose/`: a web service and a database with a named volume and a health check, `depends_on` with each condition, a scaled worker, two networks with an internal one, fixed and ephemeral published ports, restart policies `always` and `on-failure:2`, an image with `VOLUME`, `extra_hosts`, `tmpfs` and `shm_size`, and a `run` one-off.
+- [ ] 1.2 Run them with the pinned Compose 5.8.0 against the nested engine through the listener, and record every request and its body shape (routes, network and volume create bodies, endpoint aliases, attach and events options). Correct the design where Compose differs from what it assumes.
+
+## 2. Qualification spike (isolated Incus 7.0.1, explicit opt-in)
+
+Record each result in `docs/native-compose-spike.md`, against an isolated project with `instance_oci`, `features.networks` and `features.storage.volumes`.
+
+- [ ] 2.1 **Gate: service DNS.** A prototype shim binds `127.0.0.11:53` in an OCI container, bind-mounts a generated `/etc/resolv.conf`, answers from a records file, re-reads it after a push to the running instance, and forwards other names to the bridge's dnsmasq. Check `getent`, glibc, musl and Go resolvers.
+- [ ] 2.2 **Gate: mounts.** In an unprivileged OCI container, the shim bind-mounts a custom volume from its staging path over a target, mounts tmpfs and `/dev/shm`, and copies image content into an empty volume with ownership as seen inside the container. Check that the custom volume is idmapped, that two containers share one volume, and that a stopped instance keeps the volume's data.
+- [ ] 2.3 **Gate: networks.** One managed bridge per network in the native project, `auto` and requested subnets, a static `ipv4.address` on a NIC of a created, running and stopped OCI container, hot-adding and removing a second NIC, and an internal network's egress ACL.
+- [ ] 2.4 Volumes: create, attach to a created container, delete while attached (the error), and the time to create and attach on ZFS.
+- [ ] 2.5 Ports: a `proxy` device on an OCI container with `bind=host`, TCP and UDP, the error when the port is taken, updating the device before start, and whether `nat=true` with a static address keeps the client address and can listen on a wildcard address. Choose NAT or not in the design.
+- [ ] 2.6 Restarts: `boot.autostart` true, unset and false across an Incus daemon restart, compared with dockerd's behaviour for each restart policy when it restarts.
+- [ ] 2.7 Events: the lifecycle events Incus 7.0.1 emits for network, storage volume, device, and exec changes, and what their `context` carries.
+- [ ] 2.8 Stdin and TTY (if decision 11 is included): a child on a terminal relayed through an attach socket and an Incus exec of the shim's `attach` mode, with resize, stdin EOF and detach.
+- [ ] 2.9 Record the verdicts and update the design where a result differs.
+
+## 3. Host contract and route table
+
+- [ ] 3.1 Call `select_engine/2` for network and volume create, with the same defaults. Add `:references` for container create, resolved only when the host implements the callback. Verify hosts without the callback are unchanged (the full existing suite).
+- [ ] 3.2 Add `storage_pool` and `ports` to `Native.Target.new/3`, and the project feature checks. Add the optional `ports_changed/3` callback.
+- [ ] 3.3 Add the `native` field to the network and volume routes and `/events` in `priv/docker/routes.json`, and extend the reference check.
+- [ ] 3.4 Update `priv/docker/native-create.json` for decision 14, with the new recorded differences.
+
+## 4. Shim version 2
+
+- [ ] 4.1 Spec and run record version 2, read alongside version 1.
+- [ ] 4.2 Generated host files and the mounts of decision 7, with copy-up and its marker.
+- [ ] 4.3 The DNS responder on `127.0.0.11` (UDP and TCP, A, AAAA and PTR, forwarding, file re-read).
+- [ ] 4.4 Health checks with Docker's state machine and `health.json`.
+- [ ] 4.5 Restart policies with Docker's backoff and `RestartCount`.
+- [ ] 4.6 The attach socket and `attach` mode (if decision 11 is included).
+- [ ] 4.7 Unit tests for each, README formats and new digests, and `mise run check:init`.
+
+## 5. Networks and DNS
+
+- [ ] 5.1 Native network identity, create translation (driver, IPAM, IPv6, internal, options), refusals, inspect, remove and prune.
+- [ ] 5.2 Endpoints: static address allocation, endpoint records, create with several endpoints, connect and disconnect, and engine affinity.
+- [ ] 5.3 DNS records per container and their push at create, before start and on membership changes.
+- [ ] 5.4 Merged network listing and resolution, and cross-engine name checks.
+
+## 6. Volumes
+
+- [ ] 6.1 Native volume identity, create, inspect, remove (in use), prune and merged listing.
+- [ ] 6.2 Volume, anonymous, image `VOLUME` and tmpfs mounts in create translation, and `RemoveVolumes`.
+
+## 7. Ports, health and restarts in the library
+
+- [ ] 7.1 Proxy devices, ephemeral ports at start, the port-allocated error, reporting in inspect and listing, and `ports_changed/3`.
+- [ ] 7.2 `State.Health`, the `(healthy)` status and the `health` filter.
+- [ ] 7.3 Restart policy translation, `boot.autostart`, and wait and logs across in-instance restarts.
+- [ ] 7.4 Main-process attach with stdin and TTY, and container resize (if decision 11 is included).
+
+## 8. Events
+
+- [ ] 8.1 The merged event stream, the translation table of decision 12, filters and refusals, with a scripted event source.
+- [ ] 8.2 Run and health record polling for in-instance restarts and health changes.
+
+## 9. Evidence and documentation
+
+- [ ] 9.1 A Compose differential over the reference projects against a nested-only and a native-only listener, normalising only the recorded differences.
+- [ ] 9.2 With explicit opt-in, run it against isolated Incus 7.0.1 and record real-Incus evidence. Leave unchecked until run.
+- [ ] 9.3 Document native Compose in the README and `docs/embedding.md`: project features, storage pool, port range, `ports_changed/3`, engine choice per Compose project, and the recorded differences.
+- [ ] 9.4 Run `mise run check`.
