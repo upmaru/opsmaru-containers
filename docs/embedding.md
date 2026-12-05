@@ -544,8 +544,9 @@ native container from the same image, and compares exit codes, output,
 inspect fields, mounts and limits. Its cases also cover pause and unpause,
 restart, TTY exec resize and container prune. The resize case sends the
 CLI's requests through the Engine API, because the CLI resizes only from a
-terminal. It normalises only volatile IDs, generated names, its own run tag
-and prune's reclaimed space, which counts only the nested engine. It needs a listener that serves the
+terminal. It normalises only volatile IDs (including the IDs prune lists as
+deleted), generated names, its own run tag and prune's reclaimed space,
+which counts only the nested engine. It needs a listener that serves the
 library on two Unix sockets in one directory, `nested.sock` and
 `native.sock`, which differ only in the engine chosen at create.
 `scripts/acceptance/native_listener.exs` is such a listener. Run both only
