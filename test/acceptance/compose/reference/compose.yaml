@@ -4,6 +4,10 @@
 # against an isolated engine. The project name comes from the workflow (-p),
 # so concurrent runs against two sockets never share objects.
 #
+# Alpine's BusyBox has no httpd applet, so web and worker answer HTTP with
+# `nc -lk -e`, which it has (`$$` escapes Compose interpolation; the handler
+# lives in /tmp because Docker mounts tmpfs noexec).
+#
 # What each piece exercises:
 #   db       named volume over an image VOLUME, CMD-SHELL health check with
 #            start_period and start_interval, shm_size
@@ -28,7 +32,9 @@ services:
     networks: [back]
     shm_size: 128m
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      # Over TCP: the entrypoint's init server listens only on the Unix
+      # socket, so a socket check passes before `db` accepts migrate.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d app"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -58,7 +64,16 @@ services:
     command:
       - sh
       - -c
-      - mkdir -p /run/cache/www && hostname > /run/cache/www/index.html && exec httpd -f -p 80 -h /run/cache/www
+      - |
+        set -e
+        mkdir -p /run/cache/www
+        hostname > /run/cache/www/index.html
+        cat > /tmp/serve <<'END'
+        while read -r h; do [ "$${h%?}" ] || break; done
+        b=$$(cat /run/cache/www/index.html)
+        printf 'HTTP/1.0 200 OK\r\nContent-Length: %s\r\n\r\n%s\n' $$(($${#b} + 1)) "$$b"
+        END
+        exec nc -lk -p 80 -e sh /tmp/serve
     depends_on:
       db:
         condition: service_healthy
@@ -89,7 +104,17 @@ services:
     command:
       - sh
       - -c
-      - getent hosts db cache www && mkdir -p /tmp/www && hostname > /tmp/www/index.html && exec httpd -f -p 8000 -h /tmp/www
+      - |
+        set -e
+        getent hosts db cache www
+        mkdir -p /tmp/www
+        hostname > /tmp/www/index.html
+        cat > /tmp/serve <<'END'
+        while read -r h; do [ "$${h%?}" ] || break; done
+        b=$$(cat /tmp/www/index.html)
+        printf 'HTTP/1.0 200 OK\r\nContent-Length: %s\r\n\r\n%s\n' $$(($${#b} + 1)) "$$b"
+        END
+        exec nc -lk -p 8000 -e sh /tmp/serve
     networks: [back, front]
     ports:
       - "8000"

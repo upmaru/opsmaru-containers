@@ -20,12 +20,12 @@ opsmaru_containers ── select_engine/2 at network, volume and container creat
 
 ### What Compose needs
 
-What Compose 5.8.0 sends is recorded by task 1 before any translation is written, by running the reference projects against the nested engine and capturing every request through the listener's telemetry. The design assumes the following, which task 1 confirms or corrects:
+What Compose 5.8.0 sends was recorded by task 1.2 before any translation is written, by running the reference project against the nested engine through a recording proxy ([trace](../../../docs/native-compose-trace.md)). The design takes the following from it:
 
-- `up`: list networks and volumes by `com.docker.compose.project` label, create missing ones, inspect them by name and compare their labels and driver, pull or build images, create containers with `NetworkingConfig.EndpointsConfig` (service name and container name as aliases), connect any further networks, start them in dependency order, and attach to their output and subscribe to `/events` when not detached.
-- `depends_on` conditions: `service_started` (start), `service_healthy` (inspect `State.Health.Status`) and `service_completed_successfully` (inspect `State.ExitCode`).
-- `ps`, `logs`, `exec`, `stop`, `restart`, `kill`, `pause`, `rm`, `port` and `down` use container and network routes the native change or this one serves. `down -v` removes named and anonymous volumes.
-- `run`: a one-off container with stdin and, by default, a TTY.
+- `up`: list networks and volumes by `com.docker.compose.project` label, inspect each by name and create it on a 404, pull images, and create containers with **every** network in `NetworkingConfig.EndpointsConfig` and `HostConfig.NetworkMode` naming the first in sorted order. Compose sends no network connect. A service container's aliases are its container name, its service name and the file's aliases on that network; a `run` one-off gets only its container name. Named volumes arrive as `HostConfig.Binds` entries (`<project>_<name>:<path>:rw`), and image `VOLUME`s are left to the engine. Creates run on two connections at once. Without `-d`, `up` attaches to each container's output before starting it, then reads `GET /info` and subscribes to `/events` with `since` set, in the daemon's clock, to when `up` began, after its first start.
+- `depends_on` conditions: `service_started` (start), `service_healthy` (inspect `State.Health.Status`) and `service_completed_successfully` (inspect `State.ExitCode`), all by polling inspect, including with `--wait`.
+- `ps`, `logs`, `exec`, `stop`, `restart`, `kill`, `pause`, `rm`, `port` and `down` use container and network routes the native change or this one serves. `exec` sets `AttachStdin` even with `-T`. `down -v` removes containers with `v=1`, which removes their anonymous volumes, then named volumes with `force=1`.
+- `run`: a one-off container with `AutoRemove`, stdin and, by default, a TTY, then attach with stdin, `wait?condition=removed`, and start.
 
 ### What Incus offers, from the documentation
 
@@ -76,7 +76,7 @@ Names are unique across engines for networks and volumes, as N11 makes them for 
 `POST /networks/create` routed to native creates a managed `bridge` network in the native project. The project must have `features.networks=true`, which `Native.Target.new/3` checks.
 
 - **Identity:** a 64-hex Docker ID from a CSPRNG. The Incus name is `ocn-` plus the first 10 hex characters, within Linux's 15-character interface name limit. Keys: `user.opsmaru.containers.role=network`, `.id`, `.name`, `.created`, `.labels`, `.options`, `.ipam` and `.internal`. Only networks with the role key are native networks.
-- **Driver:** empty or `bridge`. Others are refused. `Attachable` and `Ingress` are accepted for `false`; `Scope` must be empty or `local`; `ConfigFrom` and `ConfigOnly` are refused.
+- **Driver:** empty or `bridge`. Others are refused. `Attachable` and `Ingress` are accepted for `false`; `Scope` must be empty or `local`; `ConfigFrom` and `ConfigOnly` are refused when set; Compose sends `null` and `false`, and `IPAM: null` and `Options: null`, which are accepted.
 - **IPAM:** driver `default` only. Without a config, `ipv4.address=auto` and Incus chooses the subnet; the chosen subnet and gateway are recorded in `.ipam` so inspect shows them. A config's `Subnet` and `Gateway` become `ipv4.address=<gateway>/<prefix>` (the first host address when no gateway is given), and `IPRange` becomes `ipv4.dhcp.ranges`. IPv6 follows the same rules when `EnableIPv6` is set, otherwise `ipv6.address=none`. `AuxiliaryAddresses` are recorded and excluded from allocation.
 - **Internal:** `ipv4.nat=false`, `ipv6.nat=false`, and an egress ACL that allows only the bridge's own subnets, so the network has no outside connectivity.
 - **Options:** `com.docker.network.driver.mtu` becomes `bridge.mtu`, and `com.docker.network.bridge.name` is refused. Every other `com.docker.network.*` option is refused, and other options are recorded and ignored, as dockerd's bridge driver ignores unknown ones.
@@ -91,7 +91,7 @@ Each network a native container joins is a `nic` device named `eth<n>` with `net
 - **Why static:** service DNS records (decision 4) and `nat` proxies (decision 8) need an address that does not change when a container restarts. Docker changes it; Compose does not rely on that.
 - Docker's endpoint ID (64 hex), aliases, `DriverOpts` and `Links` are recorded in `user.opsmaru.containers.endpoint.<network-id>`. `MacAddress` becomes the device's `hwaddr`. `Links` are refused.
 - `POST /networks/{id}/connect` on a native container adds the device (live on a running instance), then pushes DNS records (decision 4). Disconnect removes both. `Force` on disconnect is accepted. Connecting a paused container gets dockerd's error.
-- On a native create with more than one endpoint, the first in the request is `eth0`, and the order is recorded, so inspect returns the same order.
+- On a native create with more than one endpoint, the network named in `HostConfig.NetworkMode` is `eth0` and the others follow in `EndpointsConfig` order, which is recorded, so inspect returns the same order. Compose puts every network in the create body and never connects (task 1.2); connect serves `docker network connect`.
 - **Allocation lock:** the host serializes creates, but not connects, so the library serializes each choice with its claim itself. It holds a `:global` lock per target and Incus network, as image handoffs are locked (N2), from reading the network's leases and static addresses until the NIC device is written by the instance create or the device add. A create with several endpoints takes its networks' locks in name order. A lock not acquired within the request's deadline answers 503. If Incus still refuses the device because another NIC on the network holds the address (a host on a node the lock does not reach), the library chooses again under the lock, at most three times, and then answers 503. Task 2.3 confirms that Incus refuses a duplicate static address on a managed bridge.
 
 ### 4. Service DNS: the shim answers on 127.0.0.11
@@ -232,7 +232,13 @@ Container `resize` and attach with stdin move from refused to translated in the 
 
 Filters `type`, `container`, `event`, `label`, `network`, `volume` and `image` apply to both. Any other filter is refused with a Docker-shaped 400 while native objects exist. Events from the two sources are written in the order they arrive.
 
-- **Recorded differences:** `since` and `until` before the stream began replay nested history only, because Incus keeps no event history. Polled events arrive up to a second late and carry the time they were read.
+- **Replay window:** Compose subscribes after its first start, with `since` set to when `up` began, so it needs the events in between (task 1.2). Incus keeps no history, so the events must be collected before anyone subscribes:
+  - **Collector:** one process per target, registered under `:global` by target as attached exec is (N9), subscribed to the native project's Incus events. It translates them with the table above and keeps those of the last 60 seconds.
+  - **Start:** a native container create or start, or a native network or volume create, ensures the collector is running and subscribed before it calls Incus, so that request's own events are kept. `GET /events` ensures it too.
+  - **Lifetime:** the collector is not linked to the request that started it. It stops after 60 seconds with no running native instance and no open event stream; the next request of the list above starts a new one.
+  - **Replay:** an event stream reads the collector's window, then follows it. A `since` inside the window replays the kept native events, merged with nested history by time. Native and nested times both come from the Incus host's clock.
+  - **Host restart:** the window is lost when the collector's node stops, as the native change's attached execs are.
+- **Recorded differences:** `since` and `until` older than the replay window, or older than the collector's start, replay nested history only, because Incus keeps no event history. Polled events arrive up to a second late and carry the time they were read.
 
 ### 13. Shim spec version 2
 
@@ -290,3 +296,4 @@ Evidence follows N15:
 - **2026-12-05, this design:** written after Zack asked whether Compose could also run natively, on top of the native change as of PR #11 (`0248626`). Not yet qualified: task 2 gates translation.
 - **2026-12-05:** Zack chose to include main-process stdin and TTY (decision 11).
 - **2026-12-05, review:** address and ephemeral port choices are locked with their claims (decisions 3 and 8), and concurrent connects and starts are tested.
+- **2026-12-05, task 1.2:** corrected from the [Compose trace](../../../docs/native-compose-trace.md): no network connect (decision 3's `eth0`), Compose's network create defaults (decision 2), and a 60-second native event replay window (decision 12).

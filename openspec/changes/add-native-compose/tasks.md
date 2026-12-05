@@ -5,7 +5,7 @@ This change builds on add-native-oci-engine and starts after its task 7.5 is rec
 ## 1. What Compose sends
 
 - [x] 1.1 Add reference Compose projects under `test/acceptance/compose/`: a web service and a database with a named volume and a health check, `depends_on` with each condition, a scaled worker, two networks with an internal one, fixed and ephemeral published ports, restart policies `always` and `on-failure:2`, an image with `VOLUME`, `extra_hosts`, `tmpfs` and `shm_size`, and a `run` one-off.
-- [ ] 1.2 Run them with the pinned Compose 5.8.0 against the nested engine through the listener, and record every request and its body shape (routes, network and volume create bodies, endpoint aliases, attach and events options). Correct the design where Compose differs from what it assumes.
+- [x] 1.2 Run them with the pinned Compose 5.8.0 against the nested engine through the listener, and record every request and its body shape (routes, network and volume create bodies, endpoint aliases, attach and events options). Correct the design where Compose differs from what it assumes. Recorded in `docs/native-compose-trace.md` (2026-12-05).
 
 ## 2. Qualification spike (isolated Incus 7.0.1, explicit opt-in)
 
@@ -59,7 +59,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 
 ## 8. Events
 
-- [ ] 8.1 The merged event stream, the translation table of decision 12, filters and refusals, with a scripted event source.
+- [ ] 8.1 The merged event stream, the translation table of decision 12, the per-target collector and its 60-second replay window for `since` (started before a native create or start, stopped when idle), filters and refusals, with a scripted event source.
 - [ ] 8.2 Exit history and health record polling for in-instance restarts and health changes, with a test that several restarts between polls each produce `die` and `start`.
 
 ## 9. Evidence and documentation

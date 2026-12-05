@@ -41,9 +41,12 @@ const bodyLimit = 4 * 1024 * 1024;
 let connections = 0;
 
 rmSync(listenPath, { force: true });
-const server = createServer((client) => {
+// Half-open on both sides: the CLI half-closes an exec or attach without
+// stdin as soon as the stream is hijacked, and the output that follows must
+// still reach it. Node would otherwise end the other direction at that FIN.
+const server = createServer({ allowHalfOpen: true }, (client) => {
   const id = ++connections;
-  const upstream = connect(upstreamPath);
+  const upstream = connect({ path: upstreamPath, allowHalfOpen: true });
   const pending = [];
   let sequence = 0;
   let raw = false;
