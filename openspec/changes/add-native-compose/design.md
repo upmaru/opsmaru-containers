@@ -184,7 +184,7 @@ For restarts of the Incus host, `always` sets `boot.autostart=true`, `unless-sto
 - **Wait and attach** answer at the awaited run's exit record, whether or not the shim restarts. A wait on a container with a restart policy polls the run record through the files API every second, because the instance stays running.
 - **Rejected: Incus `boot.autorestart`.** Its fixed limit is not Docker's backoff or retry count, and an OCI entrypoint's exit may not count as unexpected.
 
-### 11. Main-process stdin and TTY (pending decision)
+### 11. Main-process stdin and TTY
 
 `Tty`, `OpenStdin`, `AttachStdin` and `StdinOnce` move from refused to translated. With `Tty`, the shim starts the child on a pseudo-terminal; with `OpenStdin`, it keeps a pipe (or the terminal) for its stdin. It serves `/.opsmaru/state/attach.sock`, which relays the child's stdin, output and terminal size.
 
@@ -192,7 +192,9 @@ For restarts of the Incus host, `always` sets `boot.autostart=true`, `unless-sto
 
 Output from a TTY container is also written to the log records as stdout, so `docker logs` works as it does for Docker's TTY containers.
 
-If Zack defers this, these fields stay refused, and `docker compose run` and services with `tty` or `stdin_open` are refused in a native project with a message naming the field.
+Container `resize` and attach with stdin move from refused to translated in the route table. `attach/ws` stays refused.
+
+- **Why in this change:** a nested container cannot join a native project's networks (decision 1), so without this, `docker compose run`, which attaches stdin and by default a TTY, would have no engine to run in once a project is native. Zack chose to include it (2026-12-05).
 
 ### 12. Native events
 
@@ -232,7 +234,7 @@ Filters `type`, `container`, `event`, `label`, `network`, `volume` and `image` a
 | `HostConfig.PortBindings`, `PublishAllPorts` | refused | decision 8 |
 | `Healthcheck` | ignored | decision 9 |
 | `HostConfig.RestartPolicy` | `no` only | decision 10 |
-| `Tty`, `OpenStdin`, `AttachStdin`, `StdinOnce` | refused | decision 11, pending |
+| `Tty`, `OpenStdin`, `AttachStdin`, `StdinOnce` | refused | decision 11 |
 
 `HostConfig.VolumesFrom`, `Links`, `Privileged`, `CapAdd`, `Devices` and the other refusals stay refused. `Mounts` of type `volume` with `VolumeOptions.Subpath` or a non-`local` `DriverConfig` are refused.
 
@@ -262,9 +264,9 @@ Evidence follows N15:
 
 ## Open Questions
 
-- Whether main-process stdin and TTY are in this change (decision 11).
 - Whether `nat=true` proxies can listen on a wildcard address (task 2.5).
 
 ## Planning history
 
 - **2026-12-05, this design:** written after Zack asked whether Compose could also run natively, on top of the native change as of PR #11 (`0248626`). Not yet qualified: task 2 gates translation.
+- **2026-12-05:** Zack chose to include main-process stdin and TTY (decision 11).

@@ -46,7 +46,7 @@ Port bindings and publish-all on a native container SHALL become Incus proxy dev
 
 ### Requirement: Native main-process stdin and TTY
 
-Pending decision: when included, `Tty`, `OpenStdin`, `AttachStdin` and `StdinOnce` SHALL be translated. The shim SHALL run the child on a terminal or with a stdin pipe as requested and relay them through an attach socket, which attach requests SHALL reach through an Incus exec of the shim's `attach` mode, with resize and detach keys. A TTY container's output SHALL also be written to its logs. When not included, these fields SHALL stay refused with a message naming them.
+`Tty`, `OpenStdin`, `AttachStdin` and `StdinOnce` SHALL be translated. The shim SHALL run the child on a terminal or with a stdin pipe as requested and relay them through an attach socket, which attach requests SHALL reach through an Incus exec of the shim's `attach` mode, with resize and detach keys. A TTY container's output SHALL also be written to its logs.
 
 #### Scenario: Compose run
 

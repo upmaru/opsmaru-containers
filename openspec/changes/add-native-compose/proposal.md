@@ -16,7 +16,7 @@ Macus now runs Docker containers natively when they are eligible, and keeps Comp
 - **Restart policies.** `always`, `unless-stopped` and `on-failure[:N]` are run by the shim inside the running instance, with Docker's backoff and `RestartCount`, and mapped onto `boot.autostart` for host restarts.
 - **Events.** `GET /events` merges the nested engine's stream with native events. Native container, network and volume events are translated from Incus lifecycle events, with exit codes, health changes and in-instance restarts read from the shim's records.
 - **Engine choice for networks and volumes.** The host's `select_engine/2` callback is also asked at `POST /networks/create` and `POST /volumes/create`. A container create is given the engines of the networks and volumes it references, so a host can keep a Compose project in one engine. A container may only use networks and volumes of its own engine: a mismatch is refused, naming the object. There is still no silent fallback.
-- **Main-process stdin and TTY (pending Zack's decision).** The shim gains an attach socket, so `docker compose run`, `docker run -it`, `docker attach` with stdin, and services with `tty` or `stdin_open` run natively.
+- **Main-process stdin and TTY.** The shim gains an attach socket, so `docker compose run`, `docker run -it`, `docker attach` with stdin, and services with `tty` or `stdin_open` run natively.
 
 Not in this change:
 

@@ -18,7 +18,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 - [ ] 2.5 Ports: a `proxy` device on an OCI container with `bind=host`, TCP and UDP, the error when the port is taken, updating the device before start, and whether `nat=true` with a static address keeps the client address and can listen on a wildcard address. Choose NAT or not in the design.
 - [ ] 2.6 Restarts: `boot.autostart` true, unset and false across an Incus daemon restart, compared with dockerd's behaviour for each restart policy when it restarts.
 - [ ] 2.7 Events: the lifecycle events Incus 7.0.1 emits for network, storage volume, device, and exec changes, and what their `context` carries.
-- [ ] 2.8 Stdin and TTY (if decision 11 is included): a child on a terminal relayed through an attach socket and an Incus exec of the shim's `attach` mode, with resize, stdin EOF and detach.
+- [ ] 2.8 Stdin and TTY: a child on a terminal relayed through an attach socket and an Incus exec of the shim's `attach` mode, with resize, stdin EOF and detach.
 - [ ] 2.9 Record the verdicts and update the design where a result differs.
 
 ## 3. Host contract and route table
@@ -35,7 +35,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 - [ ] 4.3 The DNS responder on `127.0.0.11` (UDP and TCP, A, AAAA and PTR, forwarding, file re-read).
 - [ ] 4.4 Health checks with Docker's state machine and `health.json`.
 - [ ] 4.5 Restart policies with Docker's backoff and `RestartCount`.
-- [ ] 4.6 The attach socket and `attach` mode (if decision 11 is included).
+- [ ] 4.6 The attach socket and `attach` mode.
 - [ ] 4.7 Unit tests for each, README formats and new digests, and `mise run check:init`.
 
 ## 5. Networks and DNS
@@ -55,7 +55,7 @@ Record each result in `docs/native-compose-spike.md`, against an isolated projec
 - [ ] 7.1 Proxy devices, ephemeral ports at start, the port-allocated error, reporting in inspect and listing, and `ports_changed/3`.
 - [ ] 7.2 `State.Health`, the `(healthy)` status and the `health` filter.
 - [ ] 7.3 Restart policy translation, `boot.autostart`, and wait and logs across in-instance restarts.
-- [ ] 7.4 Main-process attach with stdin and TTY, and container resize (if decision 11 is included).
+- [ ] 7.4 Main-process attach with stdin and TTY, and container resize.
 
 ## 8. Events
 
