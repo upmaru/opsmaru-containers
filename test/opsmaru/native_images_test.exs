@@ -7,7 +7,9 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
   @digest String.duplicate("d", 64)
   @image_id "sha256:" <> @digest
-  @dir "/var/lib/opsmaru-containers/handoff/" <> @digest
+  @work "/var/lib/opsmaru-containers/handoff"
+  @workspace_prefix @work <> "/" <> @digest <> "."
+  @workspace_template @workspace_prefix <> "XXXXXXXXXXXX"
   @rootfs :binary.copy("r", 10_000)
 
   setup do
@@ -22,14 +24,8 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
         end
       )
 
-    engine_client =
-      ScriptedIncus.client("fixtures",
-        files: %{
-          {"engine", @dir <> "/metadata.tar"} => "metadata-tar",
-          {"engine", @dir <> "/rootfs.tar.gz"} => @rootfs
-        },
-        exec: fn "engine", _command -> {:ok, %{status: 0, stdout: "", stderr: ""}} end
-      )
+    engine_client = ScriptedIncus.client("fixtures", [])
+    script_engine_files(engine_client, @rootfs)
 
     context = EngineFixture.context(engine)
     target = %{context.target | client: engine_client, native: native}
@@ -54,16 +50,27 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
     assert_received {:incus,
                      {:exec, "engine",
-                      ["sh", "-c", convert, "handoff", @image_id, "aarch64", @dir]}}
+                      ["sh", "-c", reserve, "handoff-workspace", @work, @workspace_template]}}
 
+    assert reserve =~ "umask 077"
+    assert reserve =~ ~s(mktemp -d "$2")
+
+    assert_received {:incus,
+                     {:exec, "engine",
+                      ["sh", "-c", convert, "handoff", @image_id, "aarch64", dir]}}
+
+    assert String.starts_with?(dir, @workspace_prefix)
     assert convert =~ ~s(skopeo copy -q "docker-daemon:$id")
     refute convert =~ @image_id
-    assert_received {:incus, {:read_file, "engine", @dir <> "/metadata.tar"}}
-    assert_received {:incus, {:stream_file, "engine", @dir <> "/rootfs.tar.gz"}}
+    refute convert =~ "rm -rf"
+    metadata_path = dir <> "/metadata.tar"
+    rootfs_path = dir <> "/rootfs.tar.gz"
+    assert_received {:incus, {:read_file, "engine", ^metadata_path}}
+    assert_received {:incus, {:stream_file, "engine", ^rootfs_path}}
 
     assert_received {:incus, {:import_image, properties, "metadata-tar", @rootfs}}
     assert properties == %{"type" => "oci", "opsmaru.containers.image_id" => @image_id}
-    assert_received {:incus, {:exec, "engine", ["rm", "-rf", @dir]}}
+    assert_received {:incus, {:exec, "engine", ["rm", "-rf", ^dir]}}
   end
 
   test "an image already handed off is reused without conversion", %{
@@ -136,13 +143,35 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
     context: context,
     engine_client: engine_client
   } do
-    ScriptedIncus.update(engine_client, fn state ->
-      %{state | files: Map.delete(state.files, {"engine", @dir <> "/rootfs.tar.gz"})}
-    end)
+    script_engine_files(engine_client, {:error, :not_found})
 
     assert {:error, 500, _} = Images.ensure_image(context, @image_id, "arm64", deadline())
     refute_received :imported
-    assert_received {:incus, {:exec, "engine", ["rm", "-rf", @dir]}}
+    assert_received {:incus, {:exec, "engine", ["sh", "-c", _, "handoff", _, _, dir]}}
+    assert_received {:incus, {:exec, "engine", ["rm", "-rf", ^dir]}}
+  end
+
+  test "an invalid workspace response cannot be converted into or removed", %{
+    context: context,
+    engine_client: engine_client
+  } do
+    ScriptedIncus.update(engine_client, fn state ->
+      exec = fn
+        _, ["sh", "-c", _, "handoff-workspace" | _] ->
+          exec_success(@work <> "/unrelated\n")
+
+        instance, command ->
+          state.exec.(instance, command)
+      end
+
+      %{state | exec: exec}
+    end)
+
+    assert {:error, 500, "native engine: invalid conversion workspace"} =
+             Images.ensure_image(context, @image_id, "arm64", deadline())
+
+    refute_received {:incus, {:exec, "engine", ["sh", "-c", _, "handoff" | _]}}
+    refute_received {:incus, {:exec, "engine", ["rm" | _]}}
   end
 
   test "a handoff that used up its deadline still removes its files", %{
@@ -159,10 +188,10 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
         _, ["rm", "-rf", dir] ->
           send(test, {:removed, dir})
-          {:ok, %{status: 0, stdout: "", stderr: ""}}
+          exec_success()
 
-        _, _ ->
-          {:ok, %{status: 0, stdout: "", stderr: ""}}
+        instance, command ->
+          state.exec.(instance, command)
       end
 
       %{state | exec: exec}
@@ -170,7 +199,8 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
     deadline = System.monotonic_time(:millisecond) + 200
     assert {:error, 500, _} = Images.ensure_image(context, @image_id, "arm64", deadline)
-    assert_received {:removed, @dir}
+    assert_received {:incus, {:exec, "engine", ["sh", "-c", _, "handoff", _, _, dir]}}
+    assert_received {:removed, ^dir}
   end
 
   test "concurrent handoffs of one image upload it once", %{
@@ -178,20 +208,7 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
     native: native,
     engine_client: engine_client
   } do
-    test = self()
-
-    ScriptedIncus.update(engine_client, fn state ->
-      exec = fn
-        _, ["sh", "-c", _, "handoff" | _] ->
-          send(test, {:converting, self()})
-          receive do: (:go -> {:ok, %{status: 0, stdout: "", stderr: ""}})
-
-        _, _ ->
-          {:ok, %{status: 0, stdout: "", stderr: ""}}
-      end
-
-      %{state | exec: exec}
-    end)
+    pause_conversion(engine_client)
 
     ScriptedIncus.update(native, fn state ->
       %{
@@ -204,7 +221,7 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
     end)
 
     first = Task.async(fn -> Images.ensure_image(context, @image_id, "arm64", deadline()) end)
-    assert_receive {:converting, converter}, 1_000
+    assert_receive {:converting, converter, _}, 1_000
     second = Task.async(fn -> Images.ensure_image(context, @image_id, "arm64", deadline()) end)
     Process.sleep(150)
     send(converter, :go)
@@ -213,7 +230,38 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
     assert {:ok, "fp-once"} = Task.await(second)
     assert_received {:incus, {:import_image, _, _, _}}
     refute_received {:incus, {:import_image, _, _, _}}
-    refute_received {:converting, _}
+    refute_received {:converting, _, _}
+  end
+
+  test "two native projects sharing one engine use separate conversion workspaces", %{
+    context: context,
+    native: native,
+    engine_client: engine_client
+  } do
+    pause_conversion(engine_client)
+
+    other_client =
+      ScriptedIncus.client("other-native", import: fn _, _, _ -> {:ok, "fp-other"} end)
+
+    other_context = put_in(context.target.native, %{native | client: other_client})
+
+    first = Task.async(fn -> Images.ensure_image(context, @image_id, "arm64", deadline()) end)
+    assert_receive {:converting, first_converter, first_dir}, 1_000
+
+    second =
+      Task.async(fn -> Images.ensure_image(other_context, @image_id, "arm64", deadline()) end)
+
+    assert_receive {:converting, second_converter, second_dir}, 1_000
+    refute first_dir == second_dir
+
+    send(first_converter, :go)
+    assert {:ok, "fp-new"} = Task.await(first)
+    assert_received {:incus, {:exec, "engine", ["rm", "-rf", ^first_dir]}}
+    refute_received {:incus, {:exec, "engine", ["rm", "-rf", ^second_dir]}}
+
+    send(second_converter, :go)
+    assert {:ok, "fp-other"} = Task.await(second)
+    assert_received {:incus, {:exec, "engine", ["rm", "-rf", ^second_dir]}}
   end
 
   test "unsupported architectures and malformed IDs are refused", %{context: context} do
@@ -241,6 +289,59 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
   defp image(fingerprint, image_id),
     do: %{"fingerprint" => fingerprint, "properties" => %{Images.property() => image_id}}
+
+  defp script_engine_files(engine_client, rootfs) do
+    ScriptedIncus.update(engine_client, fn state ->
+      exec = fn
+        "engine", ["sh", "-c", _, "handoff-workspace", @work, @workspace_template] ->
+          suffix =
+            System.unique_integer([:positive])
+            |> Integer.to_string(36)
+            |> String.pad_leading(12, "0")
+
+          exec_success(@workspace_prefix <> suffix <> "\n")
+
+        instance, ["sh", "-c", _, "handoff", @image_id, "aarch64", dir] ->
+          files = %{
+            {instance, dir <> "/metadata.tar"} => "metadata-tar",
+            {instance, dir <> "/rootfs.tar.gz"} => rootfs
+          }
+
+          ScriptedIncus.update(engine_client, &%{&1 | files: Map.merge(&1.files, files)})
+          exec_success()
+
+        instance, ["rm", "-rf", dir] ->
+          files = [{instance, dir <> "/metadata.tar"}, {instance, dir <> "/rootfs.tar.gz"}]
+          ScriptedIncus.update(engine_client, &%{&1 | files: Map.drop(&1.files, files)})
+          exec_success()
+
+        "engine", ["sh", "-c", _tools] ->
+          exec_success()
+      end
+
+      %{state | exec: exec}
+    end)
+  end
+
+  defp pause_conversion(engine_client) do
+    test = self()
+
+    ScriptedIncus.update(engine_client, fn state ->
+      exec = fn
+        instance, ["sh", "-c", _, "handoff", _, _, dir] = command ->
+          result = state.exec.(instance, command)
+          send(test, {:converting, self(), dir})
+          receive do: (:go -> result)
+
+        instance, command ->
+          state.exec.(instance, command)
+      end
+
+      %{state | exec: exec}
+    end)
+  end
+
+  defp exec_success(stdout \\ ""), do: {:ok, %{status: 0, stdout: stdout, stderr: ""}}
 
   defp serve(engine, status, body) do
     socket = EngineFixture.accept(engine)

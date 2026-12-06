@@ -18,6 +18,10 @@ defmodule Opsmaru.Containers.Native.Exec do
   @read_timeout 1_000
   @running ["Running", "Starting", "Stopping"]
   @lost_exit 137
+  @env_names "OPSMARU_EXEC_ENV"
+  @env_unset "OPSMARU_EXEC_UNSET"
+  @env_controls [@env_names, @env_unset]
+  @env_assignments Enum.map(@env_controls, &(&1 <> "="))
 
   # -- Create ----------------------------------------------------------------------
 
@@ -63,14 +67,33 @@ defmodule Opsmaru.Containers.Native.Exec do
       not string_list?(config["Cmd"]) or config["Cmd"] == [] ->
         {:error, 400, "No exec command specified"}
 
-      not (config["Env"] == nil or string_list?(config["Env"])) ->
-        {:error, 400, "Invalid Docker JSON request"}
-
       not Enum.all?(["User", "WorkingDir", "DetachKeys"], &optional_string?(config[&1])) ->
         {:error, 400, "Invalid Docker JSON request"}
 
       true ->
-        :ok
+        validate_environment(config["Env"])
+    end
+  end
+
+  defp validate_environment(nil), do: :ok
+
+  defp validate_environment(entries) do
+    if string_list?(entries),
+      do: validate_environment_controls(entries),
+      else: {:error, 400, "Invalid Docker JSON request"}
+  end
+
+  # The shim reads its controls from the same Incus environment as user values.
+  # A final bare name still unsets an inherited value in the child.
+  defp validate_environment_controls(entries) do
+    {assigned, _, _} =
+      entries
+      |> Enum.filter(&(&1 in @env_controls or String.starts_with?(&1, @env_assignments)))
+      |> environment()
+
+    case Enum.find(@env_controls, &Map.has_key?(assigned, &1)) do
+      nil -> :ok
+      name -> {:error, 400, "native engine cannot set reserved exec environment variable #{name}"}
     end
   end
 
@@ -259,7 +282,8 @@ defmodule Opsmaru.Containers.Native.Exec do
 
     claim = fn config ->
       with {:ok, record} <- stored(config[key], exec_id),
-           :ok <- startable(exec_id, record) do
+           :ok <- startable(exec_id, record),
+           :ok <- validate_environment(record["Env"]) do
         started = Map.merge(record, %{"Started" => true, "Running" => true})
         {:ok, %{key => Jason.encode!(started)}, started}
       else
@@ -419,7 +443,7 @@ defmodule Opsmaru.Containers.Native.Exec do
   def frame(stream, bytes), do: [<<stream, 0, 0, 0, byte_size(bytes)::32>>, bytes]
 
   defp exec_body(record, console) do
-    {environment, names, unset} = environment(record["Env"])
+    {environment, names, unset} = environment(record["Env"] || [])
 
     {environment, names} =
       if record["Tty"] and not Map.has_key?(environment, "TERM"),
@@ -428,8 +452,8 @@ defmodule Opsmaru.Containers.Native.Exec do
 
     environment =
       environment
-      |> Map.put("OPSMARU_EXEC_ENV", Jason.encode!(names))
-      |> Map.put("OPSMARU_EXEC_UNSET", Jason.encode!(unset))
+      |> Map.put(@env_names, Jason.encode!(names))
+      |> Map.put(@env_unset, Jason.encode!(unset))
 
     body = %{
       "command" => command(record),

@@ -32,6 +32,49 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
     def map_bind_source(_, source), do: {:ok, "/host" <> source}
   end
 
+  defmodule CreateCleanupBackend do
+    @moduledoc false
+    alias Opsmaru.Containers.TestSupport.ScriptedIncus
+
+    defdelegate list_instances(client, deadline), to: ScriptedIncus
+    defdelegate list_images(client, deadline), to: ScriptedIncus
+    defdelegate head_file(client, instance, path, deadline), to: ScriptedIncus
+    defdelegate instance_state(client, instance, deadline), to: ScriptedIncus
+
+    def create_instance(%{context: %{identity: :unrelated_create}} = client, body, deadline) do
+      id_key = "user.opsmaru.containers.id"
+      <<prefix::binary-size(12), tail::binary>> = body["config"][id_key]
+      different_tail = if String.starts_with?(tail, "0"), do: "1", else: "0"
+      other_id = prefix <> different_tail <> binary_part(tail, 1, 51)
+
+      :ok =
+        ScriptedIncus.create_instance(client, put_in(body["config"][id_key], other_id), deadline)
+
+      {:error, :uncertain}
+    end
+
+    def create_instance(%{context: %{identity: :lost_create_reply}} = client, body, deadline) do
+      :ok = ScriptedIncus.create_instance(client, body, deadline)
+      {:error, :uncertain}
+    end
+
+    defdelegate create_instance(client, body, deadline), to: ScriptedIncus
+
+    def push_file(_client, _instance, _path, _content, _mode, deadline) do
+      Process.sleep(max(deadline - System.monotonic_time(:millisecond), 0))
+      {:error, :deadline}
+    end
+
+    def delete_instance(client, instance, deadline) do
+      if System.monotonic_time(:millisecond) < deadline do
+        result = ScriptedIncus.delete_instance(client, instance, deadline)
+        if client.context.identity == :lost_delete_reply, do: {:error, :uncertain}, else: result
+      else
+        {:error, :deadline}
+      end
+    end
+  end
+
   setup %{tmp_dir: tmp_dir} do
     engine = EngineFixture.start()
     shim_path = Path.join(tmp_dir, "init-arm64")
@@ -170,6 +213,89 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       assert_received {:incus, {:delete_instance, ^instance}}
       refute_received {:incus, {:push_file, _, _, _, _}}
       refute Enum.any?(instances(native), &(&1["name"] == instance))
+    end
+
+    test "a shim push that uses up the request deadline still removes the instance", %{
+      engine: engine,
+      create_context: context,
+      native: native
+    } do
+      context = cleanup_backend(context)
+
+      task =
+        create(context, "", ~s({"Image":"nginx"}), System.monotonic_time(:millisecond) + 2_000)
+
+      serve(engine, 200, Jason.encode!(image()))
+
+      assert {:error, 500, "native engine: the init shim could not be pushed"} = Task.await(task)
+      assert_received {:incus, {:create_instance, %{"name" => instance}}}
+      assert_received {:incus, {:delete_instance, ^instance}}
+      refute Enum.any?(instances(native), &(&1["name"] == instance))
+    end
+
+    test "create cleanup confirms a lost delete reply by reading the instance", %{
+      engine: engine,
+      create_context: context,
+      native: native
+    } do
+      ScriptedIncus.update(native, &%{&1 | image_files: ["/.opsmaru"]})
+      task = create(cleanup_backend(context, :lost_delete_reply), "", ~s({"Image":"nginx"}))
+      serve(engine, 200, Jason.encode!(image()))
+
+      assert {:error, 400, message} = Task.await(task)
+      refute message =~ "cleanup could not be confirmed"
+      assert_received {:incus, {:create_instance, %{"name" => instance}}}
+      assert_received {:incus, {:delete_instance, ^instance}}
+      assert_received {:incus, {:instance_state, ^instance}}
+      refute_received {:incus, {:delete_instance, ^instance}}
+    end
+
+    test "create cleanup reports an instance that could not be removed", %{
+      engine: engine,
+      create_context: context,
+      native: native
+    } do
+      ScriptedIncus.update(native, &%{&1 | image_files: ["/.opsmaru"], delete_refusals: 1})
+      task = create(context, "", ~s({"Image":"nginx"}))
+      serve(engine, 200, Jason.encode!(image()))
+
+      assert {:error, 400, message} = Task.await(task)
+      assert_received {:incus, {:create_instance, %{"name" => instance}}}
+      assert message =~ "Incus cleanup could not be confirmed for instance #{instance}"
+      assert_received {:incus, {:delete_instance, ^instance}}
+      assert_received {:incus, {:instance_state, ^instance}}
+      refute_received {:incus, {:delete_instance, ^instance}}
+      assert Enum.any?(instances(native), &(&1["name"] == instance))
+    end
+
+    test "an uncertain create removes the instance when its full Docker ID matches", %{
+      engine: engine,
+      create_context: context,
+      native: native
+    } do
+      task = create(cleanup_backend(context, :lost_create_reply), "", ~s({"Image":"nginx"}))
+      serve(engine, 200, Jason.encode!(image()))
+
+      assert {:error, 500, message} = Task.await(task)
+      refute message =~ "cleanup could not be confirmed"
+      assert_received {:incus, {:create_instance, %{"name" => instance}}}
+      assert_received {:incus, {:delete_instance, ^instance}}
+      refute Enum.any?(instances(native), &(&1["name"] == instance))
+    end
+
+    test "an uncertain create does not delete another container with the same Incus name", %{
+      engine: engine,
+      create_context: context,
+      native: native
+    } do
+      task = create(cleanup_backend(context, :unrelated_create), "", ~s({"Image":"nginx"}))
+      serve(engine, 200, Jason.encode!(image()))
+
+      assert {:error, 500, message} = Task.await(task)
+      assert_received {:incus, {:create_instance, %{"name" => instance}}}
+      assert message =~ "Incus cleanup could not be confirmed for instance #{instance}"
+      refute_received {:incus, {:delete_instance, ^instance}}
+      assert Enum.any?(instances(native), &(&1["name"] == instance))
     end
 
     test "a shim file changed since the target was built is never pushed", %{
@@ -674,9 +800,15 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
     %{context | target: target, capabilities: %{context.capabilities | target: target}}
   end
 
-  defp create(context, query, body) do
+  defp cleanup_backend(context, identity \\ :host) do
+    native = context.target.native
+    native = put_in(native.client.context.identity, identity)
+    with_native(context, %{native | backend: CreateCleanupBackend})
+  end
+
+  defp create(context, query, body, deadline \\ deadline()) do
     Task.async(fn ->
-      Lifecycle.create(context, NativeHost, URI.decode_query(query), body, "1.57", deadline())
+      Lifecycle.create(context, NativeHost, URI.decode_query(query), body, "1.57", deadline)
     end)
   end
 
