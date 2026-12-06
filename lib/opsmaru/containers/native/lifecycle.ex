@@ -27,6 +27,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   @backstop 10_000
   @exec_grace 2_000
   @kill_wait 10_000
+  @create_cleanup_window 10_000
+  @create_cleanup_step 3_000
   @running ["Running", "Starting", "Stopping"]
   @zero_time "0001-01-01T00:00:00Z"
   @not_recorded "native: exit status not recorded"
@@ -108,11 +110,13 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         {:error, :conflict}
 
       {:error, :uncertain} ->
-        # The instance name holds this create's random ID, so an instance by
-        # that name is this create's. It is removed rather than trusted.
-        native.backend.delete_instance(native.client, instance, deadline)
-
-        {:error, 500, "native engine: the instance create outcome is unknown; it was not retried"}
+        cleanup_create(
+          native,
+          instance,
+          id,
+          {:error, 500,
+           "native engine: the instance create outcome is unknown; it was not retried"}
+        )
 
       {:error, _} ->
         {:error, 500, "native engine: Incus refused the instance"}
@@ -125,8 +129,51 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         {:ok, id}
 
       error ->
-        native.backend.delete_instance(native.client, instance, deadline)
-        error
+        cleanup_create(native, instance, :created, error)
+    end
+  end
+
+  # Cleanup has its own bound after the request. Leave time to observe a
+  # delete whose reply was lost, without sending another mutation.
+  defp cleanup_create(native, instance, create, {:error, status, message} = error) do
+    started = now()
+    observe_until = started + @create_cleanup_step
+    delete_until = observe_until + @create_cleanup_step
+    finish_by = started + @create_cleanup_window
+
+    if created_here?(native, instance, create, observe_until) and
+         removed?(native, instance, delete_until, finish_by) do
+      error
+    else
+      {:error, status,
+       "#{message}. Incus cleanup could not be confirmed for instance #{instance}"}
+    end
+  end
+
+  defp created_here?(_native, _instance, :created, _deadline), do: true
+
+  defp created_here?(native, instance, id, deadline) do
+    # The Incus name has only the first 12 hex characters. For an ambiguous
+    # create, confirm the full Docker ID before deleting anything.
+    with {:ok, instances} <- native.backend.list_instances(native.client, deadline),
+         %{} = candidate <- Enum.find(instances, &(&1["name"] == instance)),
+         {:ok, %Container{id: ^id}} <- Container.from_instance(candidate) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp removed?(native, instance, delete_until, finish_by) do
+    case native.backend.delete_instance(native.client, instance, delete_until) do
+      :ok ->
+        true
+
+      {:error, :not_found} ->
+        true
+
+      {:error, _} ->
+        native.backend.instance_state(native.client, instance, finish_by) == {:error, :not_found}
     end
   end
 
