@@ -13,6 +13,13 @@
   `opsmaru_incus ~> 0.2.11` for control-first exec sessions in the native
   image handoff. The packaged exec bridge retains the OCB1 protocol and
   the same Linux binaries when built with Go 1.25.14.
+- Keep native create cleanup bounded after the request expires, verify an
+  uncertain delete by observation, and report the instance name if cleanup
+  cannot be confirmed. Give each image conversion its own temporary
+  workspace when several projects share a nested engine. Reject native
+  exec assignments to the shim's reserved `OPSMARU_EXEC_ENV` and
+  `OPSMARU_EXEC_UNSET` controls. These fixes preserve the qualified init
+  shim digest.
 - Add opt-in IPv4 network listing, inspection, creation, removal and prune
   through a host-supplied Incus network registry, and a bounded IPv4 NIC
   activation operation in the Linux init shim. Compose workloads continue

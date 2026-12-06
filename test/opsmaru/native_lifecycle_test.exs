@@ -53,6 +53,11 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       {:error, :uncertain}
     end
 
+    def create_instance(%{context: %{identity: :lost_create_reply}} = client, body, deadline) do
+      :ok = ScriptedIncus.create_instance(client, body, deadline)
+      {:error, :uncertain}
+    end
+
     defdelegate create_instance(client, body, deadline), to: ScriptedIncus
 
     def push_file(_client, _instance, _path, _content, _mode, deadline) do
@@ -261,6 +266,21 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       assert_received {:incus, {:instance_state, ^instance}}
       refute_received {:incus, {:delete_instance, ^instance}}
       assert Enum.any?(instances(native), &(&1["name"] == instance))
+    end
+
+    test "an uncertain create removes the instance when its full Docker ID matches", %{
+      engine: engine,
+      create_context: context,
+      native: native
+    } do
+      task = create(cleanup_backend(context, :lost_create_reply), "", ~s({"Image":"nginx"}))
+      serve(engine, 200, Jason.encode!(image()))
+
+      assert {:error, 500, message} = Task.await(task)
+      refute message =~ "cleanup could not be confirmed"
+      assert_received {:incus, {:create_instance, %{"name" => instance}}}
+      assert_received {:incus, {:delete_instance, ^instance}}
+      refute Enum.any?(instances(native), &(&1["name"] == instance))
     end
 
     test "an uncertain create does not delete another container with the same Incus name", %{
