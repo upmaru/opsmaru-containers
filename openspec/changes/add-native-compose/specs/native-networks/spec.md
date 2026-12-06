@@ -20,23 +20,28 @@ A native network SHALL create one managed Linux bridge in the exOS appliance's d
 - **WHEN** a Docker request selects native for a network on a target without the trusted network registry configuration
 - **THEN** it receives a Docker-shaped unavailable error, and existing native single-container operations remain available
 
-### Requirement: Native IPv4 network options
+### Requirement: Native network options and address families
 
-Native networks SHALL accept the `bridge` driver and `default` IPAM and honour requested IPv4 subnets, gateways and ranges. The bridge SHALL have a random 64-hex Docker ID and an Incus name of `ocn-` and 10 hex characters. Unsupported drivers, IPv6 requests and unsupported options SHALL result in a Docker-shaped 400 before registry mutation.
+Native networks SHALL accept the `bridge` driver and `default` IPAM and honour requested subnets, gateways and ranges for IPv4 and for IPv6 when enabled. The bridge SHALL have a random 64-hex Docker ID and an Incus name of `ocn-` and 10 hex characters. Unsupported drivers and options SHALL result in a Docker-shaped 400. If native is explicitly selected on a backend without qualification for a requested address family, the request SHALL report Docker-shaped unavailability before mutation.
 
 #### Scenario: Unsupported driver
 
 - **WHEN** the host selects native for a network create with driver `macvlan`
 - **THEN** the client receives a 400 naming the driver, and the registry and allowlist are unchanged
 
-#### Scenario: Dual-stack request
+#### Scenario: Dual stack after qualification
 
-- **WHEN** the host selects native for a network create that requests IPv6
-- **THEN** the client receives a 400 naming IPv6, with no bridge, ACL or project access created
+- **WHEN** a host selects native for a dual-stack network on an IPv6-qualified backend
+- **THEN** inspect reports the configured IPv4 and IPv6 subnets and each connected endpoint receives the requested or allocated address from each enabled family
 
-### Requirement: Internal IPv4 network policy
+#### Scenario: Dual stack before qualification
 
-An internal native network SHALL retain IPv4 routing for local delivery and disable NAT. Its Incus-managed ACL SHALL allow same-subnet ingress and egress with default reject in both directions. New routed IPv4 traffic SHALL fail across the internal network boundary. Same-bridge communication and baseline Incus bridge services such as managed DNS SHALL remain available.
+- **WHEN** a host selects native for an IPv6-enabled network on a backend whose IPv6 behavior is still unqualified
+- **THEN** it receives a Docker-shaped unavailable error and the registry and project allowlist are unchanged
+
+### Requirement: Internal network policy
+
+An internal native network SHALL retain routing for local delivery and disable NAT for each enabled family. Its Incus-managed ACL SHALL allow same-subnet ingress and egress with default reject in both directions. New routed traffic SHALL fail across the internal network boundary. Same-bridge communication and baseline Incus bridge services such as managed DNS SHALL remain available.
 
 #### Scenario: Internal network and routed peer
 
@@ -64,7 +69,7 @@ Registry bridges and associated ACLs SHALL carry the Docker network ID and ownin
 
 ### Requirement: Native network endpoints
 
-Each network a native container joins SHALL be an Incus NIC with a static IPv4 address held for the life of the endpoint. Use the requested address when valid, or the lowest free address. Concurrent creates and connects SHALL allocate distinct addresses. Connect and disconnect SHALL add and remove the device on created, running and stopped containers. A cross-engine or cross-owner network attachment SHALL be refused before mutation.
+Each network a native container joins SHALL be an Incus NIC with static addresses for its enabled families, held for the life of the endpoint. For each family use the requested address when valid, or the lowest free address. Concurrent creates and connects SHALL allocate distinct addresses. Connect and disconnect SHALL add and remove the device on created, running and stopped containers. A cross-engine or cross-owner network attachment SHALL be refused before mutation.
 
 #### Scenario: Address survives restart
 
@@ -83,9 +88,9 @@ Each network a native container joins SHALL be an Incus NIC with a static IPv4 a
 
 ### Requirement: Live secondary NIC activation
 
-A running endpoint SHALL become connected only after the existing shim activates its host-assigned secondary NIC and IPv4 prefix. The shim SHALL verify the secondary interface and one assigned address, use its existing authority, and leave primary interface and default routing intact. Endpoint publication SHALL follow observed activation. Removing the NIC SHALL remove its address and connected route.
+A running endpoint SHALL become connected only after the existing shim activates its host-assigned secondary NIC and qualified address prefixes. The shim SHALL verify the secondary interface and its assigned addresses, use its existing authority, and leave primary interface and default routing intact. Endpoint publication SHALL follow observed activation. Removing the NIC SHALL remove its address and connected route.
 
-#### Scenario: Trusted live activation
+#### Scenario: Trusted live IPv4 activation
 
 - **WHEN** Incus adds an initially down, unaddressed secondary NIC and the trusted controller supplies its assigned address and prefix
 - **THEN** the existing foreground shim and workload stay running with unchanged PIDs, primary connectivity continues, and source-bound TCP works in both directions over the new NIC

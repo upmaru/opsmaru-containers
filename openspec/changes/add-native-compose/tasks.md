@@ -42,7 +42,7 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 
 ## 5. Networks and DNS
 
-- [ ] 5.1 Native network identity, IPv4 bridge and ACL lifecycle, registry ownership and allowlist reconciliation, unsupported driver/IPv6 refusals, inspect, remove and prune. Test partial failures, retries, ownership conflicts and preservation of unrelated registry resources.
+- [ ] 5.1 Native network identity, family-specific bridge, IPAM and ACL lifecycle, registry ownership and allowlist reconciliation, unsupported driver refusal and address-family qualification checks, inspect, remove and prune. Test partial failures, retries, ownership conflicts and preservation of unrelated registry resources.
 - [ ] 5.2 Endpoints: static address allocation under the network lock, endpoint records, create with several endpoints, connect and disconnect with the qualified live activation path, and engine affinity. Test that concurrent connects and creates on one network get distinct addresses, and that a duplicate Incus refuses is chosen again.
 - [ ] 5.3 DNS records per container and their push at create, before start and on membership changes.
 - [ ] 5.4 Merged network listing and resolution, and cross-engine name checks.
@@ -68,5 +68,6 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 
 - [ ] 9.1 A Compose differential over the reference projects against a nested-only and a native-only listener, normalising only the recorded differences.
 - [ ] 9.2 With explicit opt-in, run it against isolated exOS LTS and record the exact Incus and shim versions and real-Incus evidence. Leave unchecked until run.
-- [ ] 9.3 Document native Compose in the README and `docs/embedding.md`: network registry ownership, restricted project features, scope of IPv4 qualification, storage pool, port range, `ports_changed/3`, engine choice per Compose project, and the recorded differences.
+- [ ] 9.3 Document native Compose in the README and `docs/embedding.md`: network registry ownership, restricted project features, qualification per address family, storage pool, port range, `ports_changed/3`, engine choice per Compose project, and the recorded differences.
 - [ ] 9.4 Run `mise run check`.
+- [ ] 9.5 Before enabling native IPv6 on an appliance backend, qualify dual-stack subnet and endpoint allocation and inspect, IPv6 live activation, same-bridge TCP, DNS and neighbor discovery, and routed ACL isolation. Verify unchanged primary routing and cleanup. Keep dual-stack Compose nested until that deployment gate passes.
