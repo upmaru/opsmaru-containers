@@ -79,3 +79,20 @@ Real Incus 7.0.1 behaved differently from the scripted backend in these ways. Ea
 - Host (consumer) acceptance.
 - A Compose project, which should stay nested.
 - An image handoff of a large image under the library. The first spike timed the method by hand: 500 MB in 31 s.
+
+## Follow-up differential on exOS LTS — 2026-12-06 ICT
+
+The pinned Docker CLI completed all 11 cases with zero differences between the nested and native listeners. This includes the four task 7.5 cases that were added after the 7.0.1 run above.
+
+- **Stack.** An isolated Apple Silicon Macus VM booted `exos-26.05-lts-1` with ZFS and Incus `7.0.2-unstable-2026-11-27` (`instance_oci`). The standalone acceptance listener used the library and scripts at `01ff152`, unchanged by its integration merge `b6b0e7b`, with the released Hex `opsmaru_incus` 0.2.11 and no dependency patches. The Linux arm64 init binary matched the current SHA-256 `a2dd38f728a1acafbf5893fea8f1b76bb19a5aa8862e7aefd8a9811606e25a10`.
+- **Fixtures.** Docker Engine and CLI were 29.10.0. The nested engine used Debian 13 draft `docker-engine-29.10.0-1` (fingerprint `3fcd1263df3282a5b4d4d3de21246150fd0a8abac615b91ed3d302ea7286bc2e`), with skopeo, umoci and the packaged exec bridge. Both used `alpine:3.22` at `sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`. The native project started with no cached image. It completed the first image handoff and used the same fixture directory for the bind check.
+- **Engine setup deviation.** The nested engine was given a temporary static IPv4 address inside the disposable instance after the draft failed to acquire DHCP. A separate engine probe verified that the missing udev dependencies caused the DHCP startup issue. Boot qualification of the rebuilt engine and Macus consumer acceptance remain separate. [Docker engine DHCP fix](https://github.com/upmaru/macus-appliance/pull/10)
+
+| Case | Matching result |
+| --- | --- |
+| Pause and unpause | Paused status and listing, repeated-operation conflicts, exec blocked while paused and succeeding after unpause. |
+| Restart | A running and a stopped container both restarted, with identical state, logs and `RestartCount`. |
+| TTY exec resize | The attached process reported `40 100`, then `30 90`. Both engines returned HTTP 200 for the active resize and HTTP 404 for the late resize after exit. |
+| Container prune | The matching created and exited containers were removed. The running and differently labelled containers remained. The existing reclaimed-space normalisation was applied. |
+
+The run used separate credentials and two owner-private sockets. The runner removed its containers, then the two test projects were deleted and the listeners and VM stopped. The coverage ledger now records these five routes with the tested Incus version. Existing 7.0.1 evidence retains its original dependency and coverage limits.
