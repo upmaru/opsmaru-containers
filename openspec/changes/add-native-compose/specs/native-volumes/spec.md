@@ -42,4 +42,4 @@ Volume listing, inspect, remove and prune SHALL serve both engines, with volume 
 #### Scenario: Compose down removes volumes
 
 - **WHEN** a client runs `docker compose down -v` on a native project
-- **THEN** its containers, networks and named volumes are removed from the native project
+- **THEN** its containers and named volumes are removed from the workload project and its owned bridges and their ACLs and allowlist entries are removed from the network registry and project configuration

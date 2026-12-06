@@ -1,29 +1,70 @@
 # Spec Delta
 
+## Purpose
+
+Provide native Docker networks, endpoint addresses and service discovery using Incus-managed bridges, with registry ownership scoped to a restricted workload project.
+
 ## ADDED Requirements
 
 ### Requirement: Native networks on Incus bridges
 
-A network create routed to native SHALL create one Incus managed bridge in the native project, with a random 64-hex Docker ID, an Incus name of `ocn-` and 10 hex characters, and the Docker name, labels, options and IPAM on `user.opsmaru.containers.*` keys. Only the `bridge` driver and the `default` IPAM driver SHALL be accepted. A requested subnet, gateway and range SHALL be honoured. An internal network SHALL have no connectivity outside its own subnets. Unsupported drivers and options SHALL be refused with a Docker-shaped 400 naming them, before any Incus mutation. The native project MUST have `features.networks` enabled.
+A native network SHALL create one managed Linux bridge in the exOS appliance's default network project through explicitly supplied registry access. Its restricted workload project SHALL inherit networks with `features.networks=false` and SHALL receive access to its owned bridge through `restricted.networks.access`. Native network operations without the configured access SHALL report Docker-shaped unavailability.
 
 #### Scenario: Compose default network
 
-- **WHEN** the host selects native for `POST /networks/create` named `shop_default` with the label `com.docker.compose.project=shop`
-- **THEN** an Incus bridge appears in the native project, and `docker network inspect shop_default` shows the name, the label, the `bridge` driver and the subnet Incus chose
+- **WHEN** a host selects native for a supported Compose IPv4 network
+- **THEN** its owned bridge appears in Incus's default network project, its restricted workload project gains access, and `docker network inspect` shows the Docker name, labels and assigned subnet
+
+#### Scenario: No registry access
+
+- **WHEN** a Docker request selects native for a network on a target without the trusted network registry configuration
+- **THEN** it receives a Docker-shaped unavailable error, and existing native single-container operations remain available
+
+### Requirement: Native IPv4 network options
+
+Native networks SHALL accept the `bridge` driver and `default` IPAM and honour requested IPv4 subnets, gateways and ranges. The bridge SHALL have a random 64-hex Docker ID and an Incus name of `ocn-` and 10 hex characters. Unsupported drivers, IPv6 requests and unsupported options SHALL result in a Docker-shaped 400 before registry mutation.
 
 #### Scenario: Unsupported driver
 
 - **WHEN** the host selects native for a network create with driver `macvlan`
-- **THEN** the client receives a 400 naming the driver and no Incus network is created
+- **THEN** the client receives a 400 naming the driver, and the registry and allowlist are unchanged
 
-#### Scenario: Internal network
+#### Scenario: Dual-stack request
 
-- **WHEN** a native container on an internal native network tries to reach an address outside the network
-- **THEN** the connection fails, while containers on the same network reach each other
+- **WHEN** the host selects native for a network create that requests IPv6
+- **THEN** the client receives a 400 naming IPv6, with no bridge, ACL or project access created
+
+### Requirement: Internal IPv4 network policy
+
+An internal native network SHALL retain IPv4 routing for local delivery and disable NAT. Its Incus-managed ACL SHALL allow same-subnet ingress and egress with default reject in both directions. New routed IPv4 traffic SHALL fail across the internal network boundary. Same-bridge communication and baseline Incus bridge services such as managed DNS SHALL remain available.
+
+#### Scenario: Internal network and routed peer
+
+- **WHEN** a native container on an internal network exchanges traffic with a same-bridge peer and attempts traffic in both directions with an isolated routed peer
+- **THEN** same-bridge TCP and managed bridge DNS work, and neither direction of new routed traffic succeeds
+
+### Requirement: Shared network registry ownership and lifecycle
+
+Registry bridges and associated ACLs SHALL carry the Docker network ID and owning workload-project identity. Operations SHALL act only on matching owned resources. Provision and verify the policy before granting project access. On failure or uncertain completion, observe ownership and current state before retry or cleanup. Removing or pruning a network without endpoints SHALL remove only its owned resources and exact allowlist entry.
+
+#### Scenario: Two projects on one appliance
+
+- **WHEN** two restricted projects use the shared registry and one project lists, prunes or removes a network
+- **THEN** it sees and changes only its owned objects, and the other project's allowlist entries, bridges and ACLs stay intact
+
+#### Scenario: Partial registry mutation
+
+- **WHEN** bridge or ACL provisioning times out after a mutation may have completed
+- **THEN** the next attempt observes the recorded owner and actual state before continuing, and does not create a duplicate or delete an unrelated object
+
+#### Scenario: Remove with endpoints
+
+- **WHEN** a client removes a native network with an attached endpoint
+- **THEN** the client receives dockerd's active-endpoints error and the bridge, ACL and project access remain available
 
 ### Requirement: Native network endpoints
 
-Each network a native container joins SHALL be a NIC device on its instance with a static address that is kept for the life of the endpoint: the requested address when given and valid, otherwise the lowest free address in the network's range. Concurrent creates and connects SHALL NOT give two endpoints on one network the same address. Connect and disconnect SHALL add and remove the device on created, running and stopped containers. A container and a network of different engines SHALL NOT be connected, and the attempt SHALL be refused naming both. Removing a native network with endpoints SHALL produce dockerd's active-endpoints error.
+Each network a native container joins SHALL be an Incus NIC with a static IPv4 address held for the life of the endpoint. Use the requested address when valid, or the lowest free address. Concurrent creates and connects SHALL allocate distinct addresses. Connect and disconnect SHALL add and remove the device on created, running and stopped containers. A cross-engine or cross-owner network attachment SHALL be refused before mutation.
 
 #### Scenario: Address survives restart
 
@@ -40,10 +81,29 @@ Each network a native container joins SHALL be a NIC device on its instance with
 - **WHEN** a client connects a nested container to a native network
 - **THEN** the client receives a 400 naming the network's engine and nothing changes
 
-#### Scenario: Remove with endpoints
+### Requirement: Live secondary NIC activation
 
-- **WHEN** a client removes a native network that a native container is connected to
-- **THEN** the client receives dockerd's active-endpoints error and the network remains
+A running endpoint SHALL become connected only after the existing shim activates its host-assigned secondary NIC and IPv4 prefix. The shim SHALL verify the secondary interface and one assigned address, use its existing authority, and leave primary interface and default routing intact. Endpoint publication SHALL follow observed activation. Removing the NIC SHALL remove its address and connected route.
+
+#### Scenario: Trusted live activation
+
+- **WHEN** Incus adds an initially down, unaddressed secondary NIC and the trusted controller supplies its assigned address and prefix
+- **THEN** the existing foreground shim and workload stay running with unchanged PIDs, primary connectivity continues, and source-bound TCP works in both directions over the new NIC
+
+#### Scenario: Invalid or unavailable activation
+
+- **WHEN** a request describes the primary NIC, a missing interface, an invalid address, or conflicting current data
+- **THEN** activation fails before changing the interface, and no successful endpoint is published
+
+#### Scenario: Ordinary non-root workload request
+
+- **WHEN** a non-root workload tries to submit a secondary NIC activation using the shim control interface
+- **THEN** the request has no effect, and qualification requires no new privileges for the shim or workload
+
+#### Scenario: Hot remove after activation
+
+- **WHEN** the client disconnects the live secondary endpoint
+- **THEN** the interface, assigned address and connected route disappear, and traffic on the primary network continues
 
 ### Requirement: Native service DNS
 

@@ -8,7 +8,7 @@ Macus now runs Docker containers natively when they are eligible, and keeps Comp
 
 ## What Changes
 
-- **Native networks.** `POST /networks/create` routed to native creates an Incus managed bridge in the native project, one per Docker network, with the Docker ID, name, labels and IPAM recorded on `user.opsmaru.containers.*` keys. Connect and disconnect add and remove a NIC device, with a static address, on the instance. Network listing, inspect, remove and prune merge both engines.
+- **Native networks.** Use one Incus-managed IPv4 bridge per native Docker network in the exOS appliance's default network project. The trusted host gives a restricted workload project access to its own bridges. Incus ACLs preserve same-bridge traffic and enforce the internal network's routed boundary. Network identity and ownership stay on Incus objects. Connect and disconnect manage the instance's static NIC, and the running init shim activates a live-added secondary NIC.
 - **Service DNS, as Docker's embedded resolver does it.** The init shim answers DNS on `127.0.0.11` in each native container on a user network. It resolves container names, short IDs and network aliases (Compose's service names) for the networks that container shares, from a records file the library pushes, and forwards everything else to the bridge. The shim also writes the container's `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` as dockerd does, which removes a recorded difference of the previous change and makes `ExtraHosts` translatable.
 - **Native named volumes.** `POST /volumes/create` routed to native creates an Incus custom filesystem volume in a host-chosen pool. Volume mounts, anonymous volumes and image `VOLUME` paths become disk devices that the shim mounts at their targets, copying the image's content into an empty volume as dockerd does. Tmpfs mounts and `ShmSize` become shim mounts.
 - **Published ports.** `PortBindings` and `PublishAllPorts` become Incus `proxy` devices that listen on the Incus host. Ephemeral host ports come from a host-configured range. Inspect and listing report them, and an optional host callback is told when they change, so the host can forward them further. Forwarding from macOS stays with the host.
@@ -20,7 +20,7 @@ Macus now runs Docker containers natively when they are eligible, and keeps Comp
 
 Not in this change:
 
-- Network drivers other than `bridge`, macvlan and overlay, swarm-scoped networks, and `--network container:<id>` and `host`.
+- Additional network drivers, IPv6 native networks, swarm-scoped networks, and `--network container:<id>` and `host`.
 - Volume drivers other than `local`, `local` driver options (NFS, bind-type volumes), and volume subpaths.
 - Forwarding published ports from macOS, which is Macus's.
 - `docker cp` (`/archive`), so `compose cp` and `compose watch` sync actions stay refused for native containers. `top`, `stats` and `update` stay refused.
@@ -42,8 +42,8 @@ Not in this change:
 ## Impact
 
 - **New modules** under `Opsmaru.Containers.Native` (networks, endpoints, DNS records, volumes, ports, health, events).
-- **Shim:** new spec fields (`mounts`, `dns`, `hosts`, `healthcheck`, `restart`, `tty`), files (`/.opsmaru/state/dns.json`, `health.json`, `attach.sock`) and modes (`attach`), and a format version bump that the library reads alongside version 1. New digests.
-- **Changed:** `Opsmaru.Containers.Host` (`select_engine/2` on two more routes, optional `ports_changed/3`), `Native.Target.new/3` (storage pool, port range), `priv/docker/native-create.json` (rows move from refused to translated), `priv/docker/routes.json` (a `native` field on network and volume routes and `/events`), and the evidence ledger.
-- **Incus:** the native project needs `features.networks=true` and `features.storage.volumes=true`, so Compose networks and volumes stay in it. Uses `opsmaru_incus` networks, leases, storage volumes, instance devices and lifecycle events, all in its 0.2.11 method table.
+- **Shim:** new spec fields (`mounts`, `dns`, `hosts`, `healthcheck`, `restart`, `tty`), files (`/.opsmaru/state/dns.json`, `health.json`, `attach.sock`) and controls (attach and secondary NIC activation), and a format version bump that the library reads alongside version 1. New digests.
+- **Changed:** `Opsmaru.Containers.Host` (`select_engine/2` on two more routes, optional `ports_changed/3`), `Native.Target.new/3` (storage pool, port range, and opt-in Incus network registry access), `priv/docker/native-create.json` (rows move from refused to translated), `priv/docker/routes.json` (a `native` field on network and volume routes and `/events`), and the evidence ledger.
+- **Incus:** workloads and volumes stay in the restricted project with `features.networks=false` and `features.storage.volumes=true`. The host supplies trusted access to the default network registry via `opsmaru_incus` for managed bridges and ACLs. This uses Incus Linux bridges without OVN.
 - **Hosts** opt in per network and volume, as per container. Hosts that never return `native` for them see no change.
 - **Evidence:** a Compose differential that runs the same pinned Compose 5.8.0 projects against nested and native, plus fixture and real-Incus evidence per route.

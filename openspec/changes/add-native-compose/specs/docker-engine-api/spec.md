@@ -9,7 +9,7 @@ The optional engine-selection callback SHALL also be called for network create a
 #### Scenario: Compose project routed by label
 
 - **WHEN** a host selects native for every create labelled `com.docker.compose.project=shop` and a client runs `docker compose -p shop up -d`
-- **THEN** the project's network, volumes and containers are all created in the native project
+- **THEN** the project uses only native objects, with its owned bridge in the shared registry and its volumes and containers in the restricted workload project
 
 #### Scenario: Host without the callback
 
