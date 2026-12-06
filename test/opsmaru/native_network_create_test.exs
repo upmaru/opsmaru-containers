@@ -187,6 +187,14 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
              await(create(context, %{"Name" => "dual_stack", "EnableIPv6" => true}))
 
     assert message =~ "IPv6"
+
+    for malformed <- [false, true, 23, "invalid", %{}] do
+      body = %{"Name" => "invalid_ipam", "IPAM" => %{"Config" => malformed}}
+
+      assert {400, %{"message" => "Invalid network IPAM configuration"}} =
+               await(create(context, body))
+    end
+
     refute_received {:dialed, _}
     assert snapshot(agent).project == @project
   end

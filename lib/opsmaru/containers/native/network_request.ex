@@ -136,8 +136,8 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
       ipam["Config"] in [nil, []] ->
         {:ok, [%{}], "auto", nil}
 
-      config = ipam["Config"] ->
-        subnets(config)
+      true ->
+        subnets(ipam["Config"])
     end
   end
 
