@@ -13,7 +13,7 @@ defmodule Opsmaru.Containers.Host do
   @callback map_bind_source(Context.t(), String.t()) :: {:ok, String.t()} | :deny
 
   @doc """
-  Chooses the engine for one `POST /containers/create`.
+  Chooses the engine for a container or network create.
 
   The request is the classified request with `:route` and the decoded create
   body under `:body`. It runs under the admission deadline. A missing
