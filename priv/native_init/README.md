@@ -12,6 +12,7 @@ The package ships its source only. No binary is built at compile time or include
 | `init exec [--user U] [--cwd D] -- ARGV...` | the library, through Incus exec | sets up a Docker exec, then replaces itself with `ARGV` |
 | `init kill SIGNAL` | the library, through Incus exec | signals the process through the control socket |
 | `init stop [--signal S] [--timeout SECONDS]` | the library, through Incus exec | sends the stop signal, then SIGKILL after the timeout (default 10 s, negative waits forever) |
+| `init network-activate INTERFACE IPv4/PREFIX` | the qualification harness, through Incus exec | asks the running init to activate a secondary NIC that Incus has attached |
 
 `kill` and `stop` exit 0 when init accepted the request, 1 when it refused or is not running, and 2 for a usage error. `exec` exits with the command's code. When the command cannot start, it exits 127 for a missing file, 126 for permission, and 128 for anything else, with the reason on stderr. Init's own diagnostics go to its stderr, which is the Incus console log.
 
@@ -91,6 +92,18 @@ A Unix socket, mode 0600, open while the process runs. Each connection carries o
 
 Signals are names with or without `SIG`, or numbers. When Incus stops the container gracefully, init gets SIGTERM and sends the spec's `stop_signal` to the process. Init forwards SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 and SIGWINCH unchanged.
 
+The Linux qualification path also accepts
+`{"op":"network-activate","interface":"eth1","cidr":"192.0.2.17/24"}`.
+It requires an existing secondary `eth<n>` and one unicast IPv4 address
+with a non-default prefix. Init applies the address and raises the link
+in its own network namespace. It refuses an IPv4 address conflict and
+accepts an exact repeat. The request has no gateway or route parameter.
+The socket is owned by guest root. Activation additionally checks kernel
+peer credentials, a stable peer PID descriptor, and effective
+`CAP_NET_ADMIN` in init’s user namespace. It refuses a guest-root peer
+that has dropped that capability. A same-UID peer with the capability
+still shares this guest trust boundary. No Docker route uses the control yet.
+
 ### Exec environment
 
 The exec's own environment comes from the Incus exec environment, but `exec` mode does not take all of it:
@@ -114,8 +127,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `c1c46561a46649caae3952884dd4e2aa3d744646a96071a1188aa4ef40b1c1cf` |
-| linux/arm64 | `a2dd38f728a1acafbf5893fea8f1b76bb19a5aa8862e7aefd8a9811606e25a10` |
+| linux/amd64 | `acf55d2d29170f9859db50588b7e8c49ba8945babafc7c5a3274d0d8fda5fae0` |
+| linux/arm64 | `4b6c39806692cef8ab39a943d3d1e45ef8bad6efcd56ac3ce2303a5ebb5d79a3` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 
