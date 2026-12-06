@@ -18,9 +18,11 @@ const (
 )
 
 type controlRequest struct {
-	Op      string `json:"op"`
-	Signal  string `json:"signal,omitempty"`
-	Timeout *int   `json:"timeout,omitempty"`
+	Op        string `json:"op"`
+	Signal    string `json:"signal,omitempty"`
+	Timeout   *int   `json:"timeout,omitempty"`
+	Interface string `json:"interface,omitempty"`
+	CIDR      string `json:"cidr,omitempty"`
 }
 
 type controlResponse struct {
@@ -69,16 +71,25 @@ func handleControl(connection net.Conn, calls chan<- controlCall) {
 	case json.Unmarshal(line, &request) != nil:
 		response.Error = "malformed request"
 	default:
-		reply := make(chan controlResponse, 1)
-		select {
-		case calls <- controlCall{request, reply}:
-			response = <-reply
-		case <-time.After(controlTimeout):
-			response.Error = "init is busy"
-		}
+		response = dispatchControl(connection, calls, request)
 	}
 	data, _ := json.Marshal(response)
 	_, _ = connection.Write(append(data, '\n'))
+}
+
+func dispatchControl(connection net.Conn, calls chan<- controlCall, request controlRequest) controlResponse {
+	if request.Op == "network-activate" {
+		if err := authorizeNetworkPeer(connection); err != nil {
+			return controlResponse{Error: err.Error()}
+		}
+	}
+	reply := make(chan controlResponse, 1)
+	select {
+	case calls <- controlCall{request, reply}:
+		return <-reply
+	case <-time.After(controlTimeout):
+		return controlResponse{Error: "init is busy"}
+	}
 }
 
 func callControl(path string, request controlRequest) error {

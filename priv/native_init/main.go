@@ -3,8 +3,7 @@
 // With no argument it runs as the container's entrypoint: it reads the process
 // spec from /.opsmaru/spec.json, starts the process, records each run and its
 // exit status in /.opsmaru/state/run.json, and writes stdout and stderr as log
-// records under /.opsmaru/logs. The exec, kill and stop modes are run by the
-// library through Incus exec. See README.md for the file formats.
+// records under /.opsmaru/logs. See README.md for the control modes and formats.
 package main
 
 import (
@@ -24,8 +23,10 @@ func main() {
 		os.Exit(runKill(defaultPaths(), os.Args[2:]))
 	case "stop":
 		os.Exit(runStop(defaultPaths(), os.Args[2:]))
+	case "network-activate":
+		os.Exit(runNetworkActivate(defaultPaths(), os.Args[2:]))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: init | init exec [--user U] [--cwd D] -- ARGV... | init kill SIGNAL | init stop [--signal S] [--timeout SECONDS]")
+		fmt.Fprintln(os.Stderr, "usage: init | init exec [--user U] [--cwd D] -- ARGV... | init kill SIGNAL | init stop [--signal S] [--timeout SECONDS] | init network-activate INTERFACE IPv4/PREFIX")
 		os.Exit(2)
 	}
 }
