@@ -120,6 +120,8 @@ The exit status of a native container SHALL come from the shim's run record, wri
 
 Exec create SHALL record the request on the instance under `user.opsmaru.containers.exec.<id>` and return a 64-hex exec ID. Exec start SHALL run the shim's `exec` mode through Incus exec, which SHALL apply the requested user (name or number), working directory and exactly the container and exec environment plus Docker's defaults, then replace itself with the command. Without a TTY, stdout and stderr SHALL be framed as Docker's multiplexed stream. The client's write EOF SHALL close Incus stdin while output continues until both output channels end. With a TTY, the stream SHALL be unframed and resize SHALL reach the Incus control channel. The exit code SHALL be written back so exec inspect reports it. An instance SHALL keep at most the newest 32 exec records.
 
+The native engine SHALL refuse an effective exec assignment to `OPSMARU_EXEC_ENV` or `OPSMARU_EXEC_UNSET` with a Docker HTTP 400 error that names the variable. It SHALL refuse such a request before creating an exec record or starting one that already exists. The last entry for a name wins, and a final bare name SHALL still unset that variable in the child.
+
 #### Scenario: Stdin EOF
 
 - **WHEN** a client runs `docker exec -i C sh -c 'cat; echo done' < file` on a native container
@@ -134,6 +136,11 @@ Exec create SHALL record the request on the instance under `user.opsmaru.contain
 
 - **WHEN** a client runs `docker exec -e A=1 C env` on a native container
 - **THEN** the output lists the container's environment, `A=1` and Docker's defaults, and no variable that only Incus adds
+
+#### Scenario: Reserved exec environment control
+
+- **WHEN** an exec request on a native container assigns an effective value to either of the shim's environment controls
+- **THEN** the native engine returns a Docker HTTP 400 error naming the variable before creating or starting the exec
 
 ### Requirement: Native logs and attach
 

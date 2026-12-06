@@ -100,6 +100,25 @@ defmodule Opsmaru.Containers.Native.ExecTest do
       refute oldest in execs
     end
 
+    test "refuses effective assignments to the shim's exec environment controls", %{
+      context: context,
+      native: native
+    } do
+      for name <- ["OPSMARU_EXEC_ENV", "OPSMARU_EXEC_UNSET"] do
+        assert {400,
+                %{
+                  "message" =>
+                    "native engine cannot set reserved exec environment variable #{name}"
+                }} ==
+                 call(context, "POST", "/containers/web/exec", %{
+                   "Cmd" => ["env"],
+                   "Env" => [name, name <> "=value"]
+                 })
+      end
+
+      assert exec_ids(native, @web_instance) == []
+    end
+
     test "refuses Privileged, an empty command and a container that is not running", %{
       context: context
     } do
@@ -328,6 +347,55 @@ defmodule Opsmaru.Containers.Native.ExecTest do
 
       assert {409, %{"message" => "exec command #{id} has already run"}} ==
                call(context, "POST", "/exec/#{id}/start", %{"Detach" => true})
+    end
+
+    test "a final unset of a reserved name and a similarly named variable keep their meaning", %{
+      context: context
+    } do
+      id =
+        create(context, %{
+          "Cmd" => ["env"],
+          "Env" => [
+            "OPSMARU_EXEC_ENV=value",
+            "OPSMARU_EXEC_ENV",
+            "OPSMARU_EXEC_UNSET",
+            "OPSMARU_EXEC_ENV_EXTRA=kept"
+          ]
+        })
+
+      assert {200, ""} = call_raw(context, "POST", "/exec/#{id}/start", %{"Detach" => true})
+      assert_received {:incus, {:exec_detached, @web_instance, body}}
+      assert body["environment"]["OPSMARU_EXEC_ENV_EXTRA"] == "kept"
+      assert Jason.decode!(body["environment"]["OPSMARU_EXEC_ENV"]) == ["OPSMARU_EXEC_ENV_EXTRA"]
+
+      assert Jason.decode!(body["environment"]["OPSMARU_EXEC_UNSET"]) ==
+               ["OPSMARU_EXEC_ENV", "OPSMARU_EXEC_UNSET"]
+    end
+
+    test "does not claim or start a previously stored exec with a reserved assignment", %{
+      context: context,
+      native: native
+    } do
+      id = create(context, %{"Cmd" => ["env"]})
+      key = Container.exec_key(id)
+
+      stored =
+        config(native, @web_instance)[key]
+        |> Jason.decode!()
+        |> Map.put("Env", ["OPSMARU_EXEC_UNSET="])
+        |> Jason.encode!()
+
+      ScriptedIncus.update(native, &put_config(&1, @web_instance, %{key => stored}))
+      message = "native engine cannot set reserved exec environment variable OPSMARU_EXEC_UNSET"
+
+      assert {400, %{"message" => ^message}} =
+               call(context, "POST", "/exec/#{id}/start", %{"Detach" => true})
+
+      assert {:http, 400, _, body} = start(context, id, %{})
+      assert Jason.decode!(body) == %{"message" => message}
+      assert config(native, @web_instance)[key] == stored
+      refute_received {:incus, {:exec_detached, _, _}}
+      refute_received {:incus, {:exec_session, _, _}}
     end
 
     test "an operation Incus no longer holds reports the exec finished without a code", %{
