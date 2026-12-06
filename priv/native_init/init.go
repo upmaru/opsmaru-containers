@@ -283,6 +283,11 @@ func control(current *child, spec Spec, request controlRequest, killNow chan<- s
 			})
 		}
 		return controlResponse{OK: true}
+	case "network-activate":
+		if err := activateNetwork(request); err != nil {
+			return controlResponse{Error: err.Error()}
+		}
+		return controlResponse{OK: true}
 	default:
 		return controlResponse{Error: fmt.Sprintf("unknown operation %q", request.Op)}
 	}
