@@ -1,0 +1,90 @@
+# Native Compose qualification spike
+
+The Alpine reference run on 2026-12-06 used a fresh Apple Silicon Macus VM, Incus 7.0.1, Linux 6.18.62 and ZFS 2.4.4-1. The owner explicitly opted in. The probes used the VM's owner-only Incus socket because the installed gateway's public extension list did not advertise `instance_oci`. This is a reference run for the Compose design. Macus deployment requires separate exOS appliance acceptance.
+
+## Verdict
+
+**The original project-owned bridge failed.** Incus refused a managed bridge in `macus-docker-spike` with `features.networks=true`. The revised [Native Compose change](../openspec/changes/add-native-compose/design.md) adopts host-owned managed bridges and Incus IPv4 ACLs. Gate 2.3 remains open for the revised model's production integration and acceptance. The DNS and mount tests below isolate their own prerequisites.
+
+| Task | Result | Observation |
+| --- | --- | --- |
+| 2.1 DNS | Component evidence | An unprivileged OCI entrypoint bind-mounted `/etc/resolv.conf` and listened on `127.0.0.11:53` over UDP and TCP. Alpine musl 1.2.5 `getent` and `ping`, Debian glibc 2.36 `getent ahostsv4`, and Go 1.25.14 lookups worked. Go forwarded a peer name to Incus dnsmasq and used the new record after a file push without a restart. These probes used the existing inherited bridge in `native-accept` with `features.networks=false`. |
+| 2.2 Mounts | Component evidence | Two unprivileged Alpine OCI instances could bind the staging mount, mount tmpfs, and mount a differently sized tmpfs over `/dev/shm`. Both read the same shared volume bytes with UID 1234, GID 2345 and mode 0604. Both used the same process UID/GID mapping. A separate mount-ID mapping or distinct instance ID maps still needs verification. |
+| 2.3 Original network model | **Fail** | Incus refused `type=bridge` in the project with `features.networks=true`. An omitted type selected OVN and failed because the OVS database socket was absent. Inherited-bridge probes confirmed some separate NIC behavior below. |
+| 2.4 Volume lifecycle | Partial | Incus created a ZFS filesystem volume, attached it to two created instances in 56–72 ms per device add and refused deletion while attached. Volume creation timing remains open. |
+| 2.5–2.8 | Open | Port modes, daemon restarts, lifecycle events and TTY attach remain open. |
+
+## Mount and DNS observations
+
+The copy-up prototype started two instances against an empty volume about 20 ms apart. The first held the marker's `flock` across a five-second copy delay and persisted `done`. The second waited 4.995 s, saw `done` and skipped copying its distinct source file. Both mounted the first copy and saw the same ownership and mode. The prototype mounted a 4 MiB tmpfs and a 10 MiB `/dev/shm`. While the first instance was confirmed stopped, the second still read the file with its metadata. A waited Incus start remounted the populated volume and skipped copying again.
+
+The DNS test used an Alpine OCI image with Incus fingerprint `95937a26c74c63a08be927cebc9816a883ac133c810c411733d18fb2d0de5f0e` and a Debian Bookworm OCI image with fingerprint `bc7e97081d3b51d999cc58b3aed3a80a2cbaf24b7e88bd902d68a08d86fc77b4`. The Go responder answered the synthetic service name and forwarded an Incus peer name to the existing bridge resolver. After the record changed from the peer's address to the probe's address, fresh Go UDP and TCP lookups saw the new value. This probe covered IPv4 and forwarding, with no implementation claims about the full Docker DNS record set.
+
+## Network observations
+
+An explicit `POST /1.0/networks?project=macus-docker-spike` with `type=bridge` and a valid name returned `Network type does not support non-default projects`. The implicit type path attempted OVN and could not open the Open vSwitch database socket. No network was created in that project.
+
+On the inherited bridge in `native-accept`, a static IPv4 set before first start appeared in the OCI network namespace. Incus accepted a running NIC's configuration update, but its address in the container still showed the previous value on the immediate read. Setting the address while stopped appeared after restart. Incus refused to add a NIC with another instance's static address. A second NIC on the same inherited bridge was rejected because it duplicated the instance DNS name on that network. This Alpine run covered only the inherited bridge.
+
+The exOS appliance selects `incus-lts` for LTS and `incus` for Stable. The release drafts pin Incus 7.0.2 and 7.7.0 respectively. Both tagged network handlers apply the same eligibility check for non-default projects, and both use OVN as the implicit type there. Those source checks are separate from a live exOS run. [Appliance channel selection](https://github.com/upmaru/macus-appliance/blob/e5242b7164ce96a3674a8d455864365877246f04/nix/channels.nix), [Incus 7.0.2 network handler](https://github.com/lxc/incus/blob/v7.0.2/cmd/incusd/networks.go#L422-L446), [Incus 7.7.0 network handler](https://github.com/lxc/incus/blob/v7.7.0/cmd/incusd/networks.go#L433-L457).
+
+## Disposable exOS LTS follow-up
+
+The scoped follow-up used a fresh `exos-26.05-lts-1` draft VM with Incus 7.0.2, Linux 6.18.65 and ZFS. A first fresh VM hit an undefined-instruction kernel Oops in `nf_tables_commit_audit_log` before Incus became ready or any test bridge was created. Its disks and serial log were retained and only its isolated jobs were unloaded. A second fresh VM reached ready and ran the bridge probe. This result covers the bridge mechanisms exercised here.
+
+- Two disposable managed Linux bridges in the VM's default network registry used an automatic and an explicit IPv4 subnet. Two restricted workload projects used `features.networks=false` and `restricted.networks.access`, each with only its own bridge in its allowlist. Each project listed and attached its bridge. Every attempt to attach directly to the other project's bridge failed with `Network not allowed in project`.
+- Four OCI fixtures using a typed split image started with their requested static IPv4 addresses. Incus rejected reusing another NIC's fixed address and adding a second interface with the same instance DNS name on the same bridge.
+- Temporarily allowlisting both bridges in one workload project allowed a second NIC to hot-add and hot-remove across different bridges. The hot-added interface appeared `DOWN` with no IPv4 address inside the OCI workload. Initial static address provisioning and live address provisioning therefore need separate qualification.
+- HTTP worked between peers on the routed bridge. On the other bridge, `ipv4.routing=false` and `ipv4.nat=false` blocked both directions of cross-bridge HTTP and also blocked HTTP between peers on that same bridge. With routing enabled and NAT still disabled, local peer HTTP and cross-bridge HTTP worked in both directions. The project allowlist controls attachment but does not isolate routed traffic.
+- This run was limited to the two approved bridge objects. The ACL and live address activation were tested on a separate fresh appliance below.
+
+Cleanup removed the two bridges, both projects and all fixture instances and images. The original bridge's saved configuration matched after cleanup. The reference appliance was stopped and its scoped launchd jobs were unloaded. The disposable state and transcripts were retained.
+
+### IPv4 ACL and running OCI NIC activation
+
+A separate, explicitly approved run used a fresh `exos-26.05-lts-1` VM with Incus 7.0.2, Linux 6.18.65 and ZFS 2.4.4-1. Two disposable managed bridges used distinct automatic IPv4 subnets, IPv4 routing enabled, NAT disabled and IPv6 disabled. The restricted workload projects were `macus-docker-spike` and `native-accept`. Each hosted two source-bound TCP fixtures using the typed Alpine OCI image `bc3cdb3c7ae99860506c14cc04c564a926f7238501f709ad60f8684a40af68cf`. Every HTTP request opened a fresh connection to a fixture on one of the two private bridges.
+
+| ACL on bridge A | Same-bridge TCP on A and B | Managed DNS at each bridge | Routed A to B | Routed B to A |
+| --- | --- | --- | --- | --- |
+| Absent | Passed on A and B | Passed on A and B | Passed | Passed |
+| Default ingress and egress reject, empty rule lists | Rejected on A, passed on B | Passed on A and B | Rejected | Rejected |
+| Default reject, plus ingress allow from A’s subnet and egress allow to A’s subnet | Passed on A and B | Passed on A and B | Rejected | Rejected |
+| Detached | | | Passed | Passed |
+
+The ACL protected the boundary in both directions with the same-subnet rules in place. The default-only result shows that the packaged appliance also sends same-bridge traffic through filtering. Both bridge-netfilter switches read as `1` from the OCI namespace. The scope was IPv4 TCP across the two disposable networks, which gave a controlled egress destination. Internet egress, IPv6 and source anti-spoofing remain unverified. [Incus 7.0.2 bridge ACL rules](https://github.com/lxc/incus/blob/v7.0.2/doc/howto/network_acls.md#bridge-limitations).
+
+With the ACL detached, project A initially refused a NIC on bridge B. After adding bridge B to its allowlist, Incus hot-added `eth1` with the configured address in the device record. The OCI interface itself was down with no IPv4 address, and the B peer could not reach it. The already-running fixture entrypoint was root in an unprivileged OCI user namespace, with container UID 0 mapped to guest UID 1000000. The fixture had effective `CAP_NET_ADMIN` and brought `eth1` up and assigned the requested subnet prefix inside that namespace. The direct route selected `eth1` and its new source address. Source-bound TCP passed in both directions on bridge B. The instance process ID remained 1365, the fixture process remained running, the default route stayed on `eth0`, and primary peer traffic still passed. Hot-remove removed `eth1`, its address and its connected route. Its peer again became unreachable and the primary path stayed usable.
+
+Cleanup removed the four instances, both images, both projects, both bridges and the ACL. The default project’s original network and ACL inventories matched, and the saved `incusbr0` configuration matched byte for byte. The isolated VM was stopped and its two launchd jobs were unloaded. This evidence covers static IPv4 activation with the fixture’s privileges.
+
+### Production shim IPv4 activation
+
+A fresh, explicitly approved `exos-26.05-lts-1` arm64 VM ran Incus 7.0.2, Linux 6.18.65 and ZFS 2.4.4-1. The run used the typed Alpine OCI image `bc3cdb3c7ae99860506c14cc04c564a926f7238501f709ad60f8684a40af68cf` and the production `priv/native_init` build with Go 1.25.14. The SHA-256 of the executable read from the running shim’s `/proc/23/exe` matched the pinned Linux arm64 digest `4b6c39806692cef8ab39a943d3d1e45ef8bad6efcd56ac3ce2303a5ebb5d79a3`. Incus used a PID 1 wrapper. PID 23 was the actual shim and parent of the workload at PID 31.
+
+Two disposable host-owned managed bridges used separate private IPv4 subnets, with IPv6 and NAT disabled. Their restricted workload projects were `macus-docker-spike` and `native-accept`. The subject’s `eth0` held `10.231.175.80/24`, with the default route via `10.231.175.1`. The working peer on the second bridge was `10.86.191.80`. The test used Incus to attach, request activation and detach on the isolated remote.
+
+```sh
+incus config device add compose-production-shim:shim-activation eth1 nic \
+  network=cmp-shim-b ipv4.address=10.86.191.81 ipv4.gateway=none --project macus-docker-spike
+incus exec compose-production-shim:shim-activation --project macus-docker-spike -- \
+  /.opsmaru/init network-activate eth1 10.86.191.81/24
+incus config device remove compose-production-shim:shim-activation eth1 --project macus-docker-spike
+```
+
+- Before activation, `eth1` existed but was down without an IPv4 address. The secondary peer could not establish a TCP connection. The shim used its existing guest-root authority, with UID 0 mapped to guest UID 1000000 and `CapEff=000001ffffffffff` including `CAP_NET_ADMIN`. The workload at UID 65534 had `CapEff=0000000000000000` and received permission denied when it tried to access the control socket or shim path.
+- The UID 0 negative control dropped `CAP_NET_ADMIN` from its bounding set before executing the same command. The peer had `CapEff=000001ffffffefff`. The foreground shim refused the request and the secondary link and address snapshots matched byte for byte. The authorized Incus exec peer retained the required capability in the shim’s user namespace. A workload with the same guest UID and capability would still share that authority.
+- Activation through the existing shim rejected a primary interface, a missing interface, malformed IPv4 input and a conflicting address. Repeating the exact successful request was harmless. The direct route selected `eth1` with `10.86.191.81` as the source. Fresh source-bound HTTP connections passed in both directions, with each peer confirming the intended client address.
+- Hot-remove removed the link, IPv4 address and connected route, and the secondary peer became unreachable again. The instance, shim and workload PIDs, the primary IPv4 and default route, and bidirectional primary TCP remained stable.
+- Cleanup removed three fixtures, both project images, both restricted projects and both bridges. The original `incusbr0` and the full network and ACL inventories matched the saved baseline. The isolated VM stopped, both scoped jobs unloaded, and its dedicated loopback port closed.
+
+The Linux Go tests also passed inside this unprivileged OCI. They exercised real Unix sockets as authorized guest root, guest root without effective `CAP_NET_ADMIN` and UID 65534. Scripted rtnetlink replies exercised address conflicts, exact repeat and rollback after link-up rejection.
+
+This qualifies the production shim’s static IPv4 activation and hot-remove on the measured LTS appliance. The remaining network gate covers registry integration, isolation policy, dynamic addressing and future Docker route authorization against a same-UID workload.
+
+## Network options considered
+
+1. **Host-owned Incus bridges with isolated workload projects.** The revised design uses a trusted appliance control plane to provision each Compose network as an ordinary Linux bridge in Incus's `default` network project and grant its isolated workload project access to that bridge. The workload project still owns its instances, images and volumes. Both appliance versions provide `restricted.networks.access` for restricted projects that inherit networks with `features.networks=false`. Starting with one bridge per Compose network preserves the proposed separate L2 segments and the native bridge's IPAM and DNS features without requiring OVN. The live exOS probes verified host-scoped create/delete, project allowlists, scoped ACL behavior and the production shim’s static IPv4 hot-add. Dynamic addressing and the final isolation policy still need qualification. The trusted control plane needs an explicit resource ownership rule and must reject access to unrelated bridges. [Incus 7.0.2 project access](https://github.com/lxc/incus/blob/v7.0.2/internal/server/project/project.go#L247-L274), [Incus 7.7.0 project access](https://github.com/lxc/incus/blob/v7.7.0/internal/server/project/project.go#L303-L331), [Incus bridge ACLs](https://linuxcontainers.org/incus/docs/main/howto/network_acls/#differences-between-bridge-and-ovn-networks).
+2. **A single inherited bridge for a limited first slice.** The reference run demonstrates the bridge, DNS and static IPv4 mechanics already available to isolated OCI workloads. Every workload attached to the same bridge shares that L2 segment, so the project boundary and alias scoping alone cannot enforce multiple Compose networks or internal-network semantics. Compose cases that need these network guarantees should stay on the nested engine until an isolated native design is qualified. [Incus managed networks](https://linuxcontainers.org/incus/docs/main/explanation/networks/#fully-controlled-networks).
+3. **Project-owned OVN.** Incus supports this choice when project-owned networks are required. It requires an OVN deployment and an uplink. Review it if the host-owned bridge model fails a required isolation or lifecycle constraint. [Incus managed networks](https://linuxcontainers.org/incus/docs/main/explanation/networks/#fully-controlled-networks).
+
+The revised design adopts the host-owned bridge model. Registry ownership and lifecycle checks and qualification of the final network policy remain open. The reference run used the two explicitly approved isolated projects. The test instances, images, volumes and projects were removed, and both isolated launchd jobs were unloaded after the guest stopped. The state and transcripts were retained for investigation.

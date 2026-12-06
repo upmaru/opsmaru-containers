@@ -1,7 +1,7 @@
 defmodule OpsmaruContainers.MixProject do
   use Mix.Project
 
-  @version "0.3.0"
+  @version "0.4.0"
   @source_url "https://github.com/upmaru/opsmaru-containers"
 
   def project do
@@ -48,7 +48,7 @@ defmodule OpsmaruContainers.MixProject do
     [
       # The only route to Incus. This library never opens its own backend
       # connection; hosts pass opsmaru_incus connections on every call.
-      {:opsmaru_incus, "~> 0.2.10"},
+      {:opsmaru_incus, "~> 0.2.11"},
       {:jason, "~> 1.4"},
       {:yamerl, "~> 0.10"},
       {:telemetry, "~> 1.3", optional: true},

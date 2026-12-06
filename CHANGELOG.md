@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.0 — 2026-12-06
+
+- Add opt-in native Incus OCI support for eligible Docker containers.
+  Hosts supply the native target, Linux init shim and placement policy.
+  The native routes cover container lifecycle, inspection, listing, logs,
+  output-only attach and exec. Existing hosts keep the nested engine by
+  default. Docker Engine image operations and BuildKit continue through
+  the nested engine. See [native containers](https://github.com/upmaru/opsmaru-containers/blob/bf9690782b1e2d0e52fe5534c21a3a08e0294380/docs/embedding.md#route-containers-to-the-native-engine).
+- Fix native Docker errors to use `application/json` and let interactive
+  exec finish when Incus reaches its output barrier. Require
+  `opsmaru_incus ~> 0.2.11` for control-first exec sessions in the native
+  image handoff. The packaged exec bridge retains the OCB1 protocol and
+  the same Linux binaries when built with Go 1.25.14.
+- Keep native create cleanup bounded after the request expires, verify an
+  uncertain delete by observation, and report the instance name if cleanup
+  cannot be confirmed. Give each image conversion its own temporary
+  workspace when several projects share a nested engine. Reject native
+  exec assignments to the shim's reserved `OPSMARU_EXEC_ENV` and
+  `OPSMARU_EXEC_UNSET` controls. These fixes preserve the qualified init
+  shim digest.
+- Add opt-in IPv4 network listing, inspection, creation, removal and prune
+  through a host-supplied Incus network registry, and a bounded IPv4 NIC
+  activation operation in the Linux init shim. Compose workloads continue
+  to use the nested engine while native Compose qualification is open.
+- Record an 11-case native OCI differential on isolated exOS LTS with
+  Incus 7.0.2 and published `opsmaru_incus` 0.2.11. That run used the
+  earlier shim and a temporary IPv4 workaround for the draft nested image.
+  The later production shim passed its own live NIC activation probe.
+  See [native OCI acceptance](https://github.com/upmaru/opsmaru-containers/blob/bf9690782b1e2d0e52fe5534c21a3a08e0294380/docs/native-oci-acceptance.md#follow-up-differential-on-exos-lts--2026-12-06-ict)
+  and [native Compose spike evidence](https://github.com/upmaru/opsmaru-containers/blob/bf9690782b1e2d0e52fe5534c21a3a08e0294380/docs/native-compose-spike.md#production-shim-ipv4-activation).
+
 ## 0.3.0 — 2026-12-04
 
 - `Docker.CowboyHandler` serves raw streams on `Teals.Ranch` listeners

@@ -1,0 +1,152 @@
+# Reference Compose project for add-native-compose (task 1.1).
+#
+# Disposable fixture: run it only through test/acceptance/compose/workflow.sh
+# against an isolated engine. The project name comes from the workflow (-p),
+# so concurrent runs against two sockets never share objects.
+#
+# Alpine's BusyBox has no httpd applet, so web and worker answer HTTP with
+# `nc -lk -e`, which it has (`$$` escapes Compose interpolation; the handler
+# lives in /tmp because Docker mounts tmpfs noexec).
+#
+# What each piece exercises:
+#   db       named volume over an image VOLUME, CMD-SHELL health check with
+#            start_period and start_interval, shm_size
+#   cache    image VOLUME with no mount (an anonymous volume), restart always
+#   migrate  depends_on service_healthy, exits 0, resolves `db` by service name
+#   web      depends_on all three conditions, two networks (one internal), a
+#            network alias, a fixed published port, extra_hosts with
+#            host-gateway, tmpfs, restart always, a CMD health check
+#   worker   scaled to two replicas, ephemeral TCP and UDP published ports,
+#            resolves service names and an alias across networks
+#   flaky    restart on-failure:2 with a non-zero exit (profile `restarts`)
+#   tools    a `run` one-off (profile `tools`): stdin_open and tty
+services:
+  db:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      # Disposable fixture credential, local to the isolated project.
+      POSTGRES_PASSWORD: reference
+      POSTGRES_DB: app
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    networks: [back]
+    shm_size: 128m
+    healthcheck:
+      # Over TCP: the entrypoint's init server listens only on the Unix
+      # socket, so a socket check passes before `db` accepts migrate.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 10s
+      start_interval: 1s
+
+  cache:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    networks: [back]
+    restart: always
+
+  migrate:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      PGPASSWORD: reference
+    command:
+      - sh
+      - -c
+      - psql -h db -U postgres -d app -v ON_ERROR_STOP=1 -c 'create table if not exists visits (at timestamptz default now())' && echo migrated
+    networks: [back]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        mkdir -p /run/cache/www
+        hostname > /run/cache/www/index.html
+        cat > /tmp/serve <<'END'
+        while read -r h; do [ "$${h%?}" ] || break; done
+        b=$$(cat /run/cache/www/index.html)
+        printf 'HTTP/1.0 200 OK\r\nContent-Length: %s\r\n\r\n%s\n' $$(($${#b} + 1)) "$$b"
+        END
+        exec nc -lk -p 80 -e sh /tmp/serve
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      cache:
+        condition: service_started
+    networks:
+      front:
+        aliases: [www]
+      back: {}
+    ports:
+      - "18080:80"
+    extra_hosts:
+      - "upstream.reference.test:192.0.2.10"
+      - "host.docker.internal:host-gateway"
+    tmpfs:
+      - /run/cache:size=8m,mode=1777
+    restart: always
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 2s
+      timeout: 2s
+      retries: 5
+
+  worker:
+    image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        getent hosts db cache www
+        mkdir -p /tmp/www
+        hostname > /tmp/www/index.html
+        cat > /tmp/serve <<'END'
+        while read -r h; do [ "$${h%?}" ] || break; done
+        b=$$(cat /tmp/www/index.html)
+        printf 'HTTP/1.0 200 OK\r\nContent-Length: %s\r\n\r\n%s\n' $$(($${#b} + 1)) "$$b"
+        END
+        exec nc -lk -p 8000 -e sh /tmp/serve
+    networks: [back, front]
+    ports:
+      - "8000"
+      - "9000/udp"
+    deploy:
+      replicas: 2
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: always
+
+  flaky:
+    # Profile `restarts`: its exits would fail `up --wait`, so the workflow
+    # starts it on its own.
+    profiles: [restarts]
+    image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    command: ["sh", "-c", "echo attempt; exit 3"]
+    networks: [back]
+    restart: on-failure:2
+
+  tools:
+    profiles: [tools]
+    image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    stdin_open: true
+    tty: true
+    networks: [back]
+    command: ["sh"]
+
+networks:
+  front: {}
+  back:
+    internal: true
+
+volumes:
+  dbdata: {}
