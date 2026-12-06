@@ -59,23 +59,25 @@ Cleanup removed the four instances, both images, both projects, both bridges and
 
 ### Production shim IPv4 activation
 
-A fresh, explicitly approved `exos-26.05-lts-1` arm64 VM ran Incus 7.0.2, Linux 6.18.65 and ZFS 2.4.4-1. The run used the typed Alpine OCI image `bc3cdb3c7ae99860506c14cc04c564a926f7238501f709ad60f8684a40af68cf` and the production `priv/native_init` build with Go 1.25.14. The SHA-256 of the executable read from the running shim’s `/proc/23/exe` matched the pinned Linux arm64 digest `b7125302a7b9214e1e324f99499c3d8fe9dfa1072fc442f730901f5194322db6`. Incus used a PID 1 wrapper. PID 23 was the actual shim and parent of the workload at PID 31.
+A fresh, explicitly approved `exos-26.05-lts-1` arm64 VM ran Incus 7.0.2, Linux 6.18.65 and ZFS 2.4.4-1. The run used the typed Alpine OCI image `bc3cdb3c7ae99860506c14cc04c564a926f7238501f709ad60f8684a40af68cf` and the production `priv/native_init` build with Go 1.25.14. The SHA-256 of the executable read from the running shim’s `/proc/23/exe` matched the pinned Linux arm64 digest `4b6c39806692cef8ab39a943d3d1e45ef8bad6efcd56ac3ce2303a5ebb5d79a3`. Incus used a PID 1 wrapper. PID 23 was the actual shim and parent of the workload at PID 31.
 
-Two disposable host-owned managed bridges used separate private IPv4 subnets, with IPv6 and NAT disabled. Their restricted workload projects were `macus-docker-spike` and `native-accept`. The subject’s `eth0` held `10.124.49.80/24`, with the default route via `10.124.49.1`. The working peer on the second bridge was `10.181.118.80`. The test used Incus to attach, request activation and detach on the isolated remote.
+Two disposable host-owned managed bridges used separate private IPv4 subnets, with IPv6 and NAT disabled. Their restricted workload projects were `macus-docker-spike` and `native-accept`. The subject’s `eth0` held `10.231.175.80/24`, with the default route via `10.231.175.1`. The working peer on the second bridge was `10.86.191.80`. The test used Incus to attach, request activation and detach on the isolated remote.
 
 ```sh
 incus config device add compose-production-shim:shim-activation eth1 nic \
-  network=cmp-shim-b ipv4.address=10.181.118.81 ipv4.gateway=none --project macus-docker-spike
+  network=cmp-shim-b ipv4.address=10.86.191.81 ipv4.gateway=none --project macus-docker-spike
 incus exec compose-production-shim:shim-activation --project macus-docker-spike -- \
-  /.opsmaru/init network-activate eth1 10.181.118.81/24
+  /.opsmaru/init network-activate eth1 10.86.191.81/24
 incus config device remove compose-production-shim:shim-activation eth1 --project macus-docker-spike
 ```
 
 - Before activation, `eth1` existed but was down without an IPv4 address. The secondary peer could not establish a TCP connection. The shim used its existing guest-root authority, with UID 0 mapped to guest UID 1000000 and `CapEff=000001ffffffffff` including `CAP_NET_ADMIN`. The workload at UID 65534 had `CapEff=0000000000000000` and received permission denied when it tried to access the control socket or shim path.
 - The UID 0 negative control dropped `CAP_NET_ADMIN` from its bounding set before executing the same command. The peer had `CapEff=000001ffffffefff`. The foreground shim refused the request and the secondary link and address snapshots matched byte for byte. The authorized Incus exec peer retained the required capability in the shim’s user namespace. A workload with the same guest UID and capability would still share that authority.
-- Activation through the existing shim rejected a primary interface, a missing interface, malformed IPv4 input and a conflicting address. Repeating the exact successful request was harmless. The direct route selected `eth1` with `10.181.118.81` as the source. Fresh source-bound HTTP connections passed in both directions, with each peer confirming the intended client address.
+- Activation through the existing shim rejected a primary interface, a missing interface, malformed IPv4 input and a conflicting address. Repeating the exact successful request was harmless. The direct route selected `eth1` with `10.86.191.81` as the source. Fresh source-bound HTTP connections passed in both directions, with each peer confirming the intended client address.
 - Hot-remove removed the link, IPv4 address and connected route, and the secondary peer became unreachable again. The instance, shim and workload PIDs, the primary IPv4 and default route, and bidirectional primary TCP remained stable.
 - Cleanup removed three fixtures, both project images, both restricted projects and both bridges. The original `incusbr0` and the full network and ACL inventories matched the saved baseline. The isolated VM stopped, both scoped jobs unloaded, and its dedicated loopback port closed.
+
+The Linux Go tests also passed inside this unprivileged OCI. They exercised real Unix sockets as authorized guest root, guest root without effective `CAP_NET_ADMIN` and UID 65534. Scripted rtnetlink replies exercised address conflicts, exact repeat and rollback after link-up rejection.
 
 This qualifies the production shim’s static IPv4 activation and hot-remove on the measured LTS appliance. The remaining network gate covers registry integration, isolation policy, dynamic addressing and future Docker route authorization against a same-UID workload.
 

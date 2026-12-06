@@ -24,13 +24,22 @@ func activateNetwork(request controlRequest) error {
 	if err != nil {
 		return err
 	}
+	return applyNetworkActivation(iface, prefix, addressed, networkChange)
+}
+
+func applyNetworkActivation(
+	iface *net.Interface,
+	prefix netip.Prefix,
+	addressed bool,
+	change func(kind, flags uint16, payload []byte) error,
+) error {
 	up := iface.Flags&net.FlagUp != 0
 	if up && addressed {
 		return nil
 	}
 
 	if !addressed {
-		err := networkChange(syscall.RTM_NEWADDR, syscall.NLM_F_CREATE|syscall.NLM_F_EXCL, ipv4AddressPayload(iface.Index, prefix))
+		err := change(syscall.RTM_NEWADDR, syscall.NLM_F_CREATE|syscall.NLM_F_EXCL, ipv4AddressPayload(iface.Index, prefix))
 		if err != nil {
 			return fmt.Errorf("assign IPv4 address to %s: %w", iface.Name, err)
 		}
@@ -40,10 +49,10 @@ func activateNetwork(request controlRequest) error {
 		binary.NativeEndian.PutUint32(link[4:], uint32(iface.Index))
 		binary.NativeEndian.PutUint32(link[8:], syscall.IFF_UP)
 		binary.NativeEndian.PutUint32(link[12:], syscall.IFF_UP)
-		if err := networkChange(syscall.RTM_NEWLINK, 0, link); err != nil {
+		if err := change(syscall.RTM_NEWLINK, 0, link); err != nil {
 			if !addressed {
 				// Roll back only the address this request inserted.
-				err = errors.Join(err, networkChange(syscall.RTM_DELADDR, 0, ipv4AddressPayload(iface.Index, prefix)))
+				err = errors.Join(err, change(syscall.RTM_DELADDR, 0, ipv4AddressPayload(iface.Index, prefix)))
 			}
 			return fmt.Errorf("bring up secondary interface %s: %w", iface.Name, err)
 		}
@@ -51,12 +60,18 @@ func activateNetwork(request controlRequest) error {
 	return nil
 }
 
+type interfaceAddress struct {
+	index  int
+	name   string
+	prefix netip.Prefix
+}
+
 func checkActivationAddresses(index int, requested netip.Prefix) (bool, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return false, err
 	}
-	addressed := false
+	var observed []interfaceAddress
 	for _, iface := range interfaces {
 		addresses, err := iface.Addrs()
 		if err != nil {
@@ -67,17 +82,25 @@ func checkActivationAddresses(index int, requested netip.Prefix) (bool, error) {
 			if err != nil {
 				return false, fmt.Errorf("read address of %s: %w", iface.Name, err)
 			}
-			if !prefix.Addr().Is4() {
-				continue
+			observed = append(observed, interfaceAddress{iface.Index, iface.Name, prefix})
+		}
+	}
+	return activationAddressState(index, requested, observed)
+}
+
+func activationAddressState(index int, requested netip.Prefix, observed []interfaceAddress) (bool, error) {
+	addressed := false
+	for _, address := range observed {
+		if !address.prefix.Addr().Is4() {
+			continue
+		}
+		if address.index == index {
+			if address.prefix != requested {
+				return false, fmt.Errorf("conflicting IPv4 address %s on %s", address.prefix, address.name)
 			}
-			if iface.Index == index {
-				if prefix != requested {
-					return false, fmt.Errorf("conflicting IPv4 address %s on %s", prefix, iface.Name)
-				}
-				addressed = true
-			} else if prefix.Overlaps(requested) {
-				return false, fmt.Errorf("IPv4 address prefix overlaps %s on %s", prefix, iface.Name)
-			}
+			addressed = true
+		} else if address.prefix.Overlaps(requested) {
+			return false, fmt.Errorf("IPv4 address prefix overlaps %s on %s", address.prefix, address.name)
 		}
 	}
 	return addressed, nil

@@ -127,8 +127,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `2c25ec54b304471b76d049e4f8e1c3f56e7c11f0bb91aed97ac63bc2740dba89` |
-| linux/arm64 | `b7125302a7b9214e1e324f99499c3d8fe9dfa1072fc442f730901f5194322db6` |
+| linux/amd64 | `acf55d2d29170f9859db50588b7e8c49ba8945babafc7c5a3274d0d8fda5fae0` |
+| linux/arm64 | `4b6c39806692cef8ab39a943d3d1e45ef8bad6efcd56ac3ce2303a5ebb5d79a3` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 
