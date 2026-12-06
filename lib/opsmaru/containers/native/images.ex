@@ -15,6 +15,7 @@ defmodule Opsmaru.Containers.Native.Images do
   @image_id ~r/\Asha256:([0-9a-f]{64})\z/
   @architectures %{"arm64" => "aarch64", "amd64" => "x86_64"}
   @work "/var/lib/opsmaru-containers/handoff"
+  @workspace_suffix_size 12
   @cleanup_timeout 10_000
   @metadata_limit 16_777_216
   @lock_interval 50
@@ -23,13 +24,18 @@ defmodule Opsmaru.Containers.Native.Images do
   for tool in skopeo umoci; do command -v "$tool" >/dev/null 2>&1 || echo "$tool"; done
   """
 
+  @reserve_workspace ~S"""
+  set -eu
+  umask 077
+  mkdir -p "$1"
+  mktemp -d "$2"
+  """
+
   # Arguments: image ID, Incus architecture, work directory. No value is
   # interpolated into the script.
   @convert ~S"""
   set -eu
   id=$1 arch=$2 dir=$3
-  rm -rf "$dir"
-  mkdir -p "$dir"
   skopeo copy -q "docker-daemon:$id" "oci:$dir/oci:img"
   umoci unpack --image "$dir/oci:img" "$dir/bundle" >/dev/null
   printf '{"architecture":"%s","creation_date":%s,"expiry_date":0,"properties":{"type":"oci","opsmaru.containers.image_id":"%s"},"templates":null}\n' \
@@ -122,9 +128,9 @@ defmodule Opsmaru.Containers.Native.Images do
     %{client: engine, instance: instance} = context.target
     native = context.target.native
     backend = native.backend
-    dir = Path.join(@work, digest)
 
-    with :ok <- tools(backend, engine, instance, deadline) do
+    with :ok <- tools(backend, engine, instance, deadline),
+         {:ok, dir} <- reserve_workspace(backend, engine, instance, digest, deadline) do
       try do
         with :ok <- convert(backend, engine, instance, [image_id, architecture, dir], deadline),
              {:ok, metadata} <-
@@ -156,6 +162,37 @@ defmodule Opsmaru.Containers.Native.Images do
   defp cleanup_deadline(deadline),
     do: max(deadline, System.monotonic_time(:millisecond) + @cleanup_timeout)
 
+  # Different native projects can share the engine. Reserve a private directory
+  # there so each handoff removes only the files it owns.
+  defp reserve_workspace(backend, engine, instance, digest, deadline) do
+    prefix = Path.join(@work, digest <> ".")
+    template = prefix <> String.duplicate("X", @workspace_suffix_size)
+    prefix_size = byte_size(prefix)
+    command = ["sh", "-c", @reserve_workspace, "handoff-workspace", @work, template]
+
+    case backend.exec(engine, instance, command, deadline) do
+      {:ok,
+       %{
+         status: 0,
+         stdout:
+           <<^prefix::binary-size(prefix_size), suffix::binary-size(@workspace_suffix_size),
+             "\n">>
+       }} ->
+        if suffix =~ ~r/\A[0-9A-Za-z]+\z/,
+          do: {:ok, prefix <> suffix},
+          else: {:error, 500, "native engine: invalid conversion workspace"}
+
+      {:ok, %{status: 0}} ->
+        {:error, 500, "native engine: invalid conversion workspace"}
+
+      {:ok, %{status: status, stderr: stderr}} ->
+        conversion_failed(status, stderr)
+
+      _ ->
+        {:error, 503, "native engine: the engine instance is not available"}
+    end
+  end
+
   defp tools(backend, engine, instance, deadline) do
     case backend.exec(engine, instance, ["sh", "-c", @tools], deadline) do
       {:ok, %{status: 0, stdout: ""}} ->
@@ -176,12 +213,16 @@ defmodule Opsmaru.Containers.Native.Images do
         :ok
 
       {:ok, %{status: status, stderr: stderr}} ->
-        detail = stderr |> String.slice(0, 512) |> String.trim()
-        {:error, 500, "native engine: image conversion failed (exit #{status}): #{detail}"}
+        conversion_failed(status, stderr)
 
       _ ->
         {:error, 503, "native engine: the engine instance is not available"}
     end
+  end
+
+  defp conversion_failed(status, stderr) do
+    detail = stderr |> String.slice(0, 512) |> String.trim()
+    {:error, 500, "native engine: image conversion failed (exit #{status}): #{detail}"}
   end
 
   defp file({:ok, bytes}), do: {:ok, bytes}
