@@ -94,7 +94,16 @@ defmodule Mix.Tasks.Docker.Reference do
   defp native_scoped?(%{"path" => path}),
     do:
       String.starts_with?(path, "/containers") or String.starts_with?(path, "/exec/") or
-        path in ["/networks", "/networks/", "/networks/{id:.+}"]
+        path in [
+          "/networks",
+          "/networks/",
+          "/networks/{id:.+}",
+          "/networks/create",
+          "/networks/prune",
+          "/networks/{id:.*}",
+          "/networks/{id:.*}/connect",
+          "/networks/{id:.*}/disconnect"
+        ]
 
   defp valid_native?(false, native), do: native == nil
   defp valid_native?(true, %{"class" => "translated"} = native), do: map_size(native) == 1

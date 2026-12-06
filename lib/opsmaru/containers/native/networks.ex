@@ -7,6 +7,9 @@ defmodule Opsmaru.Containers.Native.Networks do
   @key "user.opsmaru.containers."
   @filters ~w(driver id label name scope type)
 
+  def configured?(%{target: %{native: %{network_registry: %NetworkRegistry{}}}}), do: true
+  def configured?(_), do: false
+
   def list(%{target: %{native: %{network_registry: %NetworkRegistry{} = registry}}}, deadline) do
     with {:ok, project} <- NetworkRegistry.workload(registry, deadline),
          {:ok, networks} <- registry.backend.list_networks(registry.client, deadline) do
@@ -27,21 +30,51 @@ defmodule Opsmaru.Containers.Native.Networks do
 
   def list(_, _), do: {:ok, []}
 
+  def claimed?(%NetworkRegistry{} = registry, name, deadline) do
+    case registry.backend.list_networks(registry.client, deadline) do
+      {:ok, bridges} -> {:ok, Enum.any?(bridges, &claim?(&1, registry.project, name))}
+      _ -> {:error, 503, "native engine: Incus networks are not available"}
+    end
+  end
+
+  defp claim?(
+         %{
+           "managed" => true,
+           "type" => "bridge",
+           "name" => bridge,
+           "config" => %{
+             "user.opsmaru.containers.role" => "network",
+             "user.opsmaru.containers.owner" => owner,
+             "user.opsmaru.containers.name" => name,
+             "user.opsmaru.containers.id" => id
+           }
+         },
+         owner,
+         name
+       ),
+       do: valid_id?(id, bridge)
+
+  defp claim?(_, _, _), do: false
+
+  defp valid_id?(id, bridge),
+    do:
+      is_binary(id) and Regex.match?(~r/\A[0-9a-f]{64}\z/, id) and
+        bridge == "ocn-" <> binary_part(id, 0, 10)
+
   defp owned(
          %{"managed" => true, "type" => "bridge", "name" => bridge, "config" => config},
          owner
        ) do
     with %{
            "user.opsmaru.containers.role" => "network",
+           "user.opsmaru.containers.phase" => "ready",
            "user.opsmaru.containers.owner" => ^owner,
            "user.opsmaru.containers.id" => id,
            "user.opsmaru.containers.name" => name,
            "user.opsmaru.containers.created" => created
          } <- config,
-         true <- is_binary(id) and Regex.match?(~r/\A[0-9a-f]{64}\z/, id),
-         true <-
-           is_binary(name) and byte_size(name) in 1..255 and
-             bridge == "ocn-" <> binary_part(id, 0, 10),
+         true <- valid_id?(id, bridge),
+         true <- is_binary(name) and byte_size(name) in 1..255,
          true <- is_binary(created),
          {:ok, labels} <- object(Map.get(config, @key <> "labels", "{}")),
          {:ok, options} <- object(Map.get(config, @key <> "options", "{}")),
@@ -109,15 +142,17 @@ defmodule Opsmaru.Containers.Native.Networks do
   defp filters(raw) do
     with {:ok, %{} = fields} <- Jason.decode(raw),
          :ok <- supported(Map.keys(fields)) do
-      Enum.reduce_while(fields, {:ok, %{}}, fn {key, values}, {:ok, filters} ->
-        case filter_values(values) do
-          {:ok, values} -> {:cont, {:ok, Map.put(filters, key, values)}}
-          :error -> {:halt, {:error, 400, "Invalid filter #{key}"}}
-        end
-      end)
+      Enum.reduce_while(fields, {:ok, %{}}, &decode_filter/2)
     else
       {:error, _, _} = error -> error
       _ -> {:error, 400, "Invalid filters"}
+    end
+  end
+
+  defp decode_filter({key, values}, {:ok, filters}) do
+    case filter_values(values) do
+      {:ok, values} -> {:cont, {:ok, Map.put(filters, key, values)}}
+      :error -> {:halt, {:error, 400, "Invalid filter #{key}"}}
     end
   end
 
@@ -143,7 +178,7 @@ defmodule Opsmaru.Containers.Native.Networks do
   defp matches?(network, filters) do
     Enum.all?(filters, fn
       {_, []} -> true
-      {"label", labels} -> Enum.all?(labels, &label?(network.labels, &1))
+      {"label", labels} -> labels_match?(network.labels, labels)
       {key, values} -> Enum.any?(values, &matches?(network, key, &1))
     end)
   end
@@ -161,6 +196,8 @@ defmodule Opsmaru.Containers.Native.Networks do
       end
   end
 
+  def labels_match?(labels, filters), do: Enum.all?(filters, &label?(labels, &1))
+
   defp label?(labels, query) do
     case String.split(query, "=", parts: 2) do
       [key] -> Map.has_key?(labels, key)
@@ -174,7 +211,9 @@ defmodule Opsmaru.Containers.Native.Networks do
         {:network, network}
 
       network = Enum.find(networks, &(&1.name == reference)) ->
-        {:network, network}
+        if Regex.match?(~r/\A[0-9a-f]{64}\z/, reference),
+          do: exact_network_name(network, context, reference, maximum, deadline),
+          else: {:network, network}
 
       reference == "" ->
         :nested
@@ -184,12 +223,19 @@ defmodule Opsmaru.Containers.Native.Networks do
     end
   end
 
+  defp exact_network_name(network, context, reference, maximum, deadline) do
+    case nested_inspect(context, reference, maximum, deadline) do
+      {:ok, 200, %{"Id" => ^reference}} -> :nested
+      {:ok, 200, %{"Id" => _}} -> {:network, network}
+      {:ok, 404, _} -> {:network, network}
+      _ -> {:error, 503, "Docker engine is not ready"}
+    end
+  end
+
   defp resolve_prefix([], _, _, _, _), do: :nested
 
   defp resolve_prefix(matches, context, reference, maximum, deadline) do
-    encoded = URI.encode(reference, &URI.char_unreserved?/1)
-
-    case EngineRequest.json(context, "GET", "/v#{maximum}/networks/#{encoded}", nil, deadline) do
+    case nested_inspect(context, reference, maximum, deadline) do
       {:ok, 404, _} ->
         case matches do
           [network] -> {:network, network}
@@ -205,6 +251,11 @@ defmodule Opsmaru.Containers.Native.Networks do
       _ ->
         {:error, 503, "Docker engine is not ready"}
     end
+  end
+
+  defp nested_inspect(context, reference, maximum, deadline) do
+    encoded = URI.encode(reference, &URI.char_unreserved?/1)
+    EngineRequest.json(context, "GET", "/v#{maximum}/networks/#{encoded}", nil, deadline)
   end
 
   defp ambiguous(reference),

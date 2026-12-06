@@ -1,0 +1,260 @@
+defmodule Opsmaru.Containers.Native.NetworkRequest do
+  @moduledoc false
+
+  import Bitwise
+
+  @mtu "com.docker.network.driver.mtu"
+
+  def decode(body) do
+    with {:ok, %{} = object} <- Jason.decode(body),
+         {:ok, name} <- name(object["Name"]),
+         :ok <- flags(object),
+         {:ok, options} <- strings(object["Options"], "Options"),
+         {:ok, labels} <- strings(object["Labels"], "Labels"),
+         {:ok, mtu} <- mtu(options),
+         {:ok, ipam, address, range} <- ipam(object["IPAM"]) do
+      {:ok,
+       %{
+         name: name,
+         labels: labels,
+         options: options,
+         internal: object["Internal"] == true,
+         ipam: ipam,
+         bridge: bridge(address, range, mtu, object["Internal"] == true)
+       }}
+    else
+      {:error, _, _} = error -> error
+      _ -> invalid("Invalid Docker JSON request")
+    end
+  end
+
+  def digest(request) do
+    request
+    |> :erlang.term_to_binary([:deterministic])
+    |> then(&:crypto.hash(:sha256, &1))
+    |> Base.encode16(case: :lower)
+  end
+
+  def resolved_ipam(request, address) do
+    with {:ok, gateway, prefix, low, _high} <- cidr(address),
+         [config] <- request.ipam do
+      {:ok,
+       %{
+         "Driver" => "default",
+         "Config" => [
+           Map.merge(config, %{
+             "Subnet" => "#{format(low)}/#{prefix}",
+             "Gateway" => format(gateway)
+           })
+         ],
+         "Options" => %{}
+       }}
+    else
+      _ -> invalid("Incus did not report the managed bridge's IPv4 subnet")
+    end
+  end
+
+  def subnet(%{"Config" => [%{"Subnet" => subnet}]}), do: subnet
+
+  defp name(name) when is_binary(name) and byte_size(name) in 1..255 do
+    if Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9_.-]*\z/, name),
+      do: {:ok, name},
+      else: invalid("Invalid network name #{inspect(name)}")
+  end
+
+  defp name(_), do: invalid("Network name is required")
+
+  defp flags(object) do
+    cond do
+      object["Driver"] not in [nil, "", "bridge"] ->
+        invalid("Unsupported network driver #{inspect(object["Driver"])}")
+
+      object["Scope"] not in [nil, "", "local"] ->
+        invalid("Unsupported network scope #{inspect(object["Scope"])}")
+
+      object["EnableIPv6"] == true or object["EnableIPv4"] == false ->
+        unqualified_ipv6()
+
+      field =
+          Enum.find(
+            ~w(Attachable Ingress ConfigFrom ConfigOnly),
+            &(object[&1] not in [nil, false])
+          ) ->
+        invalid("Unsupported network option #{field}")
+
+      field =
+          Enum.find(~w(EnableIPv4 EnableIPv6 Internal), &(object[&1] not in [nil, true, false])) ->
+        invalid("Invalid network option #{field}")
+
+      true ->
+        :ok
+    end
+  end
+
+  defp strings(nil, _), do: {:ok, %{}}
+
+  defp strings(%{} = map, field) do
+    if Enum.all?(map, fn {_key, value} -> is_binary(value) end),
+      do: {:ok, map},
+      else: invalid("Invalid network #{field}")
+  end
+
+  defp strings(_, field), do: invalid("Invalid network #{field}")
+
+  defp mtu(options) do
+    unknown =
+      Enum.find(
+        Map.keys(options),
+        &(&1 != @mtu and String.starts_with?(&1, "com.docker.network."))
+      )
+
+    cond do
+      unknown ->
+        invalid("Unsupported network option #{unknown}")
+
+      value = options[@mtu] ->
+        case Integer.parse(value) do
+          {mtu, ""} when mtu == 0 or mtu in 68..65_535 -> {:ok, value}
+          _ -> invalid("Invalid network option #{@mtu}")
+        end
+
+      true ->
+        {:ok, nil}
+    end
+  end
+
+  defp ipam(nil), do: ipam(%{})
+
+  defp ipam(%{} = ipam) do
+    cond do
+      ipam["Driver"] not in [nil, "", "default"] ->
+        invalid("Unsupported IPAM driver #{inspect(ipam["Driver"])}")
+
+      ipam["Options"] not in [nil, %{}] ->
+        invalid("Unsupported IPAM options")
+
+      ipam["Config"] in [nil, []] ->
+        {:ok, [%{}], "auto", nil}
+
+      config = ipam["Config"] ->
+        subnets(config)
+    end
+  end
+
+  defp ipam(_), do: invalid("Invalid network IPAM")
+
+  defp subnets(config) when is_list(config) do
+    cond do
+      Enum.any?(config, &ipv6_config?/1) -> unqualified_ipv6()
+      match?([%{}], config) -> single_subnet(hd(config))
+      true -> invalid("A native bridge requires one IPv4 subnet")
+    end
+  end
+
+  defp subnets(_), do: invalid("Invalid network IPAM configuration")
+
+  defp ipv6_config?(%{} = config) do
+    Enum.any?(["Subnet", "Gateway", "IPRange"], fn key ->
+      is_binary(config[key]) and String.contains?(config[key], ":")
+    end)
+  end
+
+  defp ipv6_config?(_), do: false
+
+  defp single_subnet(config) do
+    with {:ok, _, prefix, low, high} <- cidr(config["Subnet"]),
+         {:ok, gateway} <- gateway(config["Gateway"], low, high),
+         {:ok, range} <- range(config["IPRange"], low, high),
+         {:ok, aux} <- aux(config["AuxiliaryAddresses"], low, high) do
+      candidate =
+        %{"Subnet" => "#{format(low)}/#{prefix}", "Gateway" => format(gateway)}
+        |> put("IPRange", config["IPRange"])
+        |> put("AuxiliaryAddresses", aux)
+
+      {:ok, [candidate], "#{format(gateway)}/#{prefix}", range}
+    end
+  end
+
+  defp gateway(nil, low, high) when high - low > 1, do: {:ok, low + 1}
+  defp gateway("", low, high), do: gateway(nil, low, high)
+
+  defp gateway(value, low, high) do
+    case address(value) do
+      {:ok, ip} when ip > low and ip < high -> {:ok, ip}
+      _ -> invalid("Invalid IPv4 gateway")
+    end
+  end
+
+  defp range(value, _, _) when value in [nil, ""], do: {:ok, nil}
+
+  defp range(value, low, high) do
+    case cidr(value) do
+      {:ok, _, _, first, last}
+      when first >= low and last <= high and last > low and first < high ->
+        {:ok, "#{format(max(first, low + 1))}-#{format(min(last, high - 1))}"}
+
+      _ ->
+        invalid("IPv4 IPRange must be inside the IPv4 subnet")
+    end
+  end
+
+  defp aux(nil, _, _), do: {:ok, nil}
+
+  defp aux(%{} = values, low, high) do
+    if Enum.all?(values, fn {_, value} ->
+         match?({:ok, ip} when ip > low and ip < high, address(value))
+       end),
+       do: {:ok, values},
+       else: invalid("IPv4 auxiliary addresses must be inside the subnet")
+  end
+
+  defp aux(_, _, _), do: invalid("Invalid IPv4 auxiliary addresses")
+
+  defp cidr(value) when is_binary(value) do
+    with [text, bits] <- String.split(value, "/"),
+         {:ok, ip} <- address(text),
+         {prefix, ""} when prefix in 1..32 <- Integer.parse(bits) do
+      host_mask = (1 <<< (32 - prefix)) - 1
+      low = ip &&& bnot(host_mask)
+      {:ok, ip, prefix, low, low + host_mask}
+    else
+      _ -> invalid("Invalid IPv4 subnet")
+    end
+  end
+
+  defp cidr(_), do: invalid("Invalid IPv4 subnet")
+
+  defp address(value) when is_binary(value) do
+    case :inet.parse_ipv4strict_address(String.to_charlist(value)) do
+      {:ok, {a, b, c, d}} -> {:ok, :binary.decode_unsigned(<<a, b, c, d>>)}
+      _ -> :error
+    end
+  end
+
+  defp address(_), do: :error
+
+  defp format(integer) do
+    <<a, b, c, d>> = <<integer::32>>
+    :inet.ntoa({a, b, c, d}) |> List.to_string()
+  end
+
+  defp bridge(address, range, mtu, internal) do
+    %{
+      "ipv4.address" => address,
+      "ipv4.nat" => if(internal, do: "false", else: "true"),
+      "ipv4.routing" => "true",
+      "ipv6.address" => "none"
+    }
+    |> put("ipv4.dhcp.ranges", range)
+    |> put("bridge.mtu", mtu)
+  end
+
+  defp put(map, _, nil), do: map
+  defp put(map, _, ""), do: map
+  defp put(map, key, value), do: Map.put(map, key, value)
+
+  defp unqualified_ipv6,
+    do: {:error, 503, "native engine: IPv6 network support is not qualified"}
+
+  defp invalid(message), do: {:error, 400, message}
+end

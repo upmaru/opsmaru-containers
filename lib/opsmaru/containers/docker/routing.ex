@@ -5,13 +5,15 @@ defmodule Opsmaru.Containers.Docker.Routing do
   # as before, with no Incus call.
 
   alias Opsmaru.Containers.Docker.Route
-  alias Opsmaru.Containers.Native.{Names, Networks, Resolver}
+  alias Opsmaru.Containers.Native.{Names, NetworkCreate, NetworkRemove, Networks, Resolver}
 
   @type t ::
           :nested
           | {:list, [map()]}
           | {:prune, [map()]}
           | {:network_list, [map()]}
+          | {:network_prune, [map()]}
+          | {:network_remove, map()}
           | {:network, map()}
           | {:native, Opsmaru.Containers.Native.Container.t()}
           | {:native_exec, Opsmaru.Containers.Native.Container.t(), String.t()}
@@ -21,25 +23,74 @@ defmodule Opsmaru.Containers.Docker.Routing do
   def route(%{context: %{target: %{native: nil}}}, _, _), do: :nested
   def route(%{route: route}, _, _) when not is_map_key(route, "native"), do: :nested
 
+  def route(%{route: %{"path" => "/networks/create"}}, _, _), do: :nested
+
+  def route(%{route: %{"path" => "/networks/prune"}} = admission, _, deadline) do
+    case NetworkRemove.candidates(admission.context, deadline) do
+      {:ok, []} -> :nested
+      {:ok, networks} -> {:network_prune, networks}
+      error -> error
+    end
+  end
+
+  def route(
+        %{route: %{"method" => "DELETE", "path" => "/networks/{id:.*}"}} = admission,
+        _,
+        deadline
+      ) do
+    reference = Route.reference(admission.route, admission.decoded_path)
+
+    with {:ok, networks} <- NetworkRemove.candidates(admission.context, deadline) do
+      case Networks.resolve(networks, admission.context, reference, admission.maximum, deadline) do
+        {:network, network} -> {:network_remove, network}
+        :nested -> pending_network(admission.context, reference, deadline)
+        error -> error
+      end
+    end
+  end
+
   def route(%{route: %{"path" => "/networks" <> _} = route} = admission, _, deadline) do
     with {:ok, networks} <- Networks.list(admission.context, deadline) do
-      case {route["path"], networks} do
-        {_, []} ->
-          :nested
-
-        {path, networks} when path in ["/networks", "/networks/"] ->
-          {:network_list, networks}
-
-        {_, networks} ->
-          reference = Route.reference(route, admission.decoded_path)
-          Networks.resolve(networks, admission.context, reference, admission.maximum, deadline)
-      end
+      route_network_read_or_refusal(route, networks, admission, deadline)
     end
   end
 
   def route(%{route: %{"path" => path}} = admission, raw_query, deadline) do
     with {:ok, containers} <- Resolver.containers(admission.context, deadline) do
       route(path, containers, admission, raw_query, deadline)
+    end
+  end
+
+  defp route_network_read_or_refusal(%{"path" => path}, networks, _, _)
+       when path in ["/networks", "/networks/"] do
+    if networks == [], do: :nested, else: {:network_list, networks}
+  end
+
+  defp route_network_read_or_refusal(route, networks, admission, deadline) do
+    reference = Route.reference(route, admission.decoded_path)
+
+    case Networks.resolve(networks, admission.context, reference, admission.maximum, deadline) do
+      {:network, _} = resolution ->
+        case route["native"] do
+          %{"class" => "refused", "reason" => reason} -> {:error, 501, "native engine: #{reason}"}
+          _ -> resolution
+        end
+
+      :nested ->
+        if route["native"]["class"] == "refused",
+          do: pending_network(admission.context, reference, deadline),
+          else: :nested
+
+      error ->
+        error
+    end
+  end
+
+  defp pending_network(context, reference, deadline) do
+    case NetworkCreate.reserved?(context, reference, deadline) do
+      {:ok, true} -> {:error, 503, "native engine: the network is still being provisioned"}
+      {:ok, false} -> :nested
+      error -> error
     end
   end
 

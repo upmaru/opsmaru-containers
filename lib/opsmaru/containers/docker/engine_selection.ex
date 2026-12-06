@@ -4,7 +4,7 @@ defmodule Opsmaru.Containers.Docker.EngineSelection do
   alias Opsmaru.Containers.Host
 
   @doc """
-  Chooses `:nested` or `:native` for a container create. Hosts without
+  Chooses `:nested` or `:native` for a container or network create. Hosts without
   `select_engine/2` always get `:nested`, and the body is not decoded for them.
   """
   @spec select(module(), map(), map(), binary(), integer()) :: :nested | :native
@@ -19,6 +19,7 @@ defmodule Opsmaru.Containers.Docker.EngineSelection do
     end
   end
 
-  defp selects?(host),
+  @doc false
+  def selects?(host),
     do: Code.ensure_loaded?(host) and function_exported?(host, :select_engine, 2)
 end

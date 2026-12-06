@@ -36,7 +36,17 @@ if Code.ensure_loaded?(Plug.Conn) do
       Routing
     }
 
-    alias Opsmaru.Containers.Native.{Exec, Lifecycle, Listing, Logs, Networks, Wait}
+    alias Opsmaru.Containers.Native.{
+      Exec,
+      Lifecycle,
+      Listing,
+      Logs,
+      NetworkCreate,
+      NetworkRemove,
+      Networks,
+      Wait
+    }
+
     alias Opsmaru.Containers.Transport
     alias Opsmaru.Containers.Transport.Stream
 
@@ -201,34 +211,38 @@ if Code.ensure_loaded?(Plug.Conn) do
            _ <- Exchange.admit_route(current_exchange(), admission.route, conn.request_path),
            :ok <- regular_request(conn, admission.route) do
         case Routing.route(admission, conn.query_string, deadline) do
-          :nested ->
-            nested(conn, options, request, admission, deadline)
-
-          {:list, containers} ->
-            native_list(conn, admission, containers, now() + options.stream)
-
-          {:prune, containers} ->
-            native_prune(conn, admission, containers, now() + options.stream)
-
-          {:network_list, networks} ->
-            network_list(conn, admission, networks, now() + options.stream)
-
-          {:network, network} ->
-            json(conn, admission, 200, Networks.response(network))
-
-          {:native, container} ->
-            native(conn, admission, container, now() + options.stream)
-
-          {:native_exec, container, exec_id} ->
-            native_exec(conn, admission, container, exec_id, now() + options.stream)
-
-          {:error, status, message} ->
-            refuse(conn, status, message)
+          :nested -> nested(conn, options, request, admission, deadline)
+          {:error, status, message} -> refuse(conn, status, message)
+          native -> serve_native(native, conn, admission, now() + options.stream)
         end
       else
         {:error, status, message} -> refuse(conn, status, message)
       end
     end
+
+    defp serve_native({:list, containers}, conn, admission, deadline),
+      do: native_list(conn, admission, containers, deadline)
+
+    defp serve_native({:prune, containers}, conn, admission, deadline),
+      do: native_prune(conn, admission, containers, deadline)
+
+    defp serve_native({:network_list, networks}, conn, admission, deadline),
+      do: network_list(conn, admission, networks, deadline)
+
+    defp serve_native({:network_prune, networks}, conn, admission, deadline),
+      do: network_prune(conn, admission, networks, deadline)
+
+    defp serve_native({:network_remove, network}, conn, admission, deadline),
+      do: reply(conn, admission, NetworkRemove.remove(admission.context, network, deadline))
+
+    defp serve_native({:network, network}, conn, admission, _deadline),
+      do: json(conn, admission, 200, Networks.response(network))
+
+    defp serve_native({:native, container}, conn, admission, deadline),
+      do: native(conn, admission, container, deadline)
+
+    defp serve_native({:native_exec, container, exec_id}, conn, admission, deadline),
+      do: native_exec(conn, admission, container, exec_id, deadline)
 
     defp refuse(conn, status, message),
       do: error(conn, status, message, Exchange.refusal_reason(status, message))
@@ -237,6 +251,21 @@ if Code.ensure_loaded?(Plug.Conn) do
       case prepare_body(conn, options.host, request, admission, deadline) do
         {:ok, conn, body, framing} ->
           relay(conn, admission, body, framing, now() + options.stream)
+
+        {:network_create, conn, bytes, :native} ->
+          reply(
+            conn,
+            admission,
+            NetworkCreate.create(
+              admission.context,
+              bytes,
+              admission.maximum,
+              now() + options.stream
+            )
+          )
+
+        {:network_create, conn, bytes, :nested} ->
+          nested_network_create(conn, admission, bytes, now() + options.stream)
 
         {:native_create, conn, body} ->
           query = URI.decode_query(conn.query_string)
@@ -257,6 +286,17 @@ if Code.ensure_loaded?(Plug.Conn) do
 
         {:error, status, message} ->
           refuse(conn, status, message)
+      end
+    end
+
+    defp nested_network_create(conn, admission, bytes, deadline) do
+      relay_request = fn ->
+        relay(conn, admission, bytes, {:length, byte_size(bytes)}, deadline)
+      end
+
+      case NetworkCreate.check_nested(admission.context, bytes, relay_request, deadline) do
+        {:error, _, _} = error -> reply(conn, admission, error)
+        conn -> conn
       end
     end
 
@@ -284,9 +324,33 @@ if Code.ensure_loaded?(Plug.Conn) do
            {:ok, 200, nested} when is_list(nested) <- engine(admission, "GET", target, deadline) do
         json(conn, admission, 200, nested ++ entries)
       else
+        {:ok, 200, _} -> error(conn, 502, "Invalid Docker network listing", :upstream_failed)
         {:ok, status, body} -> json(conn, admission, status, body)
         {:error, status, message} -> reply(conn, admission, {:error, status, message})
         {:error, :engine} -> error(conn, 502, "Docker engine connection failed", :upstream_failed)
+      end
+    end
+
+    defp network_prune(conn, admission, networks, deadline) do
+      target = append_query(admission.path, conn.query_string)
+
+      with {:ok, candidates} <- NetworkRemove.prune_candidates(networks, conn.query_string),
+           {:ok, 200, %{} = nested} <- engine(admission, "POST", target, deadline),
+           names when is_list(names) <- nested["NetworksDeleted"] || [] do
+        deleted = NetworkRemove.prune(admission.context, candidates, deadline)
+        json(conn, admission, 200, Map.put(nested, "NetworksDeleted", names ++ deleted))
+      else
+        {:ok, 200, _} ->
+          error(conn, 502, "Invalid Docker network prune response", :upstream_failed)
+
+        {:ok, status, body} ->
+          json(conn, admission, status, body)
+
+        {:error, status, message} ->
+          reply(conn, admission, {:error, status, message})
+
+        _ ->
+          error(conn, 502, "Docker engine connection failed", :upstream_failed)
       end
     end
 
@@ -616,6 +680,24 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
+    defp prepare_body(
+           conn,
+           host,
+           request,
+           %{route: %{"path" => "/networks/create"}} = admission,
+           deadline
+         ) do
+      if EngineSelection.selects?(host) or Networks.configured?(admission.context) do
+        with {:ok, bytes, conn} <- read_checked_body(conn) do
+          Exchange.request_bytes(current_exchange(), byte_size(bytes))
+          engine = EngineSelection.select(host, request, admission, bytes, deadline)
+          {:network_create, conn, bytes, engine}
+        end
+      else
+        unchecked_body(conn)
+      end
+    end
+
     defp prepare_body(conn, host, request, %{route: %{"path" => path}} = admission, deadline)
          when path in @guarded_paths do
       with {:ok, bytes, conn} <- read_checked_body(conn),
@@ -625,7 +707,9 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp prepare_body(conn, _, _, _, _) do
+    defp prepare_body(conn, _, _, _, _), do: unchecked_body(conn)
+
+    defp unchecked_body(conn) do
       case request_framing(conn) do
         {:error, _, _} = failure -> failure
         framing -> {:ok, conn, :stream, framing}

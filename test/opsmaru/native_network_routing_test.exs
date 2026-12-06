@@ -23,7 +23,7 @@ defmodule Opsmaru.Containers.Native.NetworkRoutingTest do
     def get_project(client, project, _deadline) do
       %{observer: observer, config: config} = client.context.private_state
       send(observer, {:incus_project, client.connection.project, project})
-      {:ok, %{"config" => config}}
+      {:ok, %{"config" => config, "description" => "workload"}, "fixture-etag"}
     end
 
     def list_networks(client, _deadline) do
@@ -113,6 +113,33 @@ defmodule Opsmaru.Containers.Native.NetworkRoutingTest do
 
     assert_received {:incus_project, "default", "native"}
     assert_received {:incus_networks, "default"}
+  end
+
+  test "a malformed nested list fails as an upstream error", %{context: context, engine: engine} do
+    request = request(context, "/networks")
+    serve(engine, 200, %{"invalid" => true})
+    assert {502, %{"message" => "Invalid Docker network listing"}} = await(request)
+  end
+
+  test "an exact nested network ID beats an equal native network name", %{
+    context: context,
+    engine: engine
+  } do
+    registry = context.target.native.network_registry
+    state = registry.client.context.private_state
+    state = %{state | networks: [bridge(@owned, "native", @foreign)]}
+    registry = put_in(registry.client.context.private_state, state)
+    native = %{context.target.native | network_registry: registry}
+    context = context(context, native)
+
+    request = request(context, "/networks/" <> @foreign)
+    serve(engine, 200, %{"Id" => @foreign, "Name" => "nested"})
+    serve(engine, 200, %{"Id" => @foreign, "Name" => "nested"})
+    assert {200, %{"Id" => @foreign}} = await(request)
+
+    request = request(context, "/networks/" <> @foreign)
+    serve(engine, 404, %{"message" => "network not found"})
+    assert {200, %{"Id" => @owned}} = await(request)
   end
 
   test "the trailing-slash list route retains nested and native entries", %{
@@ -239,6 +266,7 @@ defmodule Opsmaru.Containers.Native.NetworkRoutingTest do
       "config" =>
         %{
           "role" => "network",
+          "phase" => "ready",
           "owner" => owner,
           "id" => id,
           "name" => name,
