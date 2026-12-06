@@ -2,6 +2,8 @@
 
 ## Context
 
+**Planning status.** The Alpine probe established that Incus refuses a project-owned Linux bridge. The exOS LTS follow-up verified host-owned managed bridges, project attachment allowlists, an IPv4 ACL with explicit same-subnet rules, and live address activation by a mapped-root OCI fixture. Decision 2 adopts that network model. The production shim activation gate and the remaining [qualification tasks](tasks.md#2-qualification-spike) stay open. The [spike evidence](../../../docs/native-compose-spike.md) records the controls and limits.
+
 See [proposal.md](proposal.md) and the change this builds on, [add-native-oci-engine](../add-native-oci-engine/design.md) (called "the native change" below; its decisions are cited as N1 to N15). The native change runs a container as an Incus OCI application container with the library's init shim as its entrypoint. It routes container-scoped requests per container, and leaves networks, volumes and events on the nested engine. Its non-goals included Compose, because Compose needs those.
 
 ```
@@ -10,12 +12,13 @@ docker compose (pinned 5.8.0)
    ▼
 opsmaru_containers ── select_engine/2 at network, volume and container create
    ├─ nested objects ──► dockerd in the engine instance (images and builds always)
-   └─ native objects ──► native project (via opsmaru_incus)
-        ├─ Docker network  ─► Incus managed bridge   ocn-<10 hex>
-        ├─ Docker volume   ─► Incus custom volume    ocv-<12 hex>
-        └─ Docker container ─► OCI instance           oc-<12 hex>
-             /.opsmaru/init: process, mounts, DNS on 127.0.0.11,
-                             health checks, restarts, attach socket
+   └─ native objects ──► Incus via opsmaru_incus
+        ├─ default network project ─► owned managed bridge and ACL
+        └─ restricted workload project
+             ├─ Docker volume ─► Incus custom volume    ocv-<12 hex>
+             └─ Docker container ─► OCI instance         oc-<12 hex>
+                  /.opsmaru/init: process, mounts, DNS on 127.0.0.11,
+                                  health checks, restarts, attach socket
 ```
 
 ### What Compose needs
@@ -42,13 +45,13 @@ These need a real-Incus check, which task 2 does:
 **Goals:**
 
 - The reference Compose projects (task 1) behave the same on nested and native under the pinned Compose: `up` with and without `-d` and `--wait`, `ps`, `logs -f`, `exec`, `run`, `restart`, `stop`, `port`, `down` and `down -v`, with service names resolving, health-gated start order, restart policies and published ports.
-- Networks, volumes and containers of a native Compose project are ordinary Incus networks, custom volumes and instances in the native project.
+- Native Compose networks use managed Linux bridges and Incus ACLs in the appliance registry, with support qualified per address family. Containers and custom volumes belong to the restricted workload project.
 - A host chooses the engine per network, volume and container, and can keep one Compose project in one engine.
 - Never silently different: what native cannot honour is refused and named.
 
 **Non-Goals:**
 
-- Network drivers other than `bridge`; `host`, `container:<id>` network modes; swarm.
+- Additional network drivers, swarm and the `host` and `container:<id>` network modes.
 - Volume drivers and driver options; volume subpaths; volumes shared between engines.
 - Native `docker cp`, `top`, `stats` and `update`.
 - Historical native events.
@@ -71,28 +74,29 @@ Names are unique across engines for networks and volumes, as N11 makes them for 
 - **Rejected: following the container.** A network has no container when it is created.
 - **Rejected: nested containers on native networks.** A container inside the engine instance cannot join an Incus bridge in another project.
 
-### 2. A Docker network is an Incus managed bridge
+### 2. An exOS Docker network is an Incus-managed Linux bridge
 
-`POST /networks/create` routed to native creates a managed `bridge` network in the native project. The project must have `features.networks=true`, which `Native.Target.new/3` checks.
+A native network uses one ordinary Incus `bridge` in the appliance's `default` network project. The workload project uses `features.networks=false`, `restricted=true`, `restricted.devices.nic=managed` and an explicit `restricted.networks.access` allowlist. The workload project owns its instances, images, profiles and volumes. This works with the exOS LTS Linux bridge backend and requires no OVN. Keep the existing primary inherited bridge available through the host's existing policy.
 
-- **Identity:** a 64-hex Docker ID from a CSPRNG. The Incus name is `ocn-` plus the first 10 hex characters, within Linux's 15-character interface name limit. Keys: `user.opsmaru.containers.role=network`, `.id`, `.name`, `.created`, `.labels`, `.options`, `.ipam` and `.internal`. Only networks with the role key are native networks.
-- **Driver:** empty or `bridge`. Others are refused. `Attachable` and `Ingress` are accepted for `false`; `Scope` must be empty or `local`; `ConfigFrom` and `ConfigOnly` are refused when set; Compose sends `null` and `false`, and `IPAM: null` and `Options: null`, which are accepted.
-- **IPAM:** driver `default` only. Without a config, `ipv4.address=auto` and Incus chooses the subnet; the chosen subnet and gateway are recorded in `.ipam` so inspect shows them. A config's `Subnet` and `Gateway` become `ipv4.address=<gateway>/<prefix>` (the first host address when no gateway is given), and `IPRange` becomes `ipv4.dhcp.ranges`. IPv6 follows the same rules when `EnableIPv6` is set, otherwise `ipv6.address=none`. `AuxiliaryAddresses` are recorded and excluded from allocation.
-- **Internal:** `ipv4.nat=false`, `ipv6.nat=false`, and an egress ACL that allows only the bridge's own subnets, so the network has no outside connectivity.
-- **Options:** `com.docker.network.driver.mtu` becomes `bridge.mtu`, and `com.docker.network.bridge.name` is refused. Every other `com.docker.network.*` option is refused, and other options are recorded and ignored, as dockerd's bridge driver ignores unknown ones.
-- **Default network:** `bridge` and the native change's default network stay the nested engine's names. A native container with `NetworkMode` `default` or `bridge` still joins the native project's default network (N12) and gets no service DNS, as on Docker's default bridge.
-- **Remove:** a network with any NIC device of a native instance is refused with dockerd's `error while removing network: network … has active endpoints` (403). Otherwise the Incus network is deleted. Prune removes native networks with no instances, applying `label` and `until`.
-- **Listing and inspect** merge both engines, nested first, with the filters `driver`, `id`, `label`, `name`, `scope` and `type`. Inspect of a native network lists its containers with their endpoint IDs, MAC and addresses.
+- **Registry authority:** The host opts in by supplying trusted `opsmaru_incus` access to the default network registry on the same backend as the configured restricted workload project. It establishes that project's identity and prerequisites. An existing target without registry access keeps its single-container behavior. Native network create on such a target returns a Docker-shaped unavailable error.
+- **Identity and ownership:** The Docker ID is 64 random hex characters. The Incus name is `ocn-` plus the first 10 hex characters, within Linux's interface name limit. Bridge metadata stores the role, Docker ID, name, labels, options, IPAM, internal flag, creation time, and owning workload project under `user.opsmaru.containers.*`. An associated ACL carries the same owner and Docker network ID. Match registry, owner and resource identity on every lookup, mutation and event. A prefix or label alone confers no ownership.
+- **Driver and options:** Support `bridge` with `default` IPAM, and preserve the Compose defaults for absent or null fields. Require local scope. Refuse `Attachable`, `Ingress`, `ConfigFrom` and `ConfigOnly` when enabled. `com.docker.network.driver.mtu` becomes `bridge.mtu`. Refuse arbitrary bridge names and other unsupported `com.docker.network.*` options. Record and ignore unknown options outside that namespace as dockerd does.
+- **IPAM:** Without a request, Incus chooses the IPv4 subnet using `ipv4.address=auto`. Otherwise use the requested IPv4 subnet and gateway, or the first host address if the gateway is omitted. When `EnableIPv6` is set, apply the same family-specific configuration to `ipv6.address` and IPv6 IPAM. Otherwise set `ipv6.address=none`. Record selected subnets and gateways for inspect. Map `IPRange` to the corresponding DHCP ranges and reserve `AuxiliaryAddresses` during allocation.
+- **Internal ACL:** Leave routing on for each enabled family and disable its NAT. Before granting project access, attach a managed bridge ACL with default reject in both directions. Allow ingress from and egress to the bridge's own subnet for each enabled family. Preserve same-bridge traffic and Incus baseline services, such as bridge-local DNS and DHCP, while denying new directly routed traffic to and from other subnets. On exOS LTS, an empty default-reject ACL also rejected same-bridge IPv4 TCP. The [measured IPv4 controls](../../../docs/native-compose-spike.md#ipv4-acl-and-running-oci-nic-activation) used a second disposable subnet as the egress destination. Qualify external egress, source-address filtering and ordinary bridge isolation before enabling native Compose for the relevant backend and address family.
+- **IPv6 enablement:** Retain native IPv6 IPAM and endpoints in the design. The current exOS ACL and shim gates cover IPv4. Keep dual-stack projects on the nested engine until IPv6 address assignment, live activation, same-bridge traffic, DNS, neighbor discovery and routed ACL behavior are verified on the intended backend. If the host explicitly selects native on an unqualified backend, return Docker-shaped unavailability before mutation so the project stays in one engine.
+- **Registry lifecycle:** Set up an owned bridge, its policy and its exact allowlist entry before returning the Docker network. Serialize changes affecting the same registry and workload project. Merge allowlist changes with its current value under Incus's concurrency preconditions so unrelated entries survive. On partial or uncertain success, observe current objects, policy, attachment and ownership before retry or cleanup. Removing or pruning an unused network removes only its allowlist entry and owned bridge and ACL. Check all attached endpoints before deleting any resource and return dockerd's active-endpoints error when in use. Preserve any artifact whose owner or references cannot be confirmed. Reconcile partial creates and removals from Incus metadata without a separate database.
+- **Default network, listing and inspect:** The built-in Docker names stay with the nested engine. A native container using default or bridge mode still joins the existing inherited default network without user-network DNS. Merged network listing, resolution and event collection filter the registry by owner. Native inspect reports the configured endpoints and applies the existing Docker filters.
 
 ### 3. Endpoints and static addresses
 
-Each network a native container joins is a `nic` device named `eth<n>` with `network=<incus-name>` and a static `ipv4.address` (and `ipv6.address` when enabled). The library chooses the address at create or connect: `IPAMConfig.IPv4Address` when given and inside the subnet, otherwise the lowest free address in the range, excluding the gateway, auxiliary addresses, current leases and the static addresses of every instance on the network. Addresses are kept for the life of the endpoint.
+Record each endpoint as an Incus NIC named `eth<n>` with `network=<incus-name>` and the assigned static IPv4 and, when enabled, IPv6 addresses. Keep each address until disconnect or removal. Choose a valid requested address or the lowest free address in each configured range, excluding its gateway, auxiliary addresses, current leases and reserved static addresses. Capture each prefix from the actual managed bridge. Record the Docker endpoint ID, aliases and supported driver options on the instance. Map a requested MAC to Incus `hwaddr`. Links remain refused.
 
-- **Why static:** service DNS records (decision 4) and `nat` proxies (decision 8) need an address that does not change when a container restarts. Docker changes it; Compose does not rely on that.
-- Docker's endpoint ID (64 hex), aliases, `DriverOpts` and `Links` are recorded in `user.opsmaru.containers.endpoint.<network-id>`. `MacAddress` becomes the device's `hwaddr`. `Links` are refused.
-- `POST /networks/{id}/connect` on a native container adds the device (live on a running instance), then pushes DNS records (decision 4). Disconnect removes both. `Force` on disconnect is accepted. Connecting a paused container gets dockerd's error.
-- On a native create with more than one endpoint, the network named in `HostConfig.NetworkMode` is `eth0` and the others follow in `EndpointsConfig` order, which is recorded, so inspect returns the same order. Compose puts every network in the create body and never connects (task 1.2); connect serves `docker network connect`.
-- **Allocation lock:** the host serializes creates, but not connects, so the library serializes each choice with its claim itself. It holds a `:global` lock per target and Incus network, as image handoffs are locked (N2), from reading the network's leases and static addresses until the NIC device is written by the instance create or the device add. A create with several endpoints takes its networks' locks in name order. A lock not acquired within the request's deadline answers 503. If Incus still refuses the device because another NIC on the network holds the address (a host on a node the lock does not reach), the library chooses again under the lock, at most three times, and then answers 503. Task 2.3 confirms that Incus refuses a duplicate static address on a managed bridge.
+The network selected in `HostConfig.NetworkMode` is `eth0`; the other endpoints follow the recorded `EndpointsConfig` order. Compose sends these endpoints at create and does not connect them individually. Incus provisions pre-start devices. A connect to a running instance reserves the address and attaches a secondary NIC. It completes only after successful live activation, then publishes endpoint metadata and updates DNS. Disconnect removes the device, address and connected route. A paused container keeps dockerd's connect error.
+
+- **Live activation, IPv4 slice:** After the host confirms the device and assigned address in Incus state, an Incus exec of the pinned `/.opsmaru/init` submits the activation request to the existing mode-0600 socket owned by root inside the guest namespace. Appliance authorization belongs to the host's Incus control path. The Unix socket's guest-root permissions do not distinguish another process running as the same guest UID. The already-running foreground shim validates the exact secondary interface name (`eth1` or higher), its presence and a single assigned IPv4 address with a non-default prefix. It rejects a primary interface, malformed values, or a conflicting configured address before changing the interface. It uses its existing namespace authority to bring up that link and set its address and connected route. The request carries no gateway or route input. Other interfaces, routes, identities and privileges stay untouched. An exact already-applied request succeeds without replacing unrelated state. A denied request from an ordinary non-root workload makes no change. IPv6 live activation has its own acceptance gate and must preserve the same endpoint, routing and authority boundaries.
+- **Failure handling:** The caller reconciles a partial or uncertain attachment or activation from the device and interface state before retry or removal. It reports a failed activation as an unsuccessful connect, with no successful endpoint record, DNS publication or connect event. It removes its own unused device on a definite failed activation when it can verify identity. Existing shim versions without this mode remain usable but refuse live connect before adding a NIC.
+- **Allocation lock:** Serialize each choice with its claim per registry and network, from reading leases and static addresses until the device is written. A create with several endpoints takes locks in name order. If the deadline expires, answer 503. If Incus rejects a duplicate address for an automatic allocation, choose again under the lock within the request deadline and a three-attempt limit. A requested address stays fixed and a conflicting request fails.
+- **Qualification gate:** The mapped-root fixture demonstrated the system calls with `CAP_NET_ADMIN`. Use the packaged production shim, its existing socket and an ordinary non-root workload for tasks 2.3a and 2.3b. A secondary NIC must start down without an address, become usable both ways over source-bound IPv4 TCP, and be removed without restarting the shim or workload. Record their exact PIDs and the primary address and default route before and after. Confirm no authority is added and record the verified binary digest. Gate any later Docker route exposure on the required authorization of workload root, whose same-UID access is outside this fixture result.
 
 ### 4. Service DNS: the shim answers on 127.0.0.11
 
@@ -224,7 +228,7 @@ Container `resize` and attach with stdin move from refused to translated in the 
 | `instance-started` | container `start`, and network `connect` for each endpoint the first time |
 | `instance-stopped` and `instance-shutdown`, with the run record | container `die` with `exitCode`, then `stop` when a Docker stop caused it |
 | `instance-paused`, `instance-resumed` | `pause`, `unpause` |
-| `instance-updated`, diffed against the stream's cache of the instance | `rename`, network `connect` and `disconnect` |
+| `instance-updated`, correlated with the stream's cache and reconciled endpoint state | `rename`, network `connect` and `disconnect` |
 | `instance-exec` for the shim's modes | `exec_create`, `exec_start`, and `exec_die` from the exec record; `kill` from `init kill` |
 | `network-created`, `network-deleted` with the role key | network `create`, `destroy` |
 | `storage-volume-created`, `storage-volume-deleted` with the role key | volume `create`, `destroy`; `mount` and `unmount` at start and stop |
@@ -233,7 +237,7 @@ Container `resize` and attach with stdin move from refused to translated in the 
 Filters `type`, `container`, `event`, `label`, `network`, `volume` and `image` apply to both. Any other filter is refused with a Docker-shaped 400 while native objects exist. Events from the two sources are written in the order they arrive.
 
 - **Replay window:** Compose subscribes after its first start, with `since` set to when `up` began, so it needs the events in between (task 1.2). Incus keeps no history, so the events must be collected before anyone subscribes:
-  - **Collector:** one process per target, registered under `:global` by target as attached exec is (N9), subscribed to the native project's Incus events. It translates them with the table above and keeps those of the last 60 seconds.
+  - **Collector:** one process per target, registered under `:global` by target as attached exec is (N9), subscribed to the workload project's Incus events and, when enabled, the network registry's events filtered to the target's owned bridges. Capture ownership before a bridge delete, as its metadata may already be gone when the event arrives. The collector translates owned events with the table above and retains the last 60 seconds.
   - **Start:** a native container create or start, or a native network or volume create, ensures the collector is running and subscribed before it calls Incus, so that request's own events are kept. `GET /events` ensures it too.
   - **Lifetime:** the collector is not linked to the request that started it. It stops after 60 seconds with no running native instance and no open event stream; the next request of the list above starts a new one.
   - **Replay:** an event stream reads the collector's window, then follows it. A `since` inside the window replays the kept native events, merged with nested history by time. Native and nested times both come from the Incus host's clock.
@@ -242,7 +246,7 @@ Filters `type`, `container`, `event`, `label`, `network`, `volume` and `image` a
 
 ### 13. Shim spec version 2
 
-`spec.json` gains `files`, `mounts`, `dns`, `healthcheck`, `restart`, `tty` and `open_stdin`, and becomes version 2. `run.json` gains `restarting`, `restart_count` and `attach_timeout`, and the shim adds `exits.log` (decision 10) and reads `start.json` (decision 11). The shim refuses a spec version it does not know. The library writes version 2 for new containers and keeps reading version 1 run records, so containers created by the native change keep working with their own shim (N4: a container keeps its shim for life). The README's digests and `check:init` cover the new build.
+`spec.json` gains `files`, `mounts`, `dns`, `healthcheck`, `restart`, `tty` and `open_stdin`, and becomes version 2. `run.json` gains `restarting`, `restart_count` and `attach_timeout`, and the shim adds `exits.log` (decision 10), reads `start.json` (decision 11), and accepts the bounded secondary NIC control request (decision 3). The shim refuses a spec version it does not know. The library writes version 2 for new containers and keeps reading version 1 run records, so containers created by the native change keep working with their own shim (N4: a container keeps its shim for life). The README's digests and `check:init` cover the new build.
 
 ### 14. Translation table
 
@@ -271,7 +275,7 @@ The network routes, the volume routes and `GET /events` gain the `native` field 
 Evidence follows N15:
 
 - **Fixture:** translation against the scripted Incus backend, and shim unit tests for DNS answers, mounts, health checks and restarts.
-- **Real Incus:** the workflows against isolated Incus 7.0.1 with `instance_oci`.
+- **Real Incus:** the workflows against explicitly isolated exOS LTS with `instance_oci`, documenting the exact Incus release and backend and address families. Qualify another appliance channel before advertising parity there.
 - **Differential:** the reference Compose projects (task 1) run with the pinned Compose against a nested-only and a native-only host listener, comparing exit codes, `compose ps` and `port` output, service output, DNS answers from inside the services, health and restart timelines, and `down -v` cleanup, normalising IDs, addresses, generated subnets and the recorded differences.
 - **Consumer:** Macus acceptance.
 
@@ -297,3 +301,5 @@ Evidence follows N15:
 - **2026-12-05:** Zack chose to include main-process stdin and TTY (decision 11).
 - **2026-12-05, review:** address and ephemeral port choices are locked with their claims (decisions 3 and 8), and concurrent connects and starts are tested.
 - **2026-12-05, task 1.2:** corrected from the [Compose trace](../../../docs/native-compose-trace.md): no network connect (decision 3's `eth0`), Compose's network create defaults (decision 2), and a 60-second native event replay window (decision 12).
+
+- **2026-12-06, exOS follow-up:** adopted host-owned bridges and Incus IPv4 ACLs with restricted workload-project attachment and defined the production shim activation gate.
