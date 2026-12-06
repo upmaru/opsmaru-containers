@@ -36,7 +36,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       Routing
     }
 
-    alias Opsmaru.Containers.Native.{Exec, Lifecycle, Listing, Logs, Wait}
+    alias Opsmaru.Containers.Native.{Exec, Lifecycle, Listing, Logs, Networks, Wait}
     alias Opsmaru.Containers.Transport
     alias Opsmaru.Containers.Transport.Stream
 
@@ -210,6 +210,12 @@ if Code.ensure_loaded?(Plug.Conn) do
           {:prune, containers} ->
             native_prune(conn, admission, containers, now() + options.stream)
 
+          {:network_list, networks} ->
+            network_list(conn, admission, networks, now() + options.stream)
+
+          {:network, network} ->
+            json(conn, admission, 200, Networks.response(network))
+
           {:native, container} ->
             native(conn, admission, container, now() + options.stream)
 
@@ -267,6 +273,19 @@ if Code.ensure_loaded?(Plug.Conn) do
       else
         {:ok, status, body} -> json(conn, admission, status, body)
         {:error, status, message} -> refuse(conn, status, message)
+        {:error, :engine} -> error(conn, 502, "Docker engine connection failed", :upstream_failed)
+      end
+    end
+
+    defp network_list(conn, admission, networks, deadline) do
+      target = append_query(admission.path, conn.query_string)
+
+      with {:ok, entries} <- Networks.entries(networks, conn.query_string),
+           {:ok, 200, nested} when is_list(nested) <- engine(admission, "GET", target, deadline) do
+        json(conn, admission, 200, nested ++ entries)
+      else
+        {:ok, status, body} -> json(conn, admission, status, body)
+        {:error, status, message} -> reply(conn, admission, {:error, status, message})
         {:error, :engine} -> error(conn, 502, "Docker engine connection failed", :upstream_failed)
       end
     end

@@ -5,12 +5,14 @@ defmodule Opsmaru.Containers.Docker.Routing do
   # as before, with no Incus call.
 
   alias Opsmaru.Containers.Docker.Route
-  alias Opsmaru.Containers.Native.{Names, Resolver}
+  alias Opsmaru.Containers.Native.{Names, Networks, Resolver}
 
   @type t ::
           :nested
           | {:list, [map()]}
           | {:prune, [map()]}
+          | {:network_list, [map()]}
+          | {:network, map()}
           | {:native, Opsmaru.Containers.Native.Container.t()}
           | {:native_exec, Opsmaru.Containers.Native.Container.t(), String.t()}
           | {:error, pos_integer(), String.t()}
@@ -18,6 +20,22 @@ defmodule Opsmaru.Containers.Docker.Routing do
   @spec route(map(), String.t(), integer()) :: t()
   def route(%{context: %{target: %{native: nil}}}, _, _), do: :nested
   def route(%{route: route}, _, _) when not is_map_key(route, "native"), do: :nested
+
+  def route(%{route: %{"path" => "/networks" <> _} = route} = admission, _, deadline) do
+    with {:ok, networks} <- Networks.list(admission.context, deadline) do
+      case {route["path"], networks} do
+        {_, []} ->
+          :nested
+
+        {path, networks} when path in ["/networks", "/networks/"] ->
+          {:network_list, networks}
+
+        {_, networks} ->
+          reference = Route.reference(route, admission.decoded_path)
+          Networks.resolve(networks, admission.context, reference, admission.maximum, deadline)
+      end
+    end
+  end
 
   def route(%{route: %{"path" => path}} = admission, raw_query, deadline) do
     with {:ok, containers} <- Resolver.containers(admission.context, deadline) do

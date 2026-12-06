@@ -79,7 +79,7 @@ defmodule Mix.Tasks.Docker.Reference do
 
   defp validate_route!(%{"class" => "nested"} = route) do
     if Map.get(route, "takeover") not in [nil | @takeovers] or
-         not valid_native?(container_scoped?(route), Map.get(route, "native")),
+         not valid_native?(native_scoped?(route), Map.get(route, "native")),
        do: invalid_route!(route)
   end
 
@@ -90,9 +90,11 @@ defmodule Mix.Tasks.Docker.Reference do
 
   defp validate_route!(route), do: invalid_route!(route)
 
-  # Container and exec routes record whether native containers are served.
-  defp container_scoped?(%{"path" => path}),
-    do: String.starts_with?(path, "/containers") or String.starts_with?(path, "/exec/")
+  # Routes with native handlers record their native classification separately.
+  defp native_scoped?(%{"path" => path}),
+    do:
+      String.starts_with?(path, "/containers") or String.starts_with?(path, "/exec/") or
+        path in ["/networks", "/networks/", "/networks/{id:.+}"]
 
   defp valid_native?(false, native), do: native == nil
   defp valid_native?(true, %{"class" => "translated"} = native), do: map_size(native) == 1

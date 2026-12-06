@@ -14,6 +14,7 @@ defmodule Opsmaru.Containers.Native.Target do
   Docker's `local` driver default.
   """
 
+  alias Opsmaru.Containers.Native.NetworkRegistry
   alias Opsmaru.Incus
   alias Opsmaru.Incus.{Connection, Context}
 
@@ -49,7 +50,13 @@ defmodule Opsmaru.Containers.Native.Target do
 
   @enforce_keys [:client, :init]
   # `backend` is the module making Incus calls. Tests replace it.
-  defstruct [:client, :init, log: @default_log, backend: Opsmaru.Containers.Native.Incus]
+  defstruct [
+    :client,
+    :init,
+    :network_registry,
+    log: @default_log,
+    backend: Opsmaru.Containers.Native.Incus
+  ]
 
   @type architecture :: String.t()
   @type shim :: %{path: Path.t(), sha256: String.t()}
@@ -58,6 +65,7 @@ defmodule Opsmaru.Containers.Native.Target do
           client: Incus.t(),
           init: %{architecture() => shim()},
           log: log(),
+          network_registry: NetworkRegistry.t() | nil,
           backend: module()
         }
 
@@ -72,6 +80,9 @@ defmodule Opsmaru.Containers.Native.Target do
     * `:log` - the default log rotation, `%{max_size: bytes, max_files: count}`.
       Either key may be left out to keep its default (20 MiB and 5 files).
       `max_size` must be at least 4,096 bytes and `max_files` 1 to 10,000.
+    * `:network_registry` - optional trusted Incus client for the same
+      backend's `default` project. Supply it only for a restricted workload
+      project whose native network access the host has explicitly enabled.
   """
   @spec new(Incus.t(), %{architecture() => Path.t()}, keyword()) ::
           {:ok, t()} | {:error, term()}
@@ -98,8 +109,9 @@ defmodule Opsmaru.Containers.Native.Target do
   def build(%Incus{} = client, init, digests, options)
       when is_map(init) and map_size(init) > 0 and is_list(options) do
     with {:ok, log} <- log_option(Keyword.get(options, :log, %{})),
+         {:ok, registry} <- NetworkRegistry.new(Keyword.get(options, :network_registry), client),
          {:ok, verified} <- verify_all(init, digests) do
-      {:ok, %__MODULE__{client: client, init: verified, log: log}}
+      {:ok, %__MODULE__{client: client, init: verified, log: log, network_registry: registry}}
     end
   end
 
@@ -168,12 +180,14 @@ defmodule Opsmaru.Containers.Native.Target do
   # read in full, and hashed, when they are pushed into a container.
   def valid?(
         %__MODULE__{
-          client: %Incus{
-            connection: %Connection{owner: owner, project: project},
-            context: %Context{owner: owner, identity: identity}
-          },
+          client:
+            %Incus{
+              connection: %Connection{owner: owner, project: project},
+              context: %Context{owner: owner, identity: identity}
+            } = workload,
           init: init,
           log: log,
+          network_registry: registry,
           backend: backend
         },
         %Incus{
@@ -183,7 +197,7 @@ defmodule Opsmaru.Containers.Native.Target do
       )
       when is_map(init) and map_size(init) > 0 and is_atom(backend) and not is_nil(backend) do
     is_binary(project) and project != "" and project != nested_project and log?(log) and
-      Enum.all?(init, &verified?/1)
+      Enum.all?(init, &verified?/1) and NetworkRegistry.valid?(registry, workload)
   end
 
   def valid?(_, _), do: false
