@@ -42,4 +42,5 @@ run = [
   "openspec validate --all --strict --no-interactive",
   "sh scripts/check_bridge.sh",
   "sh scripts/check_init.sh",
+  "go -C test/acceptance/native_compose_dns test ./...",
 ]

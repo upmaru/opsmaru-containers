@@ -81,6 +81,33 @@ The Linux Go tests also passed inside this unprivileged OCI. They exercised real
 
 This qualifies the production shim’s static IPv4 activation and hot-remove on the measured LTS appliance. The remaining network gate covers registry integration, isolation policy, dynamic addressing and future Docker route authorization against a same-UID workload.
 
+## exOS LTS service DNS
+
+Task 2.1 passed on 2026-12-07 on a fresh Apple Silicon Macus VM booting
+the published `exos-26.05-lts-2` image (Incus 7.0.2, Linux 6.18.65,
+ZFS 2.4.4-1). The run used the isolated `macus-docker-spike` project,
+with an unprivileged OCI subject and peer attached to the inherited bridge.
+
+- **Probe.** The Go 1.25.14 Linux arm64 responder from `b6e42df` had SHA-256
+  `7634c3899a4346005c71c0ad6959119da2bc232d81b78486f8ac7f319bc0ed80`.
+  The mapped-root entrypoint bind-mounted the generated `/etc/resolv.conf`.
+  The inode and mount table matched the generated file, and socket inspection
+  confirmed both UDP and TCP on `127.0.0.11:53`.
+- **Resolvers.** Alpine musl userland and Debian 13.8 glibc `getent` resolved
+  the injected service name through the generated resolver settings. Go
+  1.25.14 resolved A, AAAA and PTR records and reached the bridge's dnsmasq
+  for the Incus peer on UDP and TCP. The AAAA check exercised DNS record
+  handling over the IPv4 listener. Dual-stack workload networking stays
+  under task 9.5.
+- **Update and cleanup.** An atomic replacement changed the service answer
+  and removed a test alias. Fresh lookups saw the update with the same OCI
+  and responder PIDs. The fixture removed its instances, image and project,
+  and verified the inherited bridge configuration was unchanged.
+
+This gate establishes resolver behavior on one inherited bridge. Project
+network isolation, alias scoping across multiple managed networks, and
+production shim integration remain separate tasks.
+
 ## Network options considered
 
 1. **Host-owned Incus bridges with isolated workload projects.** The revised design uses a trusted appliance control plane to provision each Compose network as an ordinary Linux bridge in Incus's `default` network project and grant its isolated workload project access to that bridge. The workload project still owns its instances, images and volumes. Both appliance versions provide `restricted.networks.access` for restricted projects that inherit networks with `features.networks=false`. Starting with one bridge per Compose network preserves the proposed separate L2 segments and the native bridge's IPAM and DNS features without requiring OVN. The live exOS probes verified host-scoped create/delete, project allowlists, scoped ACL behavior and the production shim’s static IPv4 hot-add. Dynamic addressing and the final isolation policy still need qualification. The trusted control plane needs an explicit resource ownership rule and must reject access to unrelated bridges. [Incus 7.0.2 project access](https://github.com/lxc/incus/blob/v7.0.2/internal/server/project/project.go#L247-L274), [Incus 7.7.0 project access](https://github.com/lxc/incus/blob/v7.7.0/internal/server/project/project.go#L303-L331), [Incus bridge ACLs](https://linuxcontainers.org/incus/docs/main/howto/network_acls/#differences-between-bridge-and-ovn-networks).
