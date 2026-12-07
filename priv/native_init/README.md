@@ -52,6 +52,10 @@ before the resolver or workload starts.
   has a `source` of `/.opsmaru/mnt/<decimal index>`, an absolute `target`,
   and optional `read_only` and `no_copy` booleans. The source must be a
   writable Incus staging mount. `read_only` applies to the guest target.
+  New owned native volumes carry `layout: "split"`. Init binds only the
+  volume's `data` directory and keeps the marker and private stage beside
+  it. Entries with no layout keep the original volume-root binding. An
+  unknown layout fails startup.
   An entry that copies requires `copy_owner` as `sha256:<64 lowercase
   hex digits>` derived from the resolved image identity and target.
 - A `tmpfs` entry has a `target`, optional `size` in bytes, and optional
@@ -62,6 +66,11 @@ before the resolver or workload starts.
   mounts.
 
 Init copies an unclaimed empty volume under a `.opsmaru-populated` flock.
+For split volumes, even an empty data directory exposes no shim metadata
+at the workload target. The same mounted filesystem retains the lock and
+marker across starts and shared attachments. The split layout comes from
+the owned Incus volume's metadata. The shim refuses unexpected entries in
+its storage root without moving or deleting them.
 Private staging preserves regular files, directories, symlinks, hard
 links and their metadata. An already populated volume keeps its existing
 files. The same image and target can retry interrupted private staging.
@@ -294,8 +303,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `418608d44e31d7ab3905df61c13b3951ecb1073e17a3328d4ff0de44790e137a` |
-| linux/arm64 | `98ecb1d2176e38ce1d6f6f039a5ccd6d523de7f5afecf0cef5c821261e80b8a6` |
+| linux/amd64 | `d5bd410c08edc778d14e7c5a57035d419c27035395b7902d24d5ab88cf6cc00a` |
+| linux/arm64 | `70c9c4f081a048a3898d794463a7fb9495a4076d3c69d46ce8b789f79bc50eec` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 

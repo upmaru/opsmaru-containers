@@ -36,7 +36,7 @@ func TestLinuxVolumeCopiesXattrsAndLinkTimestamps(t *testing.T) {
 	if err := restoreImageTimes(dir.file, "link", &syscall.Stat_t{Atim: stamp, Mtim: stamp}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := populateVolume(volume, image, mountSpec{owner: copyOwner("a")}); err != nil {
+	if _, err := populateVolume(volume, image, mountSpec{owner: copyOwner("a")}); err != nil {
 		t.Fatal(err)
 	}
 	var buffer [16]byte

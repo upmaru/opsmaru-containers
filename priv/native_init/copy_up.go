@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 const (
 	copyMarker      = ".opsmaru-populated"
+	volumeDataName  = "data"
 	copyStagePrefix = ".opsmaru-copy-"
 	copyLockTimeout = 30 * time.Second
 	copyStateLimit  = 1024
@@ -27,36 +29,113 @@ type copyState struct {
 	Stage string `json:"stage"`
 }
 
-func populateVolume(volume, source string, spec mountSpec) error {
+type copyVolume struct {
+	directory *copyDirectory
+	data      *copyDirectory
+	marker    *os.File
+}
+
+func populateVolume(volume, source string, spec mountSpec) (os.FileInfo, error) {
 	directory, err := openCopyDirectory(volume)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer directory.close()
 	marker, err := lockVolume(directory)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer marker.Close()
 
 	state, err := readCopyState(marker)
 	if err != nil {
-		return fmt.Errorf("read copy-up marker: %w", err)
-	}
-	if state.Phase == "done" {
-		return directory.checkEntry(copyMarker, marker, false)
+		return nil, fmt.Errorf("read copy-up marker: %w", err)
 	}
 	if state.Phase == "publishing" {
-		return errors.New("copy-up marker records interrupted publication; inspect the volume before starting it")
+		return nil, errors.New("copy-up marker records interrupted publication; inspect the volume before starting it")
 	}
 	if state.Phase == "staging" && (spec.noCopy || state.Owner != spec.owner) {
-		return errors.New("copy-up marker is owned by a different population; recover with the original image and target")
-	}
-	if spec.noCopy {
-		return directory.checkEntry(copyMarker, marker, false)
+		return nil, errors.New("copy-up marker is owned by a different population; recover with the original image and target")
 	}
 
-	empty, err := volumeContainsOnly(directory, copyMarker, state.Stage)
+	copy := copyVolume{directory: directory, data: directory, marker: marker}
+	if spec.splitData {
+		copy.data, err = openVolumeData(directory, marker, state)
+		if err != nil {
+			return nil, err
+		}
+		defer copy.data.close()
+	}
+	if err := copy.populate(source, spec, state); err != nil {
+		return nil, err
+	}
+	return copy.data.file.Stat()
+}
+
+func openVolumeData(directory *copyDirectory, marker *os.File, state copyState) (*copyDirectory, error) {
+	if err := directory.checkEntry(copyMarker, marker, false); err != nil {
+		return nil, err
+	}
+	if err := checkVolumeLayout(directory, state.Stage); err != nil {
+		return nil, err
+	}
+	if state.Phase == "" {
+		// Create and sync the data directory before any population state can
+		// claim it. An unclaimed directory may already exist after NoCopy.
+		err := directory.root.Mkdir(volumeDataName, 0o755)
+		if err == nil {
+			err = directory.file.Sync()
+		}
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	return directory.open(volumeDataName)
+}
+
+func checkVolumeLayout(directory *copyDirectory, stage string) error {
+	known, err := volumeContainsOnly(directory, copyMarker, stage, volumeDataName)
+	if err != nil {
+		return err
+	}
+	if !known {
+		return errors.New("split volume root contains unrecognized entries; inspect the volume before starting it")
+	}
+	return nil
+}
+
+func (volume copyVolume) validate() error {
+	if err := volume.directory.checkEntry(copyMarker, volume.marker, false); err != nil {
+		return err
+	}
+	if volume.data == volume.directory {
+		return nil
+	}
+	if err := volume.directory.checkEntry(volumeDataName, volume.data.file, true); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (volume copyVolume) empty(stage string) (bool, error) {
+	if err := volume.validate(); err != nil {
+		return false, err
+	}
+	if volume.data == volume.directory {
+		return volumeContainsOnly(volume.data, copyMarker, stage)
+	}
+	if err := checkVolumeLayout(volume.directory, stage); err != nil {
+		return false, err
+	}
+	return volumeContainsOnly(volume.data)
+}
+
+func (volume copyVolume) populate(source string, spec mountSpec, state copyState) error {
+	if state.Phase == "done" || spec.noCopy {
+		return volume.validate()
+	}
+
+	empty, err := volume.empty(state.Stage)
 	if err != nil {
 		return err
 	}
@@ -64,19 +143,19 @@ func populateVolume(volume, source string, spec mountSpec) error {
 		if state.Phase == "staging" {
 			return errors.New("copy-up marker records staging but the volume now contains other files")
 		}
-		return writeCopyState(directory, marker, copyState{Phase: "done"})
+		return writeCopyState(volume.directory, volume.marker, copyState{Phase: "done"})
 	}
 	recovering := state.Phase == "staging"
 	if !recovering {
 		var id [16]byte
 		rand.Read(id[:])
 		state = copyState{Phase: "staging", Owner: spec.owner, Stage: copyStagePrefix + hex.EncodeToString(id[:])}
-		if err := writeCopyState(directory, marker, state); err != nil {
+		if err := writeCopyState(volume.directory, volume.marker, state); err != nil {
 			return err
 		}
 	}
 
-	stage, err := prepareCopyStage(directory, marker, state.Stage, recovering)
+	stage, err := prepareCopyStage(volume.directory, volume.marker, state.Stage, recovering)
 	if err != nil {
 		return err
 	}
@@ -85,32 +164,34 @@ func populateVolume(volume, source string, spec mountSpec) error {
 	if err != nil {
 		return err
 	}
-	if _, err := stage.root.Lstat(copyMarker); err == nil {
-		return errors.New("image volume contains the reserved copy-up marker name")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	if !spec.splitData {
+		if _, err := stage.root.Lstat(copyMarker); err == nil {
+			return errors.New("image volume contains the reserved copy-up marker name")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
-	empty, err = volumeContainsOnly(directory, copyMarker, state.Stage)
+	empty, err = volume.empty(state.Stage)
 	if err != nil {
 		return err
 	}
 	if !empty {
 		return errors.New("volume contents changed during copy-up staging")
 	}
-	if err := directory.checkEntry(state.Stage, stage.file, true); err != nil {
+	if err := volume.directory.checkEntry(state.Stage, stage.file, true); err != nil {
 		return err
 	}
 
 	// After the durable publishing transition no retry may copy over any
-	// subset that reached the volume root, even if the requesting owner agrees.
+	// subset that reached the data directory, even if the requesting owner agrees.
 	state.Phase = "publishing"
-	if err := writeCopyState(directory, marker, state); err != nil {
+	if err := writeCopyState(volume.directory, volume.marker, state); err != nil {
 		return err
 	}
-	if err := publishImageContents(directory, marker, source, state.Stage, stage, info); err != nil {
+	if err := volume.publish(source, state.Stage, stage, info); err != nil {
 		return fmt.Errorf("publish volume contents: %w", err)
 	}
-	return writeCopyState(directory, marker, copyState{Phase: "done"})
+	return writeCopyState(volume.directory, volume.marker, copyState{Phase: "done"})
 }
 
 func lockVolume(volume *copyDirectory) (*os.File, error) {
@@ -207,18 +288,18 @@ func writeCopyState(volume *copyDirectory, marker *os.File, state copyState) err
 	return volume.file.Sync()
 }
 
-func volumeContainsOnly(volume *copyDirectory, marker, stage string) (bool, error) {
+func volumeContainsOnly(volume *copyDirectory, allowed ...string) (bool, error) {
 	dir, err := volume.root.Open(".")
 	if err != nil {
 		return false, err
 	}
 	defer dir.Close()
-	names, err := dir.Readdirnames(3)
+	names, err := dir.Readdirnames(len(allowed) + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}
 	for _, name := range names {
-		if name != marker && name != stage {
+		if !slices.Contains(allowed, name) {
 			return false, nil
 		}
 	}
@@ -294,22 +375,22 @@ func stageImageContents(source string, stage *copyDirectory) (os.FileInfo, error
 	return info, stage.file.Sync()
 }
 
-func publishImageContents(volume *copyDirectory, marker *os.File, source, name string, stage *copyDirectory, info os.FileInfo) error {
+func (volume copyVolume) publish(source, name string, stage *copyDirectory, info os.FileInfo) error {
 	children, err := stage.entries()
 	if err != nil {
 		return err
 	}
 	validate := func() error {
-		if err := volume.checkEntry(copyMarker, marker, false); err != nil {
+		if err := volume.validate(); err != nil {
 			return err
 		}
-		return volume.checkEntry(name, stage.file, true)
+		return volume.directory.checkEntry(name, stage.file, true)
 	}
 	for _, child := range children {
 		if err := validate(); err != nil {
 			return err
 		}
-		if err := renameIntoVolume(stage, volume, child.Name()); err != nil {
+		if err := renameIntoVolume(stage, volume.data, child.Name()); err != nil {
 			return err
 		}
 	}
@@ -319,18 +400,18 @@ func publishImageContents(volume *copyDirectory, marker *os.File, source, name s
 	if err := validate(); err != nil {
 		return err
 	}
-	if err := volume.root.Remove(name); err != nil {
+	if err := volume.directory.root.Remove(name); err != nil {
 		return err
 	}
-	if err := volume.checkEntry(copyMarker, marker, false); err != nil {
+	if err := volume.validate(); err != nil {
 		return err
 	}
 	if info != nil {
-		if err := copyImageMetadata(source, volume.file, info); err != nil {
+		if err := copyImageMetadata(source, volume.data.file, info); err != nil {
 			return err
 		}
 	}
-	return volume.file.Sync()
+	return volume.data.file.Sync()
 }
 
 type fileIdentity struct{ device, inode uint64 }

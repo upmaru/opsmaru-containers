@@ -10,10 +10,21 @@ defmodule Opsmaru.Containers.Native.Volume do
   @labels @prefix <> "labels"
   @anonymous @prefix <> "anonymous"
   @cleanup_owner @prefix <> "cleanup_owner"
+  @layout_key @prefix <> "volume_layout"
+  @split_layout "split"
   @container_id ~r/\A[0-9a-f]{64}\z/
 
   @enforce_keys [:name, :incus_name, :created, :labels, :anonymous]
-  defstruct [:name, :incus_name, :created, :labels, :anonymous, :cleanup_owner, used_by: []]
+  defstruct [
+    :name,
+    :incus_name,
+    :created,
+    :labels,
+    :anonymous,
+    :cleanup_owner,
+    :layout,
+    used_by: []
+  ]
 
   @type t :: %__MODULE__{
           name: String.t(),
@@ -22,6 +33,7 @@ defmodule Opsmaru.Containers.Native.Volume do
           labels: %{String.t() => String.t()},
           anonymous: boolean(),
           cleanup_owner: String.t() | nil,
+          layout: String.t() | nil,
           used_by: [String.t()]
         }
 
@@ -37,7 +49,8 @@ defmodule Opsmaru.Containers.Native.Volume do
          incus_name: key(name),
          created: DateTime.utc_now(:microsecond) |> DateTime.to_iso8601(),
          labels: labels,
-         anonymous: anonymous
+         anonymous: anonymous,
+         layout: @split_layout
        }}
     else
       {:error, :invalid_volume_identity}
@@ -49,16 +62,23 @@ defmodule Opsmaru.Containers.Native.Volume do
       "name" => volume.incus_name,
       "type" => "custom",
       "content_type" => "filesystem",
-      "config" => %{
-        "security.shifted" => "true",
-        @role => "volume",
-        @name => volume.name,
-        @created => volume.created,
-        @labels => Jason.encode!(volume.labels),
-        @anonymous => to_string(volume.anonymous)
-      }
+      "config" =>
+        %{
+          "security.shifted" => "true",
+          @role => "volume",
+          @name => volume.name,
+          @created => volume.created,
+          @labels => Jason.encode!(volume.labels),
+          @anonymous => to_string(volume.anonymous)
+        }
+        |> with_layout(volume)
     }
   end
+
+  defp with_layout(config, %__MODULE__{layout: @split_layout}),
+    do: Map.put(config, @layout_key, @split_layout)
+
+  defp with_layout(config, %__MODULE__{layout: nil}), do: config
 
   def observe(%{"config" => %{@role => "volume"}} = data, project) do
     with %{
@@ -77,6 +97,7 @@ defmodule Opsmaru.Containers.Native.Volume do
          } <- data,
          true <- incus_name?(incus_name) and name?(name),
          true <- flag in ["true", "false"],
+         {:ok, layout} <- layout(data["config"]),
          cleanup_owner = data["config"][@cleanup_owner],
          true <- is_nil(cleanup_owner) or (flag == "true" and container_id?(cleanup_owner)),
          true <- is_binary(created) and is_binary(labels),
@@ -92,6 +113,7 @@ defmodule Opsmaru.Containers.Native.Volume do
          labels: labels,
          anonymous: flag == "true",
          cleanup_owner: cleanup_owner,
+         layout: layout,
          used_by: used_by || []
        }}
     else
@@ -100,6 +122,14 @@ defmodule Opsmaru.Containers.Native.Volume do
   end
 
   def observe(_, _), do: :foreign
+
+  defp layout(config) do
+    case Map.fetch(config, @layout_key) do
+      {:ok, @split_layout} -> {:ok, @split_layout}
+      :error -> {:ok, nil}
+      _ -> {:error, :invalid_volume_layout}
+    end
+  end
 
   def same_identity?(%__MODULE__{} = expected, %__MODULE__{} = observed),
     do: %{expected | used_by: []} == %{observed | used_by: []}
@@ -131,12 +161,17 @@ defmodule Opsmaru.Containers.Native.Volume do
     %{
       "Name" => volume.name,
       "Driver" => "local",
-      "Mountpoint" => Path.join([pool, "custom", "#{project}_#{volume.incus_name}"]),
+      "Mountpoint" => mountpoint(volume, pool, project),
       "CreatedAt" => volume.created,
       "Labels" => volume.labels,
       "Options" => %{},
       "Scope" => "local"
     }
+  end
+
+  defp mountpoint(volume, pool, project) do
+    root = Path.join([pool, "custom", "#{project}_#{volume.incus_name}"])
+    if volume.layout == @split_layout, do: Path.join(root, "data"), else: root
   end
 
   def key(name) do

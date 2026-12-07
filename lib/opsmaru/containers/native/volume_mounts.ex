@@ -160,6 +160,8 @@ defmodule Opsmaru.Containers.Native.VolumeMounts do
         do: shim,
         else: Map.put(shim, "copy_owner", copy_owner(image_id, entry.target))
 
+    shim = if volume.layout, do: Map.put(shim, "layout", volume.layout), else: shim
+
     mount = %{
       "Type" => "volume",
       "Name" => volume.name,
