@@ -315,6 +315,7 @@ defmodule Opsmaru.Containers.Native.Volumes do
       {"dangling", [desired]} -> volume.used_by == [] == desired
       {"driver", values} -> "local" in values
       {"label", values} -> Networks.labels_match?(volume.labels, values)
+      # Docker 29.10.0's volume service negates MatchKVList, which matches all pairs.
       {"label!", values} -> not Networks.labels_match?(volume.labels, values)
       {"name", values} -> Enum.any?(values, &pattern?(volume.name, &1))
     end)

@@ -473,6 +473,31 @@ defmodule Opsmaru.Containers.Native.VolumeTest do
     no_more_requests(state)
   end
 
+  test "multiple excluded labels preserve only volumes matching the combined constraint", state do
+    {:ok, both} = Volume.prepare("both", %{"keep" => "true", "backup" => "true"})
+    {:ok, keep} = Volume.prepare("keep-only", %{"keep" => "true"})
+    {:ok, backup} = Volume.prepare("backup-only", %{"backup" => "true"})
+    {:ok, neither} = Volume.prepare("neither", %{})
+    removable = [keep, backup, neither]
+    report = %{"VolumesDeleted" => ["nested"], "SpaceReclaimed" => 9}
+    query = filters(%{"all" => ["true"], "label!" => ["keep=true", "backup=true"]})
+    task = docker(state, "POST", "/volumes/prune" <> query)
+
+    observe(state, 200, Enum.map([both | removable], &actual/1))
+    assert {"POST /volumes/prune?" <> _, ""} = nested_reply(state, 200, report)
+
+    for volume <- removable do
+      path = volume_path(volume)
+      assert {"GET", ^path, _, nil} = observe(state, 200, actual(volume))
+      assert {"DELETE", ^path, _, nil} = request(state.backend, 200, nil)
+    end
+
+    assert {200, %{"VolumesDeleted" => ["nested", "keep-only", "backup-only", "neither"]}} =
+             await(task)
+
+    no_more_requests(state)
+  end
+
   defp docker(state, method, path, body \\ "", host \\ SelectHost) do
     body = if is_map(body), do: Jason.encode!(body), else: body
     observer = self()
