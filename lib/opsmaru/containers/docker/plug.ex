@@ -37,6 +37,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     }
 
     alias Opsmaru.Containers.Native.{
+      Attach,
       Exec,
       Lifecycle,
       Listing,
@@ -492,6 +493,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     @native_routes %{
       "/containers/{name:.*}/start" => :start,
+      "/containers/{name:.*}/resize" => :resize,
       "/containers/{name:.*}/stop" => :stop,
       "/containers/{name:.*}/kill" => :kill,
       "/containers/{name:.*}/restart" => :restart,
@@ -660,6 +662,9 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp lifecycle(:start, context, container, _, admission, deadline),
       do: Lifecycle.start(context, container, deadline, admission.host)
+
+    defp lifecycle(:resize, context, container, query, _, deadline),
+      do: Attach.resize(context.target.native, container, query, deadline)
 
     defp lifecycle(:stop, context, container, query, admission, deadline),
       do: Lifecycle.stop(context, container, query, deadline, admission.host)

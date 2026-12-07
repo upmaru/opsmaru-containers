@@ -27,8 +27,8 @@ defmodule Opsmaru.Containers.Docker.Raw do
   reads it back from there.
   """
 
-  alias Opsmaru.Containers.Docker.{Admission, Exchange, HTTP, RawTunnel, Routing}
-  alias Opsmaru.Containers.Native.{Exec, Logs}
+  alias Opsmaru.Containers.Docker.{Admission, Exchange, HTTP, RawTunnel, Routing, Version}
+  alias Opsmaru.Containers.Native.{Attach, Exec, Logs}
   alias Opsmaru.Containers.Transport
   alias Opsmaru.Containers.Transport.Stream
 
@@ -137,14 +137,44 @@ defmodule Opsmaru.Containers.Docker.Raw do
        ) do
     query = URI.decode_query(request.query)
 
-    case Logs.attach(admission.context.target.native, container, query, deadline) do
-      {:ok, stream} -> native_stream(admission, stream, @multiplexed, protocol)
-      {:error, _, _} = error -> error
+    native = admission.context.target.native
+
+    result =
+      case Attach.route(container, query) do
+        {:session, query} ->
+          case Attach.open(native, container, query, deadline) do
+            {:ok, stream, tty?} ->
+              native_stream(
+                admission,
+                stream,
+                attach_content_type(tty?, protocol, admission.version),
+                protocol
+              )
+
+            error ->
+              error
+          end
+
+        {:logs, query} ->
+          case Logs.attach(native, container, query, deadline) do
+            {:ok, stream} -> native_stream(admission, stream, @multiplexed, protocol)
+            error -> error
+          end
+      end
+
+    case result do
       {:error, _} -> {:error, 503, "native engine: Incus is not available"}
+      answer -> answer
     end
   end
 
   defp native_raw(admission, _, _, _, _), do: Routing.unavailable(admission.route)
+
+  defp attach_content_type(false, "tcp", version) do
+    if Version.parse(version) >= {:ok, {1, 42}}, do: @multiplexed, else: @raw_stream
+  end
+
+  defp attach_content_type(_, _, _), do: @raw_stream
 
   defp native_exec(
          %{route: %{"path" => "/exec/{name:.*}/start"}} = admission,
@@ -369,7 +399,8 @@ defmodule Opsmaru.Containers.Docker.Raw do
         deadline: deadline,
         request_tail: request_tail,
         response_tail: response_tail,
-        exchange: exchange
+        exchange: exchange,
+        finish_on_download_eof: backend.adapter == Attach
       )
 
     case result do
