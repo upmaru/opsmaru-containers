@@ -10,12 +10,14 @@ defmodule Opsmaru.Containers.Native.RestartPolicyTest do
   @instance "oc-bbbbbbbbbbbb"
   @time "2026-12-07T10:00:00Z"
   @run "/.opsmaru/state/run.json"
+  @history "/.opsmaru/state/exits.log"
 
   defmodule LostAutostart do
     defdelegate list_instances(client, deadline), to: ScriptedIncus
     defdelegate read_file(client, instance, path, limit, deadline), to: ScriptedIncus
     defdelegate instance_state(client, instance, deadline), to: ScriptedIncus
     defdelegate get_instance(client, instance, deadline), to: ScriptedIncus
+    defdelegate push_file(client, instance, path, content, mode, deadline), to: ScriptedIncus
     defdelegate update_state(client, instance, action, force, deadline), to: ScriptedIncus
 
     def update_config(client, instance, fun, deadline) do
@@ -166,6 +168,23 @@ defmodule Opsmaru.Containers.Native.RestartPolicyTest do
     assert fixture_state(%{native: native})["boot.autostart"] == "false"
   end
 
+  test "a failed retry cannot hide a child that launched in the current start", fixture do
+    start_with_failed_retry(fixture.native, exit_line(2) <> exit_line(3))
+
+    assert {204, ""} = call(fixture.context, "POST", "/start")
+    assert fixture_state(fixture)["boot.autostart"] == "true"
+    assert_received {:incus, {:patch_config, @instance, %{"boot.autostart" => "true"}}}
+  end
+
+  test "retained exits from earlier starts cannot enable autostart", fixture do
+    start_with_failed_retry(fixture.native, exit_line(2))
+
+    assert {400, body} = call(fixture.context, "POST", "/start")
+    assert Jason.decode!(body)["message"] =~ "missing command"
+    assert fixture_state(fixture)["boot.autostart"] == "false"
+    refute_received {:incus, {:patch_config, @instance, _}}
+  end
+
   test "a lost autostart write is confirmed by identity and never repeated", fixture do
     context = lost_autostart(fixture, :landed)
     assert {204, ""} = call(context, "POST", "/start")
@@ -219,6 +238,43 @@ defmodule Opsmaru.Containers.Native.RestartPolicyTest do
     }
 
   defp policy(name, retries), do: %{"Name" => name, "MaximumRetryCount" => retries}
+
+  defp start_with_failed_retry(native, history) do
+    ScriptedIncus.update(native, fn state ->
+      state = ScriptedIncus.put_file(state, @instance, @run, run_record(0, %{"run" => 2}))
+
+      %{
+        state
+        | on_state: fn instance, "start", state ->
+            failure = %{
+              "run" => 4,
+              "pid" => nil,
+              "error" => "missing command",
+              "restart_count" => 1
+            }
+
+            state
+            |> ScriptedIncus.put_file(instance, @run, run_record(127, failure))
+            |> ScriptedIncus.put_file(instance, @history, history)
+            |> ScriptedIncus.put_status(instance, "Stopped")
+          end
+      }
+    end)
+  end
+
+  defp exit_line(run) do
+    %{
+      "version" => 2,
+      "run" => run,
+      "started_at" => @time,
+      "finished_at" => @time,
+      "exit_code" => 0,
+      "signal" => nil,
+      "oom_killed" => false
+    }
+    |> Jason.encode!()
+    |> Kernel.<>("\n")
+  end
 
   defp run_record(code, extra \\ %{}) do
     %{

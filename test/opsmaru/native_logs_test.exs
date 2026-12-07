@@ -517,6 +517,45 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       assert List.last(sessions) == :sftp_close
     end
 
+    test "output-only attach drains one child and ends while the retry keeps running", %{
+      context: context,
+      native: native
+    } do
+      host = %{"RestartPolicy" => %{"Name" => "always", "MaximumRetryCount" => 0}}
+
+      ScriptedIncus.update(native, fn state ->
+        state
+        |> ScriptedIncus.put_instance(@job_instance, fn _ ->
+          instance(@job, "job", "Running", host)
+        end)
+        |> put_log(@job_instance, log(1), file([rec(:stdout, 1, @t, "before\n")]))
+        |> ScriptedIncus.put_file(@job_instance, @record, restart_record(1, nil, false))
+      end)
+
+      assert {:upgrade, _, stream, ""} = attach(context, "job", "stream=1&stdout=1")
+
+      ScriptedIncus.update(native, fn state ->
+        state
+        |> put_log(
+          @job_instance,
+          log(1),
+          file([
+            rec(:stdout, 1, @t, "before\n"),
+            rec(:stdout, 1, @t + 1, "original child\n"),
+            rec(:stdout, 2, @t + 2, "retry child\n")
+          ])
+        )
+        |> ScriptedIncus.put_file(@job_instance, @record, restart_record(2, nil, false))
+      end)
+
+      assert frames(drain(stream)) == [{1, "original child\n"}]
+
+      assert {:ok, %{"status" => "Running"}} =
+               ScriptedIncus.instance_state(native.client, @job_instance, deadline())
+
+      Stream.close(stream)
+    end
+
     test "a run recorded right after a stale stopped read does not end the attach", %{
       context: context,
       native: native

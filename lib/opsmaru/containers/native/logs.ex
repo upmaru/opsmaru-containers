@@ -342,6 +342,7 @@ defmodule Opsmaru.Containers.Native.Logs do
         container: container,
         options: %{stdout: truthy?(query["stdout"]), stderr: truthy?(query["stderr"])},
         target: if(running?, do: max(run, 1), else: run + 1),
+        restarts?: RestartPolicy.active?(container),
         deadline: deadline
       }
 
@@ -425,9 +426,7 @@ defmodule Opsmaru.Containers.Native.Logs do
     {position, session} = attach_read(pipe, follower, position, session)
 
     if session != nil and finished?(follower.native, session, follower.target) do
-      close(follower.native, session)
-      pause(follower, nil)
-      attached(pipe, Map.put(follower, :exited, true), position, nil)
+      finish_attachment(pipe, follower, position, session)
     else
       pause(follower, session)
       attached(pipe, follower, position, session)
@@ -447,6 +446,18 @@ defmodule Opsmaru.Containers.Native.Logs do
   defp attach_step({:error, _}, pipe, follower, position, session) do
     pause(follower, session)
     attached(pipe, follower, position, session)
+  end
+
+  defp finish_attachment(pipe, %{restarts?: true} = follower, position, session) do
+    {_, session} = attach_read(pipe, follower, position, session)
+    close(follower.native, session)
+    Pipe.finish(pipe, :eof)
+  end
+
+  defp finish_attachment(pipe, follower, position, session) do
+    close(follower.native, session)
+    pause(follower, nil)
+    attached(pipe, Map.put(follower, :exited, true), position, nil)
   end
 
   defp attach_read(pipe, follower, position, nil) do
@@ -510,7 +521,7 @@ defmodule Opsmaru.Containers.Native.Logs do
 
   # A push to a closed pipe halts the read; the next pause ends the worker.
   defp push(pipe, follower, record, acc) do
-    if record.run >= follower.target and selected?(record, follower.options) do
+    if attach_run?(follower, record.run) and selected?(record, follower.options) do
       try do
         Pipe.push(pipe, format(record, %{}))
         {:cont, acc}
@@ -521,6 +532,9 @@ defmodule Opsmaru.Containers.Native.Logs do
       {:cont, acc}
     end
   end
+
+  defp attach_run?(%{restarts?: true, target: target}, run), do: run == target
+  defp attach_run?(%{target: target}, run), do: run >= target
 
   # -- Reading -----------------------------------------------------------------------
 

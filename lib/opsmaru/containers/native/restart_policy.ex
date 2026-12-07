@@ -1,7 +1,7 @@
 defmodule Opsmaru.Containers.Native.RestartPolicy do
   @moduledoc false
 
-  alias Opsmaru.Containers.Native.{Container, RunRecord, Target}
+  alias Opsmaru.Containers.Native.{Container, ExitHistory, RunRecord, Target}
 
   @active ~w(always unless-stopped on-failure)
   @retry_limit 4_294_967_295
@@ -100,14 +100,36 @@ defmodule Opsmaru.Containers.Native.RestartPolicy do
   def active?(container), do: name(container) in @active
   defp name(container), do: get_in(container.config, ["HostConfig", "RestartPolicy", "Name"])
 
-  def started(native, container, %RunRecord{version: 2, pid: pid}, deadline)
-      when is_integer(pid) do
+  # A nonzero retry count is scoped to one init invocation. A completed
+  # earlier run from that invocation proves a child launched before this
+  # retry failed. A cancellation before launch cannot produce a retry.
+  def prior_child?(
+        native,
+        container,
+        previous,
+        %RunRecord{version: 2, run: current, pid: nil, restart_count: count},
+        deadline
+      )
+      when count > 0 and current > count do
+    first = max(previous + 1, current - count)
+
+    with true <- active?(container),
+         {:ok, exits} <- ExitHistory.read(native, container.instance, deadline) do
+      Enum.any?(exits, &(&1.run >= first and &1.run < current))
+    else
+      _ -> false
+    end
+  end
+
+  def prior_child?(_, _, _, _, _), do: false
+
+  def started(native, container, true, deadline) do
     if name(container) == "always",
       do: enable_autostart(native, container, deadline),
       else: :ok
   end
 
-  def started(_, container, _, _) do
+  def started(_, container, false, _) do
     if name(container) == "always", do: autostart_error(container), else: :ok
   end
 

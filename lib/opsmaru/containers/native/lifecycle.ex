@@ -361,20 +361,26 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     with {:ok, previous} <- record(native, container, deadline),
          {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
          {:ok, record} <- start_run(native, container, previous, deadline, bindings),
-         {:ok, 204} = result <- start_result(record) do
+         {:ok, launched?} <- start_result(native, container, previous, record, deadline) do
       Ports.notify_current(host, context, container, bindings, deadline)
 
-      with :ok <- RestartPolicy.started(native, container, record, deadline), do: result
+      with :ok <- RestartPolicy.started(native, container, launched?, deadline), do: {:ok, 204}
     end
   end
 
-  defp start_result(%RunRecord{error: nil}), do: {:ok, 204}
+  defp start_result(_, _, _, %RunRecord{error: nil, version: version, pid: pid}, _),
+    do: {:ok, version == 2 and is_integer(pid)}
 
-  defp start_result(%RunRecord{error: error, exit_code: code}) when code in [126, 127],
-    do: {:error, 400, "native engine: failed to start container process: " <> error}
+  defp start_result(native, container, previous, record, deadline) do
+    if RestartPolicy.prior_child?(native, container, run(previous), record, deadline),
+      do: {:ok, true},
+      else: start_failed(record)
+  end
 
-  defp start_result(%RunRecord{error: error}),
-    do: {:error, 500, "native engine: failed to start container process: " <> error}
+  defp start_failed(%RunRecord{error: error, exit_code: code}) do
+    status = if code in [126, 127], do: 400, else: 500
+    {:error, status, "native engine: failed to start container process: " <> error}
+  end
 
   # Incus may report a failed start when the entrypoint exits at once. The
   # shim's record, when it wrote one, still says why.
