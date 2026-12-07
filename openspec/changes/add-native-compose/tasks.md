@@ -69,8 +69,9 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 
 ## 9. Evidence and documentation
 
-- [ ] 9.1 A Compose differential over the reference projects against a nested-only and a native-only listener, normalising only the recorded differences.
-- [ ] 9.2 With explicit opt-in, run it against isolated exOS LTS and record the exact Incus and shim versions and real-Incus evidence. Leave unchecked until run.
-- [ ] 9.3 Document native Compose in the README and `docs/embedding.md`: network registry ownership, restricted project features, qualification per address family, storage pool, port range, `ports_changed/3`, engine choice per Compose project, and the recorded differences.
-- [ ] 9.4 Run `mise run check`.
+- [x] 9.1 A Compose differential over the reference projects against a nested-only and a native-only listener, normalising only the recorded differences.
+- [x] 9.2 With explicit opt-in, run it against isolated exOS LTS and record the exact Incus and shim versions and real-Incus evidence. Leave unchecked until run.
+  - Passed the 42-step nested and native reference workflows on isolated ARM64 exOS LTS with Incus 7.0.2. The [acceptance report](../../../docs/native-compose-acceptance.md) records backend ownership, the exact shim, the corrected offline comparison, and the teardown boundary.
+- [x] 9.3 Document native Compose in the README and `docs/embedding.md`: network registry ownership, restricted project features, qualification per address family, storage pool, port range, `ports_changed/3`, engine choice per Compose project, and the recorded differences.
+- [x] 9.4 Run `mise run check`.
 - [ ] 9.5 Before enabling native IPv6 on an appliance backend, qualify dual-stack subnet and endpoint allocation and inspect, IPv6 live activation, same-bridge TCP, DNS and neighbor discovery, and routed ACL isolation. Verify unchanged primary routing and cleanup. Keep dual-stack Compose nested until that deployment gate passes.

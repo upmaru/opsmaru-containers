@@ -306,6 +306,12 @@ These SHA-256 digests come from that recipe with go1.25.14:
 | linux/amd64 | `d5bd410c08edc778d14e7c5a57035d419c27035395b7902d24d5ab88cf6cc00a` |
 | linux/arm64 | `70c9c4f081a048a3898d794463a7fb9495a4076d3c69d46ce8b789f79bc50eec` |
 
+Native mounts V2: `70c9c4f081a048a3898d794463a7fb9495a4076d3c69d46ce8b789f79bc50eec`
+
+Native attach V2: `70c9c4f081a048a3898d794463a7fb9495a4076d3c69d46ce8b789f79bc50eec`
+
+Native generated files V2: `70c9c4f081a048a3898d794463a7fb9495a4076d3c69d46ce8b789f79bc50eec`
+
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 
 ## Install
