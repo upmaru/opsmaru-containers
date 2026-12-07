@@ -30,21 +30,35 @@ defmodule Opsmaru.Containers.Docker.EventsStream do
 
   def unsupported(%{filters: filters}), do: Map.keys(filters) -- @filters
 
-  def appliance_time(%{since: nil, until: nil}, _), do: {:ok, 0}
+  def appliance_time(%{since: nil, until: nil}, _, _), do: {:ok, 0}
 
-  def appliance_time(_, headers) do
-    # The successful response comes from dockerd on the same appliance as
-    # Incus. HTTP Date has second precision. Do not use the gateway's clock.
+  def appliance_time(_, headers, {sent, received})
+      when is_integer(sent) and is_integer(received) and sent <= received do
+    # Date is rounded down to a second on the appliance. Its original sample
+    # can have been taken anywhere between our send and header receipt.
     with [header] <- values(headers, "date"),
          [_, day, month, year, time] <- Regex.run(@date, header),
          month_index when is_integer(month_index) <- Enum.find_index(@months, &(&1 == month)),
          month <- Integer.to_string(month_index + 1) |> String.pad_leading(2, "0"),
          {:ok, date, _} <- DateTime.from_iso8601("#{year}-#{month}-#{day}T#{time}Z") do
-      {:ok, DateTime.to_unix(date, :nanosecond)}
+      date_ns = DateTime.to_unix(date, :nanosecond)
+      {:ok, {date_ns - received, date_ns + 999_999_999 - sent}}
     else
-      _ -> {:error, 502, "Docker engine did not supply a clock for event replay"}
+      _ -> unknown_clock()
     end
   end
+
+  def appliance_time(_, _, _), do: unknown_clock()
+
+  defp unknown_clock, do: {:error, 502, "Docker engine did not supply a clock for event replay"}
+
+  # A finite range wholly before Date has no live tail. A loss after the
+  # replay snapshot cannot invalidate those already retained records.
+  def historical_only?(%{until: until_ns}, {earliest, _}, {_, received})
+      when is_integer(until_ns),
+      do: until_ns < earliest + received
+
+  def historical_only?(_, _, _), do: false
 
   def open(response, version) do
     with {:ok, parsed} <- Version.parse(version),

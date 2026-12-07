@@ -53,10 +53,10 @@ defmodule Opsmaru.Containers.Native.Events do
 
   # Open a gap-free sequence cursor and get its retained replay in one call.
   # The future HTTP layer obtains appliance_now from the upstream clock.
-  def follow(server, since_ns, until_ns, appliance_now_ns, deadline)
-      when is_integer(appliance_now_ns) and (is_nil(since_ns) or is_integer(since_ns)) and
+  def follow(server, since_ns, until_ns, clock, deadline)
+      when (is_nil(since_ns) or is_integer(since_ns)) and
              (is_nil(until_ns) or is_integer(until_ns)) do
-    call(server, {:follow, since_ns, until_ns, appliance_now_ns, deadline}, deadline)
+    call(server, {:follow, since_ns, until_ns, clock, deadline}, deadline)
   end
 
   def next(server, cursor, deadline), do: call(server, {:next, cursor}, deadline)
@@ -105,7 +105,8 @@ defmodule Opsmaru.Containers.Native.Events do
           history: EventHistory.new(began),
           followers: %{},
           idle_since: began,
-          recovery: @recover_delays
+          recovery: @recover_delays,
+          outage_started: nil
         }
 
         {:ok, tick(state)}
@@ -175,8 +176,9 @@ defmodule Opsmaru.Containers.Native.Events do
 
   def handle_info({:EXIT, reader, _}, state) when is_map_key(state.readers, reader) do
     close_readers(state.readers)
-    state = %{state | readers: %{}, history: EventHistory.gap(state.history, now())}
-    schedule_recovery(state)
+    outage_started = now()
+    history = EventHistory.gap(state.history, outage_started)
+    schedule_recovery(%{state | readers: %{}, history: history, outage_started: outage_started})
   end
 
   def handle_info(:recover, state) do

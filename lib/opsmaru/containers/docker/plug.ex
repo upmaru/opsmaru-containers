@@ -955,22 +955,40 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp exchange(conn, admission, stream, body, framing, deadline, monitor) do
       target = append_query(admission.path, conn.query_string)
+      sent = event_clock_start(admission)
 
       case HTTP.send_head(stream, conn.method, target, conn.req_headers, framing, deadline) do
         :ok ->
           conn
           |> request_body(stream, body, framing, deadline, monitor)
-          |> respond_to_exchange(admission, monitor)
+          |> respond_to_exchange(admission, monitor, sent)
 
         {:error, _} ->
           error(conn, 502, "Docker engine connection failed", :upstream_failed)
       end
     end
 
-    defp respond_to_exchange({conn, {:ok, response}}, admission, monitor),
-      do: respond(conn, response, admission, monitor)
+    defp event_clock_start(%{
+           route: %{"path" => "/events", "native" => %{"class" => "translated"}},
+           context: %{target: %{native: %{events?: true}}}
+         }),
+         do: System.monotonic_time(:nanosecond)
 
-    defp respond_to_exchange({conn, {:error, _}}, _, _),
+    defp event_clock_start(_), do: nil
+
+    # Dockerd sees the original request and supplies the HTTP status before
+    # native query restrictions are considered or a response is committed.
+    defp respond_to_exchange({conn, {:ok, %{status: 200} = response}}, admission, monitor, sent)
+         when is_integer(sent) do
+      receipt = {sent, System.monotonic_time(:nanosecond)}
+      Exchange.sent(current_exchange(), :sent)
+      respond_events(conn, response, admission, monitor, receipt)
+    end
+
+    defp respond_to_exchange({conn, {:ok, response}}, admission, monitor, _),
+      do: respond_nested(conn, response, admission, monitor)
+
+    defp respond_to_exchange({conn, {:error, _}}, _, _, _),
       do: error(conn, 502, "Docker engine connection failed", :upstream_failed)
 
     defp request_body(conn, stream, _, :none, deadline, monitor) do
@@ -1146,24 +1164,6 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp consume(_, _), do: {:error, :invalid_request_length}
 
-    # Dockerd sees the original request and supplies the HTTP status before
-    # native query restrictions are considered or a response is committed.
-    defp respond(
-           conn,
-           %{status: 200} = response,
-           %{
-             route: %{"path" => "/events", "native" => %{"class" => "translated"}},
-             context: %{target: %{native: %{events?: true}}}
-           } = admission,
-           monitor
-         ) do
-      Exchange.sent(current_exchange(), :sent)
-      respond_events(conn, response, admission, monitor)
-    end
-
-    defp respond(conn, response, admission, monitor),
-      do: respond_nested(conn, response, admission, monitor)
-
     defp respond_nested(conn, response, admission, monitor) do
       Exchange.sent(current_exchange(), :sent)
       caps = admission.context.capabilities
@@ -1191,14 +1191,14 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp respond_events(conn, response, admission, monitor) do
+    defp respond_events(conn, response, admission, monitor, receipt) do
       deadline = min(response.deadline, now() + @event_setup_timeout)
 
       with {:ok, query} <- EventsStream.query(conn.query_string),
            {:ok, collector} <- Events.ensure(admission.context, deadline),
            :ok <- allowed_event_filters(query, collector, deadline),
            {:ok, source} <- EventsStream.open(response, admission.version),
-           {:ok, clock} <- EventsStream.appliance_time(query, response.headers),
+           {:ok, clock} <- EventsStream.appliance_time(query, response.headers, receipt),
            {:ok, cursor, _coverage, replay} <-
              Events.follow(collector, query.since, query.until, clock, deadline) do
         state = %{
@@ -1207,7 +1207,8 @@ if Code.ensure_loaded?(Plug.Conn) do
           query: query,
           source: source,
           deadline: response.deadline,
-          monitor: monitor
+          monitor: monitor,
+          historical_only?: EventsStream.historical_only?(query, clock, receipt)
         }
 
         merge_events(conn, response, admission, state, replay)
@@ -1284,6 +1285,8 @@ if Code.ensure_loaded?(Plug.Conn) do
                do: await_event(conn, state, reader)
       end
     end
+
+    defp flush_native_events(conn, %{historical_only?: true}), do: {:ok, conn}
 
     defp flush_native_events(conn, state) do
       case Events.next(

@@ -341,7 +341,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert_receive {:closed, @workload, ^workload}, 500
     assert_receive {:closed, @registry, ^registry}, 500
     assert {:error, :event_gap} = Events.next(collector, cursor, deadline())
-    %{gap_at: lost_at, started: began} = :sys.get_state(collector).history
+    %{outage_started: lost_at, history: %{started: began}} = :sys.get_state(collector)
 
     assert_receive {:subscribed, @workload, new_workload, _}, 2_000
     assert_receive {:subscribed, @registry, new_registry, _}, 2_000
@@ -420,6 +420,31 @@ defmodule Opsmaru.Containers.Native.EventsTest do
              Events.follow(collector, @utc_ns - 2_000_000_000, nil, @utc_ns, deadline())
 
     assert :ok = Events.leave(collector, token, deadline())
+  end
+
+  test "a live source loss does not truncate an already snapshotted finite HTTP replay",
+       fixture do
+    {collector, workload, registry} = open(fixture.context)
+    data = instance("web", "Running")
+    name = data["name"]
+    Agent.update(fixture.agent, &%{&1 | instances: %{name => data}})
+    send(workload, {:event, event("instance-started", "/1.0/instances/#{name}")})
+    assert_receive {:instance_read, ^name}
+
+    {task, socket, _} = docker_request(fixture, "/events?since=1799999998&until=1800000001")
+    send_events_head(socket, "application/jsonl", "Fri, 15 Jan 2027 08:00:04 GMT")
+    assert wait_for(collector, &(map_size(&1.followers) == 1))
+
+    send(workload, :source_closed)
+    assert_receive {:closed, @registry, ^registry}, 500
+
+    nested = ~s({"Type":"container","Action":"nested","timeNano":1800000000000000000}) <> "\n"
+    send_event_chunk(socket, nested)
+    finish_events(socket)
+
+    assert %{status: 200, resp_body: response} = Task.await(task)
+    assert [native, ^nested] = frames(response)
+    assert %{"Action" => "start"} = Jason.decode!(native)
   end
 
   test "ordinary HTTP live output keeps JSON-sequence records whole across HTTP chunks",
@@ -552,6 +577,71 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert {:error, :event_gap} = EventHistory.after_cursor(oversized, 1, 5)
   end
 
+  test "finite replay rejects only intersecting recorded loss intervals" do
+    complete = %{"timeNano" => @utc_ns + 19_000_000_000}
+    later = %{"timeNano" => @utc_ns + 23_000_000_000}
+
+    history =
+      EventHistory.new(0)
+      |> EventHistory.append(complete, 19_000)
+      |> EventHistory.gap(20_500, 21_500)
+      |> EventHistory.append(later, 23_000)
+      |> EventHistory.gap(25_000)
+
+    clock = @utc_ns + 30_000_000_000
+
+    assert {:ok, :replay, [^complete]} =
+             EventHistory.replay(
+               history,
+               @utc_ns + 10_000_000_000,
+               @utc_ns + 20_000_000_000,
+               clock,
+               30_000
+             )
+
+    assert {:error, :event_gap} =
+             EventHistory.replay(
+               history,
+               @utc_ns + 21_000_000_000,
+               @utc_ns + 22_000_000_000,
+               clock,
+               30_000
+             )
+
+    assert {:ok, :replay, [^later]} =
+             EventHistory.replay(
+               history,
+               @utc_ns + 22_000_000_000,
+               @utc_ns + 24_000_000_000,
+               clock,
+               30_000
+             )
+  end
+
+  test "fractional Date and the measured HTTP horizon keep possibly intersecting losses visible" do
+    query = %{since: @utc_ns + 500_000_000, until: nil}
+    headers = [{"date", @date}]
+
+    assert {:ok, clock} =
+             EventsStream.appliance_time(query, headers, {800_000_000, 900_000_000})
+
+    loss = EventHistory.new(-5_000) |> EventHistory.gap(600)
+
+    assert {:error, :event_gap} = EventHistory.replay(loss, query.since, nil, clock, 900)
+
+    assert {:error, :event_gap} =
+             EventHistory.replay(loss, @utc_ns + 750_000_000, nil, clock, 900)
+
+    assert {:ok, :replay, []} =
+             EventHistory.replay(loss, @utc_ns - 800_000_000, @utc_ns - 400_000_000, clock, 900)
+
+    assert {:ok, :replay, []} =
+             EventHistory.replay(loss, @utc_ns + 900_000_000, nil, clock, 900)
+
+    assert {:error, 502, _} =
+             EventsStream.appliance_time(query, headers, {900_000_000, 800_000_000})
+  end
+
   defp docker_request(fixture, path) do
     observer = self()
 
@@ -569,11 +659,11 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     |> DockerPlug.call(DockerPlug.init(host: EngineFixture.AllowHost, stream_timeout: 2_500))
   end
 
-  defp send_events_head(socket, content_type) do
+  defp send_events_head(socket, content_type, date \\ @date) do
     :ok =
       :gen_tcp.send(
         socket,
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: #{content_type}\r\nDate: #{@date}\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: #{content_type}\r\nDate: #{date}\r\n\r\n"
       )
   end
 
