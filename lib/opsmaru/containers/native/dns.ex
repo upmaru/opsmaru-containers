@@ -6,6 +6,7 @@ defmodule Opsmaru.Containers.Native.DNS do
     Container,
     DNSRecords,
     EndpointRecords,
+    HostFiles,
     NetworkCreate,
     NetworkRegistry,
     NetworkRequest,
@@ -18,24 +19,30 @@ defmodule Opsmaru.Containers.Native.DNS do
   @records @state <> "/dns.json"
   @spec_path "/.opsmaru/spec.json"
   @spec_limit 1_048_576
-  @resolver "nameserver 127.0.0.11\noptions ndots:0\n"
+  @nameserver "nameserver 127.0.0.11\n"
 
-  def plan(_shim, _name, _host, []), do: {:ok, nil}
+  def plan(shim, name, prepared, endpoints, gateway) do
+    cond do
+      endpoints != [] and Target.generated_files?(shim) ->
+        inputs(name, prepared.host, endpoints, gateway, prepared.mounts)
 
-  def plan(shim, name, host, endpoints) do
-    if Target.generated_files?(shim),
-      do: inputs(name, host, endpoints),
-      else: {:ok, nil}
+      HostFiles.requested?(prepared.host) ->
+        invalid("the image architecture and network require a qualified generated-files shim")
+
+      true ->
+        {:ok, nil}
+    end
   end
 
-  def inputs(name, host, endpoints) do
+  def inputs(name, host, endpoints, gateway \\ nil, binds \\ []) do
     aliases = Enum.flat_map(endpoints, & &1.aliases)
     internal = Enum.all?(endpoints, & &1.network.internal)
 
     with :ok <- valid_names(Enum.reject([name | aliases], &is_nil/1), "DNS name or alias"),
          {:ok, upstreams} <- custom_upstreams(host["Dns"] || [], internal),
-         {:ok, resolver} <- resolver_file(host["DnsSearch"] || []) do
-      {:ok, %{upstreams: upstreams, resolver: resolver}}
+         {:ok, files} <- HostFiles.prepare(host, gateway, binds),
+         {:ok, resolver} <- resolver_file(host["DnsSearch"] || [], files.options) do
+      {:ok, %{upstreams: upstreams, resolver: resolver, files: files}}
     end
   end
 
@@ -65,11 +72,10 @@ defmodule Opsmaru.Containers.Native.DNS do
     end
   end
 
-  defp resolver_file([]), do: {:ok, @resolver}
-
-  defp resolver_file(search) do
+  defp resolver_file(search, options) do
     with :ok <- valid_names(Enum.reject(search, &(&1 == ".")), "DNS search suffix"),
-         file = @resolver <> "search " <> Enum.join(search, " ") <> "\n",
+         suffix = if(search == [], do: "", else: "search " <> Enum.join(search, " ") <> "\n"),
+         file = @nameserver <> "options " <> options <> "\n" <> suffix,
          true <- byte_size(file) <= 65_536 do
       {:ok, file}
     else
@@ -91,7 +97,7 @@ defmodule Opsmaru.Containers.Native.DNS do
            true <- owned.container.init == shim.sha256,
            {:ok, records, networks} <- verified_endpoints(native, owned.row, deadline),
            {:ok, bytes} <- record_bytes(native, owned, records, deadline),
-           {:ok, spec} <- configure_spec(spec, plan, networks),
+           {:ok, spec} <- configure_spec(spec, plan, records, networks),
            :ok <- Shim.push(native, instance, shim, spec, deadline),
            :ok <- create_state(native, instance, deadline),
            :ok <- replace(native, instance, bytes, deadline),
@@ -104,17 +110,16 @@ defmodule Opsmaru.Containers.Native.DNS do
     end)
   end
 
-  defp configure_spec(spec, plan, networks) do
+  defp configure_spec(spec, plan, endpoints, networks) do
     ordinary = Enum.find(networks, fn {network, _} -> not network.internal end)
 
-    with {:ok, upstreams} <- select_upstreams(plan.upstreams, ordinary) do
+    with {:ok, upstreams} <- select_upstreams(plan.upstreams, ordinary),
+         {:ok, files} <- HostFiles.files(spec, endpoints, plan.files) do
       {:ok,
        spec
        |> Map.put("version", 2)
        |> Map.put("dns", %{"upstreams" => upstreams})
-       |> Map.update("files", %{"resolv_conf" => plan.resolver}, fn files ->
-         Map.put(files, "resolv_conf", plan.resolver)
-       end)}
+       |> Map.put("files", Map.put(files, "resolv_conf", plan.resolver))}
     end
   end
 
@@ -316,7 +321,7 @@ defmodule Opsmaru.Containers.Native.DNS do
           }} <-
            Jason.decode(data),
          true <-
-           is_list(upstreams) and is_binary(content) and String.starts_with?(content, @resolver) do
+           is_list(upstreams) and is_binary(content) and String.starts_with?(content, @nameserver) do
       :ok
     else
       _ -> unavailable("the installed native DNS spec could not be verified")
