@@ -14,7 +14,7 @@
     {"field": "StdinOnce", "class": "refused", "reason": "stdin for the main process is not served (non-goal)"},
     {"field": "Env", "class": "translated", "to": "merged with the image environment into spec env"},
     {"field": "Cmd", "class": "translated", "to": "merged with the image config into spec argv"},
-    {"field": "Healthcheck", "class": "refused", "reason": "health checks are not run for native containers"},
+    {"field": "Healthcheck", "class": "translated", "to": "healthcheck in a verified V2 init spec, or disabled with NONE"},
     {"field": "ArgsEscaped", "class": "ignored", "reason": "Windows only"},
     {"field": "Image", "class": "translated", "to": "resolved in the nested engine and handed off once per image ID (decision 1)"},
     {"field": "Volumes", "class": "refused", "reason": "anonymous volumes are not created for native containers (follow-up 3)"},

@@ -22,10 +22,9 @@ Everything is under `/.opsmaru`, a root-owned directory with mode 0700.
 
 ### `spec.json` (written by the library)
 
-The library currently writes version 1. This shim also accepts version 2 of
-the common process configuration, with the same defaults and validation.
-Additional version 2 fields become available as their runtime behavior is
-implemented. Unknown versions and fields fail startup.
+The library uses version 1 for the common process configuration and writes
+version 2 for a native container with an active health check and a verified
+shim that supports it. Unknown versions and fields fail startup.
 
 Version 2 can also include `"dns": {"upstreams": ["192.0.2.1"]}`. Init then
 reads `state/dns.json` and listens on `127.0.0.11:53` over UDP and TCP before
@@ -85,6 +84,10 @@ workload's user, groups, working directory and environment. `interval`,
 `timeout`, `start_period` and `start_interval` are nanoseconds. Missing or
 zero settings use Docker's defaults of 30 s, 30 s, 0 and 5 s, respectively.
 Positive durations must be at least 1 ms. The default `retries` is 3.
+At create, the library merges omitted or zero settings and an empty test from
+the image's health configuration. Requests below Docker API 1.44 ignore their
+own `StartInterval` before image inheritance. A disabled check retains its
+resolved Docker configuration for inspect without starting a probe.
 
 ```json
 {

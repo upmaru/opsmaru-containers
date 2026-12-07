@@ -104,6 +104,14 @@ defmodule Opsmaru.Containers.Native.Target do
   def default_log, do: @default_log
 
   @doc false
+  # Every exact current architecture build contains the V2 health writer.
+  def healthchecks?(%__MODULE__{init: init}),
+    do: Enum.any?(init, fn {_, shim} -> healthchecks?(shim) end)
+
+  def healthchecks?(%{sha256: digest}), do: digest in Map.values(@digests)
+  def healthchecks?(_), do: false
+
+  @doc false
   # Whether a rotation is one the shim accepts.
   def log?(%{max_size: size, max_files: files} = log)
       when map_size(log) == 2 and is_integer(size) and size >= @min_log_size and

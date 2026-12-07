@@ -127,7 +127,7 @@ defmodule Opsmaru.Containers.Native.TranslateTest do
 
   test "every refused field with a non-default value is named, before anything else" do
     refused = for %{"class" => "refused", "field" => field} <- @table["fields"], do: field
-    assert length(refused) == 59
+    assert length(refused) == 58
 
     for field <- refused do
       body = put_field(%{"Image" => "nginx"}, field, 1)
