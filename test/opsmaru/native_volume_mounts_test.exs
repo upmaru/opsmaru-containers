@@ -1,14 +1,19 @@
 defmodule Opsmaru.Containers.Native.VolumeMountsTest do
-  use ExUnit.Case, async: true
+  # The qualified route fixtures temporarily compile Target against a
+  # fixture README and restore its original module after each test.
+  use ExUnit.Case, async: false
 
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.Plug
+  alias Opsmaru.Containers.Native
 
   alias Opsmaru.Containers.Native.{
     Container,
     HealthRequest,
+    Images,
     Lifecycle,
     MountRequest,
+    Ports,
     Target,
     Translate,
     Volume,
@@ -32,10 +37,23 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
 
     @impl true
     def select_engine(_, _), do: :native
+
+    @impl true
+    def ports_changed(context, id, ports) do
+      observer = Agent.get(context.target.native.client.context.private_state, & &1.observer)
+      send(observer, {:ports_changed, id, ports})
+      :ok
+    end
   end
 
   defmodule Backend do
     defdelegate list_instances(client, deadline), to: ScriptedIncus
+    defdelegate list_images(client, deadline), to: ScriptedIncus
+    defdelegate get_instance(client, instance, deadline), to: ScriptedIncus
+    defdelegate instance_state(client, instance, deadline), to: ScriptedIncus
+    defdelegate read_file(client, instance, path, limit, deadline), to: ScriptedIncus
+
+    def list_volumes(client, _, _), do: {:ok, Agent.get(agent(client), &Map.values(&1.volumes))}
 
     def get_volume(client, pool, key, _) do
       report(client, {:volume_read, pool, key})
@@ -66,15 +84,83 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
       Agent.get_and_update(agent(client), fn state ->
         result = delete_result(Map.get(state.volumes, volume.incus_name), volume)
 
-        if result == :ok,
-          do: {:ok, update_in(state.volumes, &Map.delete(&1, volume.incus_name))},
-          else: {result, state}
+        case {result, state.delete_volume} do
+          {:ok, :uncertain} -> {{:error, :uncertain}, state}
+          {:ok, _} -> {:ok, update_in(state.volumes, &Map.delete(&1, volume.incus_name))}
+          {error, _} -> {error, state}
+        end
       end)
     end
 
-    def delete_instance(client, instance, _) do
+    def change_volume_cleanup(client, pool, volume, owner, _) do
+      report(client, {:volume_mark, pool, volume.name, owner})
+      project = client.connection.project
+
+      Agent.get_and_update(agent(client), fn state ->
+        current = Map.get(state.volumes, volume.incus_name)
+
+        cond do
+          state.fail_mark == {volume.name, owner != nil} ->
+            {{:error, :rejected}, state}
+
+          Volume.cleanup_change?(volume, current, owner, project) ->
+            {:ok, put_in(state.volumes[volume.incus_name].cleanup_owner, owner)}
+
+          true ->
+            {{:error, :invalid_volume_identity}, state}
+        end
+      end)
+    end
+
+    def create_instance(client, body, deadline) do
+      report(client, {:instance_create, body["name"]})
+
+      case Agent.get(agent(client), & &1.create_instance) do
+        :record_then_lose ->
+          :ok = ScriptedIncus.create_instance(client, body, deadline)
+          attach_volumes(client, body)
+          {:error, :uncertain}
+
+        reason ->
+          {:error, reason}
+      end
+    end
+
+    def delete_instance(client, instance, deadline) do
       report(client, {:instance_delete, instance})
-      :ok
+
+      case Agent.get(agent(client), & &1.delete_instance) do
+        :uncertain ->
+          {:error, :uncertain}
+
+        :ok ->
+          :ok = ScriptedIncus.delete_instance(client, instance, deadline)
+          ref = instance_ref(client, instance)
+          update_references(client, fn _, refs -> List.delete(refs, ref) end)
+      end
+    end
+
+    defp attach_volumes(client, body) do
+      sources = Enum.map(body["devices"], fn {_, device} -> device["source"] end)
+      ref = instance_ref(client, body["name"])
+
+      update_references(client, fn key, refs ->
+        if key in sources, do: [ref | refs], else: refs
+      end)
+    end
+
+    defp instance_ref(client, instance),
+      do: "/1.0/instances/" <> instance <> "?project=" <> client.connection.project
+
+    defp update_references(client, change) do
+      Agent.update(agent(client), fn state ->
+        volumes =
+          Map.new(state.volumes, fn {key, volume} ->
+            {key, %{volume | used_by: change.(key, volume.used_by)}}
+          end)
+
+        %{state | volumes: volumes}
+      end)
     end
 
     defp delete_result(nil, _), do: {:error, :not_found}
@@ -95,17 +181,36 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     end
   end
 
-  setup do
+  setup tags do
+    if tags[:qualified_mount], do: qualify_mounts!(tags.tmp_dir)
+
     engine = EngineFixture.start()
     context = EngineFixture.context(engine)
-    target = ScriptedIncus.target([])
+
+    target =
+      ScriptedIncus.target(
+        images: [
+          %{"fingerprint" => "fixture", "properties" => Images.handoff_properties(@id)}
+        ]
+      )
+
     {:ok, shared} = Volume.prepare("shared_data", %{"owned" => "keep"})
     observer = self()
 
     agent =
       start_supervised!(
         {Agent,
-         fn -> %{observer: observer, fail: nil, volumes: %{shared.incus_name => shared}} end}
+         fn ->
+           %{
+             observer: observer,
+             fail: nil,
+             fail_mark: nil,
+             create_instance: :rejected,
+             delete_instance: :ok,
+             delete_volume: :ok,
+             volumes: %{shared.incus_name => shared}
+           }
+         end}
       )
 
     client = %{target.client | context: %{target.client.context | private_state: agent}}
@@ -294,17 +399,7 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     assert {:ok, volume} = stored(fixture, "shared_data")
     assert volume.labels == %{"owned" => "keep"}
 
-    container = %Container{
-      id: String.duplicate("b", 64),
-      name: "web",
-      instance: "web",
-      config: realized.docker
-    }
-
-    assert :ok = Lifecycle.delete(fixture.native, container, deadline())
     assert count_volumes(fixture) == 4
-    assert :ok = Lifecycle.delete(fixture.native, %{container | autoremove: true}, deadline())
-    assert count_volumes(fixture) == 2
     assert {:ok, _} = stored(fixture, "fresh_data")
     assert {:ok, _} = stored(fixture, "shared_data")
   end
@@ -337,41 +432,231 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     assert count_volumes(fixture) == 1
   end
 
-  test "the staged rollback closure cannot remove a reusable named volume", fixture do
-    binds = ["aa_new:/one", "shared_data:/two"]
-
-    task =
-      stage(fixture, translate(create_body(%{"Binds" => binds}), %{}), fn _, rollback ->
-        rollback.()
-      end)
-
-    Enum.each(1..2, fn _ -> serve(fixture.engine, 404) end)
-    assert :ok = Task.await(task)
+  @tag qualified_mount: true, tmp_dir: true
+  test "native create rejection rolls back fresh storage and keeps the reusable volume",
+       fixture do
+    assert {:error, 500, "native engine: Incus refused the instance"} = create_rejected(fixture)
+    assert_received {:instance_create, _}
+    refute_received {:instance_create, _}
+    refute_received {:instance_delete, _}
     assert_received {:volume_delete, @pool, %Volume{name: "aa_new"}}
     refute_received {:volume_delete, _, _}
+    assert :error = stored(fixture, "aa_new")
     assert {:ok, _} = stored(fixture, "shared_data")
   end
 
-  test "an unconfirmed instance create retains staged volumes", fixture do
-    binds = ["aa_new:/one", "shared_data:/two"]
-    failure = {:error, 500, "native engine: the instance create outcome is unknown"}
+  @tag qualified_mount: true, tmp_dir: true
+  test "an uncertain create rolls back only after its exact instance is removed", fixture do
+    Agent.update(fixture.agent, &%{&1 | create_instance: :record_then_lose})
 
-    task =
-      stage(fixture, translate(create_body(%{"Binds" => binds}), %{}), fn _, _ ->
-        failure
-      end)
-
-    Enum.each(1..2, fn _ -> serve(fixture.engine, 404) end)
-    assert ^failure = Task.await(task)
-    assert_received {:volume_create, @pool, %Volume{name: "aa_new"}}
+    assert {:error, 500, message} = create_rejected(fixture)
+    assert message =~ "create outcome is unknown"
+    refute message =~ "cleanup could not be confirmed"
+    assert_received {:instance_create, instance}
+    assert_received {:instance_delete, ^instance}
+    refute_received {:instance_create, _}
+    refute_received {:instance_delete, _}
+    assert_received {:volume_delete, @pool, %Volume{name: "aa_new"}}
     refute_received {:volume_delete, _, _}
-    assert {:ok, _} = stored(fixture, "aa_new")
+
+    assert {:error, :not_found} =
+             Backend.get_instance(fixture.native.client, instance, deadline())
+
+    assert :error = stored(fixture, "aa_new")
     assert {:ok, _} = stored(fixture, "shared_data")
+  end
+
+  @tag qualified_mount: true, tmp_dir: true
+  test "an uncertain create and uncertain removal preserve the instance and volumes", fixture do
+    Agent.update(fixture.agent, fn state ->
+      %{state | create_instance: :record_then_lose, delete_instance: :uncertain}
+    end)
+
+    assert {:error, 500, message} = create_rejected(fixture)
+    assert message =~ "cleanup could not be confirmed"
+    assert_received {:instance_create, instance}
+    assert_received {:instance_delete, ^instance}
+    refute_received {:instance_create, _}
+    refute_received {:instance_delete, _}
+    refute_received {:volume_delete, _, _}
+    assert {:ok, %Volume{used_by: [_]}} = stored(fixture, "aa_new")
+    assert {:ok, %Volume{used_by: [_]}} = stored(fixture, "shared_data")
+  end
+
+  test "container removal leaves a recoverable exact intent after an uncertain volume delete",
+       fixture do
+    {id, [exclusive, shared]} = removed_fixture(fixture, [:exclusive, :shared])
+    Agent.update(fixture.agent, &%{&1 | delete_volume: :uncertain})
+
+    response = docker_remove(fixture, id, "true")
+    assert response.status == 503
+    assert Jason.decode!(response.resp_body)["message"] =~ "cleanup could not be confirmed"
+    assert_received {:volume_mark, @pool, name, ^id}
+    assert name == exclusive.name
+    refute_received {:volume_mark, _, _, _}
+    assert_received {:ports_changed, ^id, []}
+    assert_received {:volume_delete, @pool, %Volume{name: ^name, cleanup_owner: ^id}}
+    refute_received {:volume_delete, _, _}
+    assert {:ok, %Volume{cleanup_owner: ^id, used_by: []}} = stored(fixture, exclusive.name)
+    assert {:ok, %Volume{cleanup_owner: nil, used_by: [_]}} = stored(fixture, shared.name)
+
+    Agent.update(fixture.agent, &%{&1 | delete_volume: :ok})
+    assert {:ok, []} = Native.reap(fixture.context.target, timeout: 2_000)
+    assert_received {:volume_delete, @pool, %Volume{name: ^name, cleanup_owner: ^id}}
+    refute_received {:volume_delete, _, _}
+    assert :error = stored(fixture, exclusive.name)
+    assert {:ok, _} = stored(fixture, shared.name)
+    assert {:ok, _} = stored(fixture, "shared_data")
+  end
+
+  test "partial cleanup stays linked to its live owner and a later retain cancels only that intent",
+       fixture do
+    {id, [first, second]} = removed_fixture(fixture, [:exclusive, :exclusive])
+    Agent.update(fixture.agent, &%{&1 | fail_mark: {second.name, true}})
+    assert docker_remove(fixture, id, "true").status == 503
+    assert {:ok, %Volume{cleanup_owner: ^id}} = stored(fixture, first.name)
+    assert {:ok, %Volume{cleanup_owner: nil}} = stored(fixture, second.name)
+    refute_received {:instance_delete, _}
+    assert {:ok, []} = Native.reap(fixture.context.target, timeout: 2_000)
+    refute_received {:volume_delete, _, _}
+
+    Agent.update(fixture.agent, &%{&1 | fail_mark: {first.name, false}})
+    assert docker_remove(fixture, id, "false").status == 503
+    refute_received {:instance_delete, _}
+    assert {:ok, %Volume{cleanup_owner: ^id}} = stored(fixture, first.name)
+
+    Agent.update(fixture.agent, &%{&1 | fail_mark: nil})
+    assert docker_remove(fixture, id, "false").status == 204
+    assert {:ok, []} = Native.reap(fixture.context.target, timeout: 2_000)
+    refute_received {:volume_delete, _, _}
+    assert {:ok, %Volume{cleanup_owner: nil, used_by: []}} = stored(fixture, first.name)
+    assert {:ok, %Volume{cleanup_owner: nil, used_by: []}} = stored(fixture, second.name)
   end
 
   defp image(volumes), do: %{"Id" => @id, "Config" => %{"Volumes" => volumes}}
 
   defp create_body(host), do: %{"Image" => "image", "Cmd" => ["/bin/true"], "HostConfig" => host}
+
+  defp create_rejected(fixture) do
+    body = create_body(%{"Binds" => ["aa_new:/one", "shared_data:/two"]})
+
+    task =
+      Task.async(fn ->
+        Lifecycle.create(
+          fixture.context,
+          SelectNative,
+          %{},
+          Jason.encode!(body),
+          @api,
+          deadline()
+        )
+      end)
+
+    assert serve(fixture.engine, 200, Map.put(image(%{}), "Architecture", "arm64")) =~
+             "GET /v1.57/images/image/json "
+
+    Enum.each(~w(aa_new shared_data), fn name ->
+      assert serve(fixture.engine, 404) =~ "GET /v1.57/volumes/#{name} "
+    end)
+
+    Task.await(task)
+  end
+
+  defp removed_fixture(fixture, references) do
+    id = String.duplicate("b", 64)
+    instance = Container.instance_name(id)
+    project = fixture.native.client.connection.project
+    owner = Volume.owner_ref(id, project)
+
+    volumes =
+      Enum.map(references, fn type ->
+        {:ok, volume} = Volume.prepare(nil, %{})
+
+        refs =
+          if type == :shared,
+            do: [owner, "/1.0/instances/other?project=#{project}"],
+            else: [owner]
+
+        %{volume | used_by: refs}
+      end)
+
+    Agent.update(fixture.agent, fn state ->
+      Enum.reduce(volumes, state, &put_in(&2.volumes[&1.incus_name], &1))
+    end)
+
+    records = Enum.map(volumes, &%{"name" => &1.name, "created" => &1.created})
+    docker = %{"NativeAnonymousVolumes" => %{"pool" => @pool, "volumes" => records}}
+
+    config =
+      Container.keys(%{
+        id: id,
+        name: "fixture",
+        created: DateTime.utc_now(),
+        image_id: @id,
+        image_ref: "fixture",
+        labels: %{},
+        config: docker,
+        init: Target.digests()["aarch64"],
+        autoremove: false
+      })
+
+    listener = %{
+      "address" => "127.0.0.1",
+      "container_port" => 80,
+      "protocol" => "tcp",
+      "first" => 8280,
+      "last" => 8280,
+      "assigned" => 8280
+    }
+
+    row = %{
+      "name" => instance,
+      "status" => "Stopped",
+      "config" => Map.merge(config, Ports.config([listener])),
+      "devices" => Ports.devices([listener])
+    }
+
+    ScriptedIncus.update(fixture.native, &%{&1 | instances: [row]})
+    {id, volumes}
+  end
+
+  defp docker_remove(fixture, id, volumes) do
+    "DELETE"
+    |> Test.conn("/containers/#{id}?v=#{volumes}")
+    |> Conn.put_private(:opsmaru_containers_peer, {fixture.context, self()})
+    |> Plug.call(Plug.init(host: SelectNative))
+  end
+
+  defp qualify_mounts!(tmp_dir) do
+    file = Path.expand("../../lib/opsmaru/containers/native/target.ex", __DIR__)
+    readme = Path.expand("../../priv/native_init/README.md", __DIR__)
+    fixture_readme = Path.join(tmp_dir, "README.md")
+
+    File.write!(
+      fixture_readme,
+      File.read!(readme) <> "\nNative mounts V2: `#{Target.digests()["aarch64"]}`\n"
+    )
+
+    {Target, original, original_file} = :code.get_object_code(Target)
+
+    on_exit(fn ->
+      :code.purge(Target)
+      {:module, Target} = :code.load_binary(Target, original_file, original)
+      :code.soft_purge(Target)
+    end)
+
+    source =
+      Regex.replace(~r/^  @readme .+$/m, File.read!(file), "  @readme #{inspect(fixture_readme)}")
+
+    %{ignore_module_conflict: previous} = Code.compiler_options()
+    Code.compiler_options(ignore_module_conflict: true)
+
+    try do
+      [{Target, _}] = Code.compile_string(source, file)
+    after
+      Code.compiler_options(ignore_module_conflict: previous)
+    end
+  end
 
   defp translate(input, image_volumes) do
     assert {:ok, prepared} = Translate.prepare(input, &{:ok, "/mapped" <> &1}, false, nil, true)

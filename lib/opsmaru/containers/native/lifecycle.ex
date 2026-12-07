@@ -638,12 +638,25 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
       true ->
         with :ok <- remove_running(native, container, deadline),
-             :ok <- delete_instance(native, container, deadline),
-             _ <- Ports.notify(host, context, container, [], deadline),
-             :ok <- remove_volumes(native, container, truthy?(query["v"]), deadline) do
+             :ok <- remove_container(context, container, truthy?(query["v"]), host, deadline) do
           {:ok, 204}
         end
     end
+  end
+
+  defp remove_container(
+         %{target: %{native: native}} = context,
+         container,
+         volumes?,
+         host,
+         deadline
+       ) do
+    VolumeMounts.with_cleanup(native, container, volumes? or container.autoremove, deadline, fn ->
+      with :ok <- delete_instance(native, container, deadline) do
+        Ports.notify(host, context, container, [], deadline)
+        :ok
+      end
+    end)
   end
 
   defp remove_running(native, container, deadline) do
@@ -654,9 +667,9 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
   @doc false
   def delete(native, container, deadline) do
-    with :ok <- delete_instance(native, container, deadline) do
-      remove_volumes(native, container, false, deadline)
-    end
+    VolumeMounts.with_cleanup(native, container, container.autoremove, deadline, fn ->
+      delete_instance(native, container, deadline)
+    end)
   end
 
   # Incus can report an OCI instance as stopped a moment before it accepts
@@ -675,15 +688,15 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
           delete_error(container)
         end
 
+      {:error, :uncertain} ->
+        case native.backend.get_instance(native.client, container.instance, deadline) do
+          {:error, :not_found} -> :ok
+          _ -> delete_error(container)
+        end
+
       _ ->
         delete_error(container)
     end
-  end
-
-  defp remove_volumes(native, container, volumes?, deadline) do
-    if volumes? or container.autoremove,
-      do: VolumeMounts.remove_anonymous(native, container, deadline),
-      else: :ok
   end
 
   defp delete_error(container),

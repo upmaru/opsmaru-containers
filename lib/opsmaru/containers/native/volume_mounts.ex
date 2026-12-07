@@ -1,7 +1,7 @@
 defmodule Opsmaru.Containers.Native.VolumeMounts do
   @moduledoc false
 
-  alias Opsmaru.Containers.Native.{Volume, Volumes}
+  alias Opsmaru.Containers.Native.{Container, Volume, Volumes}
 
   @staging "/.opsmaru/mnt"
   @cleanup_key "NativeAnonymousVolumes"
@@ -208,17 +208,20 @@ defmodule Opsmaru.Containers.Native.VolumeMounts do
   defp record_cleanup(docker, pool, entries),
     do: Map.put(docker, @cleanup_key, %{"pool" => pool, "volumes" => entries})
 
-  def remove_anonymous(native, container, deadline) do
+  def with_cleanup(native, container, remove?, deadline, delete) do
     case Map.get(container.config, @cleanup_key) do
-      nil -> :ok
-      metadata -> remove_recorded(native, metadata, deadline)
+      nil -> delete.()
+      metadata -> cleanup_recorded(native, container.id, metadata, remove?, deadline, delete)
     end
   end
 
-  defp remove_recorded(
+  defp cleanup_recorded(
          %{storage_pool: pool} = native,
+         owner,
          %{"pool" => pool, "volumes" => records},
-         deadline
+         remove?,
+         deadline,
+         delete
        )
        when is_binary(pool) and is_list(records) do
     context = %{target: %{native: native}}
@@ -227,22 +230,82 @@ defmodule Opsmaru.Containers.Native.VolumeMounts do
       names = Enum.map(records, & &1["name"])
 
       Volumes.with_names(context, names, deadline, fn ->
-        remove_records(context, records, deadline)
+        delete_recorded(context, records, owner, remove?, deadline, delete)
       end)
     else
       unverified_cleanup()
     end
   end
 
-  defp remove_recorded(_, _, _), do: unverified_cleanup()
+  defp cleanup_recorded(_, _, _, _, _, _), do: unverified_cleanup()
 
-  defp remove_records(context, records, deadline) do
-    Enum.reduce_while(records, :ok, fn record, :ok ->
-      case remove_record(context, record, deadline) do
-        :ok -> {:cont, :ok}
+  defp delete_recorded(context, records, owner, remove?, deadline, delete) do
+    with {:ok, volumes} <- prepare_cleanup(context, records, owner, remove?, deadline),
+         :ok <- delete.() do
+      delete_pending(context, volumes, deadline)
+    end
+  end
+
+  defp prepare_cleanup(context, records, owner, remove?, deadline) do
+    Enum.reduce_while(records, {:ok, []}, fn %{"name" => name, "created" => generation},
+                                             {:ok, volumes} ->
+      with {:ok, volume} <- recorded_volume(context, name, generation, deadline),
+           {:ok, pending} <- prepare_volume(context, volume, owner, remove?, deadline) do
+        {:cont, {:ok, List.wrap(pending) ++ volumes}}
+      else
         error -> {:halt, error}
       end
     end)
+  end
+
+  defp recorded_volume(context, name, generation, deadline) do
+    case Volumes.lookup(context, name, deadline) do
+      {:ok, nil} -> {:ok, nil}
+      {:ok, %Volume{anonymous: true, created: ^generation} = volume} -> {:ok, volume}
+      _ -> unverified_cleanup()
+    end
+  end
+
+  defp prepare_volume(_, nil, _, _, _), do: {:ok, nil}
+
+  defp prepare_volume(%{target: %{native: native}} = context, volume, owner, remove?, deadline) do
+    sole_owner? = volume.used_by == [Volume.owner_ref(owner, native.client.connection.project)]
+
+    case {remove? and sole_owner?, volume.cleanup_owner} do
+      {true, ^owner} -> {:ok, volume}
+      {true, nil} -> change_cleanup(context, volume, owner, deadline)
+      {false, ^owner} -> clear_cleanup(context, volume, deadline)
+      _ -> {:ok, nil}
+    end
+  end
+
+  defp clear_cleanup(context, volume, deadline) do
+    with {:ok, _} <- change_cleanup(context, volume, nil, deadline), do: {:ok, nil}
+  end
+
+  defp change_cleanup(%{target: %{native: native}} = context, volume, owner, deadline) do
+    expected = %{volume | cleanup_owner: owner}
+
+    case native.backend.change_volume_cleanup(
+           native.client,
+           native.storage_pool,
+           volume,
+           owner,
+           deadline
+         ) do
+      :ok -> {:ok, expected}
+      {:error, :uncertain} -> observe_cleanup(context, expected, deadline)
+      _ -> unverified_cleanup()
+    end
+  end
+
+  defp observe_cleanup(context, expected, deadline) do
+    with {:ok, %Volume{} = current} <- Volumes.lookup(context, expected.name, deadline),
+         true <- Volume.same_identity?(expected, current) do
+      {:ok, current}
+    else
+      _ -> unverified_cleanup()
+    end
   end
 
   defp valid_record?(%{"name" => name, "created" => time})
@@ -253,22 +316,93 @@ defmodule Opsmaru.Containers.Native.VolumeMounts do
 
   defp valid_record?(_), do: false
 
-  defp remove_record(context, %{"name" => name, "created" => generation}, deadline) do
-    case Volumes.lookup(context, name, deadline) do
-      {:ok, nil} ->
-        :ok
+  defp delete_pending(context, volumes, deadline) do
+    results = Enum.map(volumes, &finish_remove(context, &1, deadline))
+    Enum.find(results, :ok, &(&1 != :ok))
+  end
 
-      {:ok, %Volume{anonymous: true, created: ^generation} = volume} ->
-        finish_remove(Volumes.delete_owned(context, volume, deadline))
+  defp finish_remove(context, volume, deadline) do
+    case Volumes.delete_owned(context, volume, deadline) do
+      result when result in [:ok, {:error, :not_found}] -> :ok
+      {:error, :in_use} -> retain_shared(context, volume, deadline)
+      {:error, :uncertain} -> confirm_removed(context, volume, deadline)
+      _ -> unverified_cleanup()
+    end
+  end
+
+  defp retain_shared(%{target: %{native: native}} = context, expected, deadline) do
+    owner = Volume.owner_ref(expected.cleanup_owner, native.client.connection.project)
+
+    with {:ok, %Volume{used_by: [_ | _]} = current} <-
+           observe_cleanup(context, expected, deadline),
+         true <- Enum.any?(current.used_by, &(&1 != owner)),
+         {:ok, nil} <- clear_cleanup(context, current, deadline) do
+      :ok
+    else
+      _ -> unverified_cleanup()
+    end
+  end
+
+  defp confirm_removed(context, volume, deadline) do
+    case Volumes.lookup(context, volume.name, deadline) do
+      {:ok, nil} -> :ok
+      _ -> unverified_cleanup()
+    end
+  end
+
+  # Only the host calls the reaper. Confirm the owner is gone directly, so an
+  # absent or unrecognized row in a listing never authorizes volume deletion.
+  def reap(%{storage_pool: pool} = native, deadline) when is_binary(pool) do
+    context = %{target: %{native: native}}
+
+    with {:ok, volumes} <- Volumes.list(context, deadline) do
+      results =
+        for %Volume{anonymous: true, cleanup_owner: owner} = volume <- volumes,
+            is_binary(owner) do
+          reap_locked(context, native, volume, deadline)
+        end
+
+      Enum.find(results, :ok, &(&1 != :ok))
+    end
+  end
+
+  def reap(_, _), do: :ok
+
+  defp reap_locked(context, native, volume, deadline) do
+    Volumes.with_names(context, [volume.name], deadline, fn ->
+      reap_volume(context, native, volume, deadline)
+    end)
+  end
+
+  defp reap_volume(context, native, expected, deadline) do
+    owner = Container.instance_name(expected.cleanup_owner)
+
+    case native.backend.get_instance(native.client, owner, deadline) do
+      {:error, :not_found} ->
+        case Volumes.lookup(context, expected.name, deadline) do
+          {:ok, %Volume{} = current} -> reap_observed(context, expected, current, deadline)
+          {:ok, nil} -> :ok
+          error -> error
+        end
+
+      {:ok, _, _} ->
+        :ok
 
       _ ->
         unverified_cleanup()
     end
   end
 
-  defp finish_remove(:ok), do: :ok
-  defp finish_remove({:error, status}) when status in [:not_found, :in_use], do: :ok
-  defp finish_remove(_), do: unverified_cleanup()
+  defp reap_observed(context, expected, current, deadline) do
+    if Volume.same_identity?(expected, current) do
+      case current.used_by do
+        [] -> finish_remove(context, current, deadline)
+        [_ | _] -> retain_shared(context, current, deadline)
+      end
+    else
+      :ok
+    end
+  end
 
   defp unverified_cleanup,
     do: {:error, 503, "native engine: anonymous volume cleanup could not be confirmed"}

@@ -251,6 +251,9 @@ defmodule Opsmaru.Containers.Native.Volumes do
       else: unconfirmed()
   end
 
+  defp backed(_, %Volume{cleanup_owner: owner, name: name}, _, _) when is_binary(owner),
+    do: conflict(name, "its anonymous cleanup is pending")
+
   defp backed(%{target: %{native: target}}, volume, deadline, result) do
     if target.backend.volume_backed?(
          target.client,
