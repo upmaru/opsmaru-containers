@@ -7,6 +7,8 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
   @digest String.duplicate("d", 64)
   @image_id "sha256:" <> @digest
+  @image_property "opsmaru.containers.image_id"
+  @handoff_property "opsmaru.containers.image_handoff_version"
   @work "/var/lib/opsmaru-containers/handoff"
   @workspace_prefix @work <> "/" <> @digest <> "."
   @workspace_template @workspace_prefix <> "XXXXXXXXXXXX"
@@ -38,10 +40,17 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
     context: context
   } do
     task = Task.async(fn -> Images.ensure(context, "nginx:1.29", "1.57", deadline()) end)
-    {head, _} = serve(engine, 200, Jason.encode!(%{"Id" => @image_id, "Architecture" => "arm64"}))
+
+    docker_image = %{
+      "Id" => @image_id,
+      "Architecture" => "arm64",
+      "Config" => %{"Volumes" => %{"/srv/data" => %{}}}
+    }
+
+    {head, _} = serve(engine, 200, Jason.encode!(docker_image))
     assert head =~ "GET /v1.57/images/nginx%3A1.29/json HTTP/1.1"
 
-    assert {:ok, %{fingerprint: "fp-new", image: %{"Id" => @image_id}}} = Task.await(task)
+    assert {:ok, %{fingerprint: "fp-new", image: ^docker_image}} = Task.await(task)
 
     assert_received {:incus, :list_images}
     assert_received {:incus, :list_images}
@@ -57,11 +66,18 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
     assert_received {:incus,
                      {:exec, "engine",
-                      ["sh", "-c", convert, "handoff", @image_id, "aarch64", dir]}}
+                      ["sh", "-c", convert, "handoff", @image_id, "aarch64", dir, metadata]}}
 
     assert String.starts_with?(dir, @workspace_prefix)
     assert convert =~ ~s(skopeo copy -q "docker-daemon:$id")
+
+    assert convert =~
+             ~s(umoci config --image "$dir/oci:img" --no-history --clear=config.volume\n) <>
+               "umoci unpack"
+
+    assert convert =~ "tar --xattrs --xattrs-include='user.*'"
     refute convert =~ @image_id
+    refute convert =~ "/srv/data"
     refute convert =~ "rm -rf"
     metadata_path = dir <> "/metadata.tar"
     rootfs_path = dir <> "/rootfs.tar.gz"
@@ -69,7 +85,14 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
     assert_received {:incus, {:stream_file, "engine", ^rootfs_path}}
 
     assert_received {:incus, {:import_image, properties, "metadata-tar", @rootfs}}
-    assert properties == %{"type" => "oci", "opsmaru.containers.image_id" => @image_id}
+
+    assert properties == %{
+             "type" => "oci",
+             @image_property => @image_id,
+             @handoff_property => "2"
+           }
+
+    assert Jason.decode!(metadata) == properties
     assert_received {:incus, {:exec, "engine", ["rm", "-rf", ^dir]}}
   end
 
@@ -77,11 +100,25 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
     context: context,
     native: native
   } do
-    ScriptedIncus.update(native, &%{&1 | images: [image("fp-old", @image_id)]})
+    ScriptedIncus.update(native, &%{&1 | images: [image("fp-current", @image_id)]})
 
-    assert {:ok, "fp-old"} = Images.ensure_image(context, @image_id, "arm64", deadline())
+    assert {:ok, "fp-current"} = Images.ensure_image(context, @image_id, "arm64", deadline())
     refute_received {:incus, {:exec, _, _}}
     refute_received :imported
+  end
+
+  test "old cache entries are replaced for new container creates only", %{
+    context: context,
+    native: native
+  } do
+    legacy = legacy_image("fp-legacy", @image_id)
+    newer = put_in(image("fp-other-format", @image_id), ["properties", @handoff_property], "3")
+    ScriptedIncus.update(native, &%{&1 | images: [legacy, newer]})
+
+    assert {:ok, "fp-new"} = Images.ensure_image(context, @image_id, "arm64", deadline())
+    assert_received :imported
+    assert_received {:incus, {:import_image, _, _, _}}
+    refute_received {:incus, {:delete_image, _}}
   end
 
   test "an image missing from the nested engine gets dockerd's own error", %{
@@ -129,7 +166,11 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
     ScriptedIncus.update(
       native,
-      &%{&1 | images: [], import: fn _, _, _ -> {:error, :uncertain} end}
+      &%{
+        &1
+        | images: [legacy_image("fp-legacy", @image_id)],
+          import: fn _, _, _ -> {:error, :uncertain} end
+      }
     )
 
     assert {:error, 500, message} = Images.ensure_image(context, @image_id, "arm64", deadline())
@@ -147,7 +188,7 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
     assert {:error, 500, _} = Images.ensure_image(context, @image_id, "arm64", deadline())
     refute_received :imported
-    assert_received {:incus, {:exec, "engine", ["sh", "-c", _, "handoff", _, _, dir]}}
+    assert_received {:incus, {:exec, "engine", ["sh", "-c", _, "handoff", _, _, dir, _]}}
     assert_received {:incus, {:exec, "engine", ["rm", "-rf", ^dir]}}
   end
 
@@ -199,7 +240,7 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
     deadline = System.monotonic_time(:millisecond) + 200
     assert {:error, 500, _} = Images.ensure_image(context, @image_id, "arm64", deadline)
-    assert_received {:incus, {:exec, "engine", ["sh", "-c", _, "handoff", _, _, dir]}}
+    assert_received {:incus, {:exec, "engine", ["sh", "-c", _, "handoff", _, _, dir, _]}}
     assert_received {:removed, ^dir}
   end
 
@@ -274,7 +315,7 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
       %{
         state
         | images: [
-            image("fp-used", @image_id),
+            legacy_image("fp-used", @image_id),
             image("fp-unused", "sha256:" <> String.duplicate("e", 64)),
             %{"fingerprint" => "fp-foreign", "properties" => %{"os" => "debian"}}
           ],
@@ -288,7 +329,10 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
   end
 
   defp image(fingerprint, image_id),
-    do: %{"fingerprint" => fingerprint, "properties" => %{Images.property() => image_id}}
+    do: %{"fingerprint" => fingerprint, "properties" => Images.handoff_properties(image_id)}
+
+  defp legacy_image(fingerprint, image_id),
+    do: %{"fingerprint" => fingerprint, "properties" => %{@image_property => image_id}}
 
   defp script_engine_files(engine_client, rootfs) do
     ScriptedIncus.update(engine_client, fn state ->
@@ -301,7 +345,7 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
           exec_success(@workspace_prefix <> suffix <> "\n")
 
-        instance, ["sh", "-c", _, "handoff", @image_id, "aarch64", dir] ->
+        instance, ["sh", "-c", _, "handoff", @image_id, "aarch64", dir, _properties] ->
           files = %{
             {instance, dir <> "/metadata.tar"} => "metadata-tar",
             {instance, dir <> "/rootfs.tar.gz"} => rootfs
@@ -328,7 +372,7 @@ defmodule Opsmaru.Containers.Native.ImagesTest do
 
     ScriptedIncus.update(engine_client, fn state ->
       exec = fn
-        instance, ["sh", "-c", _, "handoff", _, _, dir] = command ->
+        instance, ["sh", "-c", _, "handoff", _, _, dir, _] = command ->
           result = state.exec.(instance, command)
           send(test, {:converting, self(), dir})
           receive do: (:go -> result)

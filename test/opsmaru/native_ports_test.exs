@@ -73,7 +73,7 @@ defmodule Opsmaru.Containers.Native.PortsTest do
     native =
       ScriptedIncus.target(
         images: [
-          %{"fingerprint" => "fixture-image", "properties" => %{Images.property() => @image}}
+          %{"fingerprint" => "fixture-image", "properties" => Images.handoff_properties(@image)}
         ],
         on_state: &run_record/3
       )

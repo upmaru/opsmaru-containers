@@ -91,7 +91,7 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       ScriptedIncus.target(
         instances: [instance(@web, "web", "Running"), instance(@old, "old", "Stopped")],
         images: [
-          %{"fingerprint" => "fp-nginx", "properties" => %{Images.property() => @image_id}}
+          %{"fingerprint" => "fp-nginx", "properties" => Images.handoff_properties(@image_id)}
         ],
         files: %{
           {Container.instance_name(@web), @record} => record(1, nil, nil),
