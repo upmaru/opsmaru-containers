@@ -15,7 +15,8 @@ defmodule Opsmaru.Containers.Native.ExitHistory do
     case native.backend.read_file(native.client, instance, @path, @limit, deadline) do
       {:ok, data} -> parse(data)
       {:error, :not_found} -> {:ok, []}
-      {:error, _} -> {:error, :exit_history}
+      {:error, reason} when reason in [:too_large, :not_a_file] -> {:error, :exit_history}
+      {:error, _} = error -> error
     end
   end
 

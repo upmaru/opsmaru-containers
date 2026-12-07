@@ -432,6 +432,45 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
     end
   end
 
+  describe "restart policy create" do
+    unless System.get_env("OPSMARU_TEST_HEALTH_SHIM") do
+      @tag skip: "requires the exact Linux arm64 shim artifact in OPSMARU_TEST_HEALTH_SHIM"
+    end
+
+    test "the verified native route persists always and combines restart and inherited health",
+         %{context: context, engine: engine, native: native} do
+      path = System.fetch_env!("OPSMARU_TEST_HEALTH_SHIM")
+      {:ok, verified} = Target.new(native.client, %{"aarch64" => path})
+      context = with_native(context, %{verified | backend: ScriptedIncus})
+      policy = %{"Name" => "always", "MaximumRetryCount" => 0}
+      body = %{"Image" => "nginx", "HostConfig" => %{"RestartPolicy" => policy}}
+
+      task = Task.async(fn -> native_create_conn(context, "/v1.57/containers/create", body) end)
+      {head, ""} = serve(engine, 200, Jason.encode!(health_image()))
+      assert head =~ "GET /v1.57/images/nginx/json HTTP/1.1"
+
+      response = Task.await(task)
+      assert response.status == 201
+      id = Jason.decode!(response.resp_body)["Id"]
+      instance = Container.instance_name(id)
+
+      assert_received {:incus, {:push_file, ^instance, "/.opsmaru/spec.json", 0o600, bytes}}
+
+      assert %{
+               "version" => 2,
+               "restart" => %{"name" => "always", "maximum_retry_count" => 0},
+               "healthcheck" => %{"test" => ["CMD-SHELL", "/check"]}
+             } = Jason.decode!(bytes)
+
+      assert {:ok, %{"config" => %{"boot.autostart" => "false"}}, _} =
+               ScriptedIncus.get_instance(native.client, instance, deadline())
+
+      assert {200, body} = call(context, "GET", "/containers/#{id}/json")
+      assert body["HostConfig"]["RestartPolicy"] == policy
+      assert body["RestartCount"] == 0
+    end
+  end
+
   describe "start" do
     test "a start waits for the shim's new run and answers 204", %{
       context: context,
@@ -1098,11 +1137,12 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
     {head, request_body}
   end
 
-  defp health_create_conn(context, path, health) do
-    body = Jason.encode!(%{"Image" => "nginx", "Healthcheck" => health})
+  defp health_create_conn(context, path, health),
+    do: native_create_conn(context, path, %{"Image" => "nginx", "Healthcheck" => health})
 
+  defp native_create_conn(context, path, body) do
     "POST"
-    |> Test.conn(path, body)
+    |> Test.conn(path, Jason.encode!(body))
     |> Conn.put_req_header("content-type", "application/json")
     |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
     |> Plug.call(Plug.init(host: NativeHost))
