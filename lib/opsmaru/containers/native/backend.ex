@@ -26,6 +26,11 @@ defmodule Opsmaru.Containers.Native.Backend do
   @callback delete_image(Incus.t(), String.t(), deadline()) :: :ok | {:error, term()}
   @callback create_instance(Incus.t(), map(), deadline()) :: :ok | {:error, term()}
   @callback instance_state(Incus.t(), String.t(), deadline()) :: result(map())
+  @callback get_instance(Incus.t(), String.t(), deadline()) ::
+              {:ok, map(), binary()} | {:error, term()}
+  @callback patch_instance_devices(Incus.t(), String.t(), map(), binary(), deadline()) ::
+              :ok | {:error, term()}
+  @optional_callbacks get_instance: 3, patch_instance_devices: 5
   @doc "An Incus state change: `start`, `stop`, `freeze` or `unfreeze`."
   @callback update_state(Incus.t(), String.t(), String.t(), boolean(), deadline()) ::
               :ok | {:error, term()}
@@ -312,6 +317,39 @@ defmodule Opsmaru.Containers.Native.Incus do
       |> Incus.call("CreateInstance", %{}, body: body)
       |> await(client)
       |> ok()
+    end
+  end
+
+  @impl true
+  def get_instance(client, instance, deadline) do
+    with {:ok, client} <- scope(client, deadline) do
+      case Incus.call(client, "GetInstance", %{"name" => instance}) do
+        {:ok, %Response{metadata: %Model{data: data}, etag: etag}} -> {:ok, data, etag}
+        {:error, %Error{http_status: 404}} -> {:error, :not_found}
+        _ -> {:error, :unavailable}
+      end
+    end
+  end
+
+  @impl true
+  def patch_instance_devices(client, instance, body, etag, deadline) do
+    with {:ok, client} <- scope(client, deadline) do
+      case Incus.call(client, "PatchInstance", %{"name" => instance}, body: body, etag: etag) do
+        {:ok, %Response{type: "sync"}} ->
+          :ok
+
+        {:error, %Error{http_status: 412}} ->
+          {:error, :precondition}
+
+        {:error, %Error{http_status: 404}} ->
+          {:error, :not_found}
+
+        {:error, %Error{kind: :native, http_status: status}} when status in 400..499 ->
+          {:error, :rejected}
+
+        _ ->
+          {:error, :uncertain}
+      end
     end
   end
 

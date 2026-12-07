@@ -2,7 +2,7 @@ defmodule Opsmaru.Containers.Telemetry do
   @moduledoc """
   Optional `:telemetry` emission for the library.
 
-  The library emits:
+  Docker exchanges emit:
 
     * `[:opsmaru_containers, :docker, :exchange, :start]` - measurements
       `system_time`, `monotonic_time`; emitted in the adapter process before
@@ -26,6 +26,10 @@ defmodule Opsmaru.Containers.Telemetry do
   identity or context, the Incus client or target, bind sources, error
   messages or a refused path. `docs/embedding.md` ("Exchange telemetry")
   documents each value.
+
+  Failed native port notifications emit
+  `[:opsmaru_containers, :native, :ports_changed]`. Duration is in
+  milliseconds and metadata contains only the reason.
 
   `:telemetry` is an optional dependency. The implementation is chosen at
   compile time: without `:telemetry` every function is a no-op. Emission never

@@ -23,7 +23,7 @@ defmodule Opsmaru.Containers.Native.Translate do
             fn field -> field |> String.split(".") |> List.last() end
           )
 
-  alias Opsmaru.Containers.Native.{EndpointRequest, Signal, Target}
+  alias Opsmaru.Containers.Native.{EndpointRequest, PortRequest, Ports, Signal, Target}
 
   @init "/.opsmaru/init"
   @reserved "/.opsmaru"
@@ -62,13 +62,21 @@ defmodule Opsmaru.Containers.Native.Translate do
   def prepare(body, map_source, allow_managed? \\ false) do
     with {:ok, normalised} <- normalise_or_400(body),
          managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
-         :ok <- refused(refusals(normalised, managed?)),
+         port_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
+         :ok <- refused(refusals(normalised, managed?, port_fields)),
+         {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, allow_managed?),
          :ok <- image_given(normalised.top["Image"]),
          {:ok, devices, mounts} <- binds(normalised.host, map_source) do
       host = mapped_host(normalised.host, Enum.map(mounts, & &1["Source"]))
 
       {:ok,
-       Map.merge(normalised, %{host: host, binds: devices, mounts: mounts, managed?: managed?})}
+       Map.merge(normalised, %{
+         host: host,
+         binds: devices,
+         mounts: mounts,
+         managed?: managed?,
+         ports: ports
+       })}
     end
   end
 
@@ -107,16 +115,21 @@ defmodule Opsmaru.Containers.Native.Translate do
   its `log-opts`.
   """
   def finish(%{top: top, host: host} = prepared, image, log \\ Target.default_log()) do
-    with {:ok, process} <- process(top, host, image["Config"] || %{}) do
+    image_config = image["Config"] || %{}
+
+    with {:ok, process} <- process(top, host, image_config),
+         {:ok, ports} <-
+           PortRequest.plan(prepared.ports, top["ExposedPorts"], image_config["ExposedPorts"]) do
       {:ok,
        %{
          spec: Map.put(process.spec, "log", log(host["LogConfig"], log)),
          hostname: present(top["Hostname"]),
-         config: Map.merge(oci(), limits(host)),
-         devices: Map.merge(network(top, host), prepared.binds),
+         config: oci() |> Map.merge(limits(host)) |> Map.merge(Ports.config(ports)),
+         devices:
+           network(top, host) |> Map.merge(prepared.binds) |> Map.merge(Ports.devices(ports)),
          labels: process.labels,
          autoremove: host["AutoRemove"] == true,
-         docker: docker(top, host, process, prepared.mounts, image)
+         docker: docker(top, host, process, prepared.mounts, image_config, prepared.ports)
        }}
     end
   end
@@ -178,10 +191,14 @@ defmodule Opsmaru.Containers.Native.Translate do
 
   # -- Refusals --------------------------------------------------------------
 
-  defp refusals(%{top: top, host: host, net: net, unknown: unknown}, managed? \\ false) do
+  defp refusals(
+         %{top: top, host: host, net: net, unknown: unknown},
+         managed? \\ false,
+         port_fields \\ []
+       ) do
     fields =
       by_class(top, "") ++
-        by_class(host, "HostConfig.") ++
+        by_class(host, "HostConfig.", port_fields) ++
         by_class(net, "NetworkingConfig.") ++
         for({field, value} <- unknown, not default?(field, value), do: field) ++
         values(top, host, net, managed?)
@@ -189,10 +206,10 @@ defmodule Opsmaru.Containers.Native.Translate do
     fields |> Enum.uniq() |> Enum.sort()
   end
 
-  defp by_class(object, prefix) do
+  defp by_class(object, prefix, permitted \\ []) do
     for {name, value} <- object,
         field = prefix <> name,
-        class(field) == "refused",
+        class(field) == "refused" and field not in permitted,
         not default?(field, value),
         do: field
   end
@@ -620,26 +637,26 @@ defmodule Opsmaru.Containers.Native.Translate do
   # -- Inspect configuration -----------------------------------------------------
 
   # What inspect needs later, kept in `user.opsmaru.containers.config`.
-  defp docker(top, host, process, mounts, image) do
+  defp docker(top, host, process, mounts, image, ports) do
     [path | args] = process.spec["argv"]
 
     %{
       "Path" => path,
       "Args" => args,
       "Mounts" => mounts,
-      "Config" => docker_config(top, process, image["Config"] || %{}),
-      "HostConfig" => docker_host(host)
+      "Config" => docker_config(top, process, image, ports),
+      "HostConfig" => Map.merge(docker_host(host), PortRequest.config(ports))
     }
   end
 
-  defp docker_config(top, process, config) do
+  defp docker_config(top, process, config, ports) do
     %{
       "Domainname" => "",
       "User" => process.spec["user"],
       "AttachStdin" => false,
       "AttachStdout" => top["AttachStdout"] == true,
       "AttachStderr" => top["AttachStderr"] == true,
-      "ExposedPorts" => top["ExposedPorts"] || config["ExposedPorts"],
+      "ExposedPorts" => docker_exposed_ports(top, config, ports),
       "Tty" => false,
       "OpenStdin" => false,
       "StdinOnce" => false,
@@ -655,6 +672,13 @@ defmodule Opsmaru.Containers.Native.Translate do
       "StopTimeout" => top["StopTimeout"]
     }
   end
+
+  defp docker_exposed_ports(top, config, %{publish_all: true}) do
+    {:ok, exposed} = PortRequest.exposed_ports(top["ExposedPorts"], config["ExposedPorts"])
+    exposed
+  end
+
+  defp docker_exposed_ports(top, config, _), do: top["ExposedPorts"] || config["ExposedPorts"]
 
   @host_defaults %{
     "Memory" => 0,

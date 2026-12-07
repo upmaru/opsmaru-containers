@@ -46,6 +46,8 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       exec: nil,
       import: nil,
       on_state: fn _, _, state -> state end,
+      start_error: nil,
+      port_updates: [],
       on_subscribe: & &1,
       events: [],
       image_files: [],
@@ -224,6 +226,56 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   @impl true
+  def get_instance(client, instance, _deadline) do
+    report(client, {:get_instance, instance})
+
+    case Enum.find(get(client, :instances), &(&1["name"] == instance)) do
+      nil -> {:error, :not_found}
+      row -> {:ok, row, device_etag(row)}
+    end
+  end
+
+  @impl true
+  def patch_instance_devices(client, instance, patch, etag, _deadline) do
+    report(client, {:patch_instance_devices, instance, patch, etag})
+
+    Agent.get_and_update(client.server, fn state ->
+      case Enum.find(state.instances, &(&1["name"] == instance)) do
+        nil -> {{:error, :not_found}, state}
+        row -> apply_devices(state, instance, row, patch, etag)
+      end
+    end)
+  end
+
+  defp apply_devices(state, instance, row, patch, etag) do
+    case {etag == device_etag(row), state.port_updates} do
+      {false, _} ->
+        {{:error, :precondition}, state}
+
+      {true, [:precondition | rest]} ->
+        {{:error, :precondition}, %{state | port_updates: rest}}
+
+      {true, [:lost | rest]} ->
+        {{:error, :uncertain}, %{state | port_updates: rest}}
+
+      {true, precanned} ->
+        updated =
+          put_instance(state, instance, fn row ->
+            row
+            |> Map.update!("config", &Map.merge(&1, patch["config"]))
+            |> Map.update!("devices", &Map.merge(&1, patch["devices"]))
+          end)
+
+        case precanned do
+          [:lost_after_write | rest] -> {{:error, :uncertain}, %{updated | port_updates: rest}}
+          _ -> {:ok, updated}
+        end
+    end
+  end
+
+  defp device_etag(row), do: Integer.to_string(:erlang.phash2(row))
+
+  @impl true
   def instance_state(client, instance, _deadline) do
     report(client, {:instance_state, instance})
 
@@ -252,10 +304,16 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       "unfreeze" => "Running"
     }
 
-    Agent.update(client.server, fn state ->
-      state = put_status(state, instance, status[action])
-      state.on_state.(instance, action, state)
-    end)
+    case get(client, :start_error) do
+      {:error, _} = error when action == "start" ->
+        error
+
+      _ ->
+        Agent.update(client.server, fn state ->
+          state = put_status(state, instance, status[action])
+          state.on_state.(instance, action, state)
+        end)
+    end
   end
 
   @doc "Set an instance's status in a state map."

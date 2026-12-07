@@ -14,6 +14,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     Listing,
     Names,
     Networks,
+    Ports,
     Resolver,
     RunRecord,
     Shim,
@@ -56,6 +57,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
              mapper(host, context, deadline),
              Networks.configured?(context)
            ),
+         :ok <- Ports.authorize(native, prepared.ports, deadline),
          {:ok, endpoints} <- Endpoints.prepare(prepared, context, body, api_version, deadline),
          {:ok, containers} <- Resolver.containers(context, deadline),
          :nested <- Names.check_native(containers, name, :create),
@@ -258,7 +260,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   Starts a container and waits until the shim reports the run started or
   failed. A failed `execve` is answered as dockerd answers it.
   """
-  def start(context, container, deadline) do
+  def start(context, container, deadline, host \\ nil) do
     native = context.target.native
 
     cond do
@@ -270,8 +272,11 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
       true ->
         with {:ok, previous} <- record(native, container, deadline),
-             {:ok, record} <- start_run(native, container, run(previous), deadline) do
-          start_result(record)
+             {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
+             {:ok, record} <- start_run(native, container, run(previous), deadline, bindings),
+             {:ok, 204} = result <- start_result(record) do
+          Ports.notify_current(host, context, container, bindings, deadline)
+          result
         end
     end
   end
@@ -286,10 +291,19 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
   # Incus may report a failed start when the entrypoint exits at once. The
   # shim's record, when it wrote one, still says why.
-  defp start_run(native, container, previous, deadline) do
-    case change(native, container, "start", false, deadline) do
+  defp start_run(native, container, previous, deadline, bindings) do
+    outcome =
+      native.backend.update_state(native.client, container.instance, "start", false, deadline)
+
+    case start_outcome(outcome, container, bindings) do
       :ok ->
         started(native, container, previous, deadline)
+
+      {:occupied, error} ->
+        case await_stopped(native, container, deadline) do
+          :ok -> error
+          :timeout -> change_result(outcome, container, "start")
+        end
 
       error ->
         case new_run(native, container, previous, deadline) do
@@ -298,6 +312,15 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         end
     end
   end
+
+  defp start_outcome({:error, reason} = outcome, container, bindings) do
+    case Ports.allocated_error(reason, bindings) do
+      nil -> change_result(outcome, container, "start")
+      error -> {:occupied, error}
+    end
+  end
+
+  defp start_outcome(outcome, container, _), do: change_result(outcome, container, "start")
 
   defp started(native, container, previous, deadline) do
     with {:ok, :pending} <- new_run(native, container, previous, deadline),
@@ -358,11 +381,12 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   # -- Stop, kill, restart -------------------------------------------------------
 
   @doc "Docker stop: the stop signal through the shim, SIGKILL after `t`."
-  def stop(context, container, query, deadline) do
+  def stop(context, container, query, deadline, host \\ nil) do
     with {:ok, timeout} <- stop_timeout(query["t"], container),
          {:ok, signal} <- optional_signal(query["signal"]),
          {:running, true} <- {:running, container.status in ["Frozen" | @running]},
          :ok <- halt(context.target.native, container, signal, timeout, deadline) do
+      Ports.notify(host, context, container, [], deadline)
       {:ok, 204}
     else
       {:running, false} -> {:ok, 304}
@@ -371,14 +395,15 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   end
 
   @doc "Docker restart: stop with the same rules, then start."
-  def restart(context, container, query, deadline) do
+  def restart(context, container, query, deadline, host \\ nil) do
     native = context.target.native
 
     with {:ok, timeout} <- stop_timeout(query["t"], container),
          {:ok, signal} <- optional_signal(query["signal"]),
          :ok <- restart_halt(native, container, signal, timeout, deadline),
+         _ <- Ports.notify(host, context, container, [], deadline),
          {:ok, status} when status in [204, 304] <-
-           start(context, %{container | status: "Stopped"}, deadline) do
+           start(context, %{container | status: "Stopped"}, deadline, host) do
       {:ok, 204}
     end
   end
@@ -408,13 +433,19 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   end
 
   @doc "Docker kill: any signal through the shim; SIGKILL falls back to a forced stop."
-  def kill(context, container, query, deadline) do
+  def kill(context, container, query, deadline, host \\ nil) do
     native = context.target.native
     value = if query["signal"] in [nil, ""], do: "SIGKILL", else: query["signal"]
 
     case Signal.parse(value) do
-      :error -> {:error, 400, "Invalid signal: #{value}"}
-      {:ok, signal} -> deliver(native, container, signal, deadline)
+      :error ->
+        {:error, 400, "Invalid signal: #{value}"}
+
+      {:ok, signal} ->
+        with {:ok, 204} = result <- deliver(native, container, signal, deadline) do
+          Ports.notify_current(host, context, container, Ports.plan(container), deadline)
+          result
+        end
     end
   end
 
@@ -507,7 +538,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   # -- Remove ----------------------------------------------------------------------
 
   @doc "Docker remove: a running container needs `force`, which kills it first."
-  def remove(context, container, query, deadline) do
+  def remove(context, container, query, deadline, host \\ nil) do
     native = context.target.native
 
     cond do
@@ -522,6 +553,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
       true ->
         with :ok <- remove_running(native, container, deadline),
              :ok <- delete(native, container, deadline) do
+          Ports.notify(host, context, container, [], deadline)
           {:ok, 204}
         end
     end
@@ -650,7 +682,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
   defp network_settings(container, mode, state) do
     networks = container.networks || legacy_networks(mode, state)
-    %{"Networks" => networks, "Ports" => %{}, "SandboxID" => "", "SandboxKey" => ""}
+    ports = container |> Ports.active(state["status"]) |> Ports.inspect_ports()
+    %{"Networks" => networks, "Ports" => ports, "SandboxID" => "", "SandboxKey" => ""}
   end
 
   defp legacy_networks(mode, state) do
@@ -726,12 +759,19 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   end
 
   defp change(native, container, action, force, deadline) do
-    case native.backend.update_state(native.client, container.instance, action, force, deadline) do
-      :ok -> :ok
-      {:error, :not_found} -> {:error, 404, "No such container: #{container.id}"}
-      _ -> {:error, 500, "native engine: Incus could not #{action} container #{container.id}"}
-    end
+    outcome =
+      native.backend.update_state(native.client, container.instance, action, force, deadline)
+
+    change_result(outcome, container, action)
   end
+
+  defp change_result(:ok, _, _), do: :ok
+
+  defp change_result({:error, :not_found}, container, _),
+    do: {:error, 404, "No such container: #{container.id}"}
+
+  defp change_result(_, container, action),
+    do: {:error, 500, "native engine: Incus could not #{action} container #{container.id}"}
 
   @doc false
   def patch(native, container, config, deadline) do

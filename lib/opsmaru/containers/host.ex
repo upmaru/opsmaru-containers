@@ -25,8 +25,10 @@ defmodule Opsmaru.Containers.Host do
   @doc """
   Receives the bound ports for a native container after a lifecycle change.
 
-  The list is empty when the container has no bound ports. The callback's
-  result does not change the Docker response.
+  Each binding has `IP`, `PrivatePort`, `PublicPort` and `Type` keys, as in
+  Docker's container listing. These are the Incus guest's listeners. The
+  list is empty when the container has no bound ports. The callback's result
+  does not change the Docker response.
   """
   @callback ports_changed(Context.t(), container_id :: String.t(), ports :: list()) :: term()
 

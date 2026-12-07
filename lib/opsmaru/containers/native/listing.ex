@@ -9,7 +9,7 @@ defmodule Opsmaru.Containers.Native.Listing do
   # native project has containers, so a listing is never silently partial.
 
   alias Opsmaru.Containers.Docker.EngineRequest
-  alias Opsmaru.Containers.Native.{Lifecycle, RunRecord}
+  alias Opsmaru.Containers.Native.{Lifecycle, Ports, RunRecord}
 
   @list_filters ~w(id name label status ancestor exited)
   @prune_filters ~w(until label label!)
@@ -169,7 +169,7 @@ defmodule Opsmaru.Containers.Native.Listing do
       "ImageID" => container.image_id,
       "Command" => command(config["Path"], config["Args"]),
       "Created" => DateTime.to_unix(container.created),
-      "Ports" => [],
+      "Ports" => container |> Ports.active(container.status) |> Ports.list_ports(),
       "Labels" => container.labels,
       "State" => state.state,
       "Status" => state.status,
