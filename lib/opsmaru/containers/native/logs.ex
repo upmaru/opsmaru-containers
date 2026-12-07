@@ -9,7 +9,7 @@ defmodule Opsmaru.Containers.Native.Logs do
   # when its instance stops, and the library never keeps one open on a
   # stopped instance, because that holds up the instance's next start.
 
-  alias Opsmaru.Containers.Native.{Exec, Lifecycle, LogRecord, Pipe, RunRecord}
+  alias Opsmaru.Containers.Native.{Exec, Lifecycle, LogRecord, Pipe, RestartPolicy, RunRecord}
 
   @dir "/.opsmaru/logs"
   @chunk 262_144
@@ -128,9 +128,14 @@ defmodule Opsmaru.Containers.Native.Logs do
 
   defp followed_run(native, container, options, true, deadline) do
     with {:ok, record} <- Lifecycle.record(native, container, deadline) do
-      {:ok, Map.put(options, :run, current_run(record))}
+      restarts? = RestartPolicy.active?(container)
+      run = if restarts?, do: continuous_run(record), else: current_run(record)
+      {:ok, Map.merge(options, %{run: run, restart_follow?: restarts?})}
     end
   end
+
+  defp continuous_run(%RunRecord{version: 2, restarting: true, run: run}), do: run
+  defp continuous_run(record), do: current_run(record)
 
   defp current_run(%RunRecord{run: run, finished_at: nil, error: nil}), do: run
   defp current_run(%RunRecord{run: run}), do: run + 1
@@ -139,21 +144,23 @@ defmodule Opsmaru.Containers.Native.Logs do
   # An SFTP session open on an instance holds up Incus's stop of it (and its
   # start) until the session ends. Followers therefore read the run record
   # over their own session on every poll, and close the session as soon as
-  # the run they follow has finished, before Incus stops the instance.
-  defp finished?(native, session, run) do
+  # the final run has finished, before Incus stops the instance. Logs may
+  # follow in-instance retries. Attach still ends at the requested run.
+  defp finished?(native, session, run, restarts? \\ false) do
     case native.backend.sftp_read(session, RunRecord.path(), 0, RunRecord.limit()) do
-      {:ok, data} ->
-        case RunRecord.parse(data) do
-          %RunRecord{run: recorded} when recorded > run -> true
-          %RunRecord{run: ^run, finished_at: nil, error: nil} -> false
-          %RunRecord{run: ^run} -> true
-          _ -> false
-        end
-
-      _ ->
-        false
+      {:ok, data} -> ended_run?(RunRecord.parse(data), run, restarts?)
+      _ -> false
     end
   end
+
+  defp ended_run?(%RunRecord{version: 2, run: recorded} = record, run, true)
+       when recorded >= run,
+       do: not record.restarting and (record.finished_at != nil or record.error != nil)
+
+  defp ended_run?(%RunRecord{run: recorded}, run, _) when recorded > run, do: true
+  defp ended_run?(%RunRecord{run: run, finished_at: nil, error: nil}, run, _), do: false
+  defp ended_run?(%RunRecord{run: run}, run, _), do: true
+  defp ended_run?(_, _, _), do: false
 
   # Waits, holding no session, until the instance has stopped.
   defp until_stopped(native, container, emit, deadline) do
@@ -213,7 +220,7 @@ defmodule Opsmaru.Containers.Native.Logs do
   end
 
   defp followed({:ok, _, position}, native, container, session, _, options, emit, deadline) do
-    if finished?(native, session, options.run) do
+    if finished?(native, session, options.run, options.restart_follow?) do
       close(native, session)
 
       with :ok <- until_stopped(native, container, emit, deadline),

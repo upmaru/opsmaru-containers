@@ -21,6 +21,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     Networks,
     Ports,
     Resolver,
+    RestartPolicy,
     RunRecord,
     Shim,
     Signal,
@@ -67,7 +68,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
              Networks.configured?(context),
              health_version,
              mounts: Target.mounts_supported?(native),
-             attach: Target.attach_configured?(native)
+             attach: Target.attach_configured?(native),
+             restart: Target.restart_policies?(native)
            ),
          :ok <- Ports.authorize(native, prepared.ports, deadline),
          {:ok, endpoints} <- Endpoints.prepare(prepared, context, body, api_version, deadline),
@@ -80,6 +82,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, prepared} <- mount_shim(prepared, shim),
          {:ok, translated} <- Translate.finish(prepared, image, native.log, shim.sha256),
          {:ok, translated} <- HealthRequest.apply(translated, prepared.health, image, shim),
+         {:ok, translated} <- RestartPolicy.apply(translated, prepared.restart, shim),
          {:ok, fingerprint} <-
            Images.ensure_image(context, image["Id"], image["Architecture"], deadline) do
       attributes = %{
@@ -360,7 +363,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, record} <- start_run(native, container, previous, deadline, bindings),
          {:ok, 204} = result <- start_result(record) do
       Ports.notify_current(host, context, container, bindings, deadline)
-      result
+
+      with :ok <- RestartPolicy.started(native, container, record, deadline), do: result
     end
   end
 
@@ -776,7 +780,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
       "HostsPath" => "",
       "LogPath" => "",
       "Name" => "/" <> container.name,
-      "RestartCount" => 0,
+      "RestartCount" => restart_count(container, record),
       "Driver" => "incus",
       "Platform" => "linux",
       "MountLabel" => "",
@@ -790,6 +794,11 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
       "NetworkSettings" => network_settings(container, host_config["NetworkMode"], state)
     }
   end
+
+  defp restart_count(container, %RunRecord{version: 2, restart_count: count}),
+    do: if(RestartPolicy.active?(container), do: count, else: 0)
+
+  defp restart_count(_, _), do: 0
 
   defp docker_state(container, record) do
     summary = Listing.state(container, record, DateTime.utc_now())
@@ -805,9 +814,9 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
     %{
       "Status" => summary.state,
-      "Running" => summary.state in ["running", "paused"],
+      "Running" => summary.state in ["running", "paused", "restarting"],
       "Paused" => summary.state == "paused",
-      "Restarting" => false,
+      "Restarting" => summary.state == "restarting",
       "OOMKilled" => match?(%RunRecord{oom_killed: true}, record) and finished?,
       "Dead" => false,
       "Pid" => pid(summary.state, record),

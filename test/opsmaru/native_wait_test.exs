@@ -80,6 +80,95 @@ defmodule Opsmaru.Containers.Native.WaitTest do
     Wait.close(waiter)
   end
 
+  test "next-exit finds the subscribed run after several in-instance restarts", fixture do
+    restart_record(fixture.native, 1, nil)
+
+    assert {:ok, waiter} =
+             Wait.begin(
+               fixture.context,
+               restart_container(fixture.native),
+               :next_exit,
+               deadline()
+             )
+
+    assert waiter.target_run == 1
+
+    history = exit_line(1, 7) <> exit_line(2, 19) <> ~s({"version":)
+    restart_record(fixture.native, 3, nil, history: history)
+
+    assert {:ok, %{"StatusCode" => 7}} = Wait.run(waiter, deadline(), fn -> false end)
+    Wait.close(waiter)
+  end
+
+  test "next-exit joins the upcoming run during a restart delay", fixture do
+    restart_record(fixture.native, 1, 7, restarting: true)
+
+    assert {:ok, waiter} =
+             Wait.begin(
+               fixture.context,
+               restart_container(fixture.native),
+               :next_exit,
+               deadline()
+             )
+
+    assert waiter.target_run == 2
+
+    restart_record(fixture.native, 2, 19, restarting: true)
+    assert {:ok, %{"StatusCode" => 19}} = Wait.run(waiter, deadline(), fn -> false end)
+    Wait.close(waiter)
+  end
+
+  test "next-exit reports compacted history separately from malformed committed records",
+       fixture do
+    restart_record(fixture.native, 1, nil)
+
+    assert {:ok, waiter} =
+             Wait.begin(
+               fixture.context,
+               restart_container(fixture.native),
+               :next_exit,
+               deadline()
+             )
+
+    restart_record(fixture.native, 3, nil, history: exit_line(2, 19))
+
+    assert {:ok,
+            %{"StatusCode" => 137, "Error" => %{"Message" => "native: exit status not recorded"}}} =
+             Wait.run(waiter, deadline(), fn -> false end)
+
+    restart_record(fixture.native, 3, nil, history: exit_line(1, 7) <> exit_line(1, 19))
+
+    assert {:error, 500, "native engine: the exit history is malformed"} =
+             Wait.run(waiter, deadline(), fn -> false end)
+
+    Wait.close(waiter)
+  end
+
+  test "not-running waits for the instance's final stop across internal retries", fixture do
+    restart_record(fixture.native, 1, 7, restarting: true)
+
+    assert {:ok, waiter} =
+             Wait.begin(
+               fixture.context,
+               restart_container(fixture.native),
+               :not_running,
+               deadline()
+             )
+
+    task = Task.async(fn -> Wait.run(waiter, deadline(), fn -> false end) end)
+    assert Task.yield(task, 150) == nil
+
+    restart_record(fixture.native, 2, 0, status: "Stopped")
+
+    ScriptedIncus.event(
+      fixture.native,
+      ScriptedIncus.lifecycle(@web_instance, "instance-stopped")
+    )
+
+    assert {:ok, %{"StatusCode" => 0}} = Task.await(task)
+    Wait.close(waiter)
+  end
+
   test "a stopped instance whose run has no exit record answers 137 with the reason", %{
     context: context,
     native: native
@@ -346,6 +435,48 @@ defmodule Opsmaru.Containers.Native.WaitTest do
       })
 
     %{"name" => Container.instance_name(id), "status" => status, "config" => keys}
+  end
+
+  defp restart_container(native) do
+    container = container(native, @web)
+    host = %{"RestartPolicy" => %{"Name" => "on-failure", "MaximumRetryCount" => 2}}
+    %{container | config: Map.put(container.config, "HostConfig", host)}
+  end
+
+  defp restart_record(native, run, code, options \\ []) do
+    record =
+      exit_fields(run, code)
+      |> Map.put("pid", 5)
+      |> Map.put("restarting", Keyword.get(options, :restarting, false))
+      |> Jason.encode!()
+
+    ScriptedIncus.update(native, fn state ->
+      state =
+        state
+        |> ScriptedIncus.put_file(@web_instance, @record, record)
+        |> ScriptedIncus.put_status(@web_instance, Keyword.get(options, :status, "Running"))
+
+      case Keyword.fetch(options, :history) do
+        {:ok, history} ->
+          ScriptedIncus.put_file(state, @web_instance, "/.opsmaru/state/exits.log", history)
+
+        :error ->
+          state
+      end
+    end)
+  end
+
+  defp exit_line(run, code), do: Jason.encode!(exit_fields(run, code)) <> "\n"
+
+  defp exit_fields(run, code) do
+    %{
+      "version" => 2,
+      "run" => run,
+      "started_at" => "2026-11-27T10:00:00Z",
+      "finished_at" => if(code, do: "2026-11-27T10:00:04Z"),
+      "exit_code" => code,
+      "oom_killed" => false
+    }
   end
 
   defp record(run, code) do

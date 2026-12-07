@@ -245,6 +245,48 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       assert frames(conn.resp_body) == [{1, "one\n"}, {1, "three\n"}, {1, "last\n"}]
     end
 
+    test "follow streams both child runs through backoff and closes at the final exit", %{
+      context: context,
+      native: native
+    } do
+      host = %{"RestartPolicy" => %{"Name" => "on-failure", "MaximumRetryCount" => 1}}
+
+      ScriptedIncus.update(native, fn state ->
+        %{
+          state
+          | instances:
+              Enum.map(state.instances, fn
+                %{"name" => @web_instance} -> instance(@web, "web", "Running", host)
+                other -> other
+              end)
+        }
+        |> ScriptedIncus.put_file(@web_instance, @record, restart_record(1, nil, false))
+      end)
+
+      task = Task.async(fn -> logs(context, "web", "stdout=1&follow=1") end)
+      assert_receive {:incus, {:sftp_open, @web_instance}}, 1_000
+
+      ScriptedIncus.update(
+        native,
+        &ScriptedIncus.put_file(&1, @web_instance, @record, restart_record(1, 7, true))
+      )
+
+      assert Task.yield(task, 350) == nil
+      refute_received {:incus, {:sftp_close, @web_instance}}
+
+      ScriptedIncus.update(native, fn state ->
+        state
+        |> put_log(@web_instance, log(3), file([rec(:stdout, 2, @t + 3_000_000_000, "retry\n")]))
+        |> ScriptedIncus.put_file(@web_instance, @record, restart_record(2, 0, false))
+      end)
+
+      assert_receive {:incus, {:sftp_close, @web_instance}}, 1_500
+      assert Task.yield(task, 0) == nil
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Stopped"))
+
+      assert frames(Task.await(task).resp_body) == [{1, "one\n"}, {1, "three\n"}, {1, "retry\n"}]
+    end
+
     @tag :capture_log
     test "a cancelled follow over Plug.Cowboy ends after its records, with no terminating chunk",
          %{context: context, native: native} do
@@ -700,6 +742,13 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       "oom_killed" => false,
       "error" => nil
     })
+  end
+
+  defp restart_record(run, code, restarting) do
+    run_record(run, code)
+    |> Jason.decode!()
+    |> Map.merge(%{"version" => 2, "restarting" => restarting})
+    |> Jason.encode!()
   end
 
   defp instance(id, name, status, host_config) do

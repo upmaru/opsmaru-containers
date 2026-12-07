@@ -29,6 +29,7 @@ defmodule Opsmaru.Containers.Native.Translate do
     MountRequest,
     PortRequest,
     Ports,
+    RestartPolicy,
     Signal,
     Target
   }
@@ -75,16 +76,18 @@ defmodule Opsmaru.Containers.Native.Translate do
         health_version \\ nil,
         options \\ []
       ) do
+    allow_restart? = Keyword.get(options, :restart, false)
+
     with {:ok, normalised} <- normalise_or_400(body),
          managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
          port_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
          {:ok, translated, mount_plan} <-
            mount_plan(normalised, Keyword.get(options, :mounts, false)),
          attach_fields = if(Keyword.get(options, :attach, false), do: @attach_fields, else: []),
+         checked = without_restart(translated, allow_restart?),
          :ok <-
-           refused(
-             refusals(translated, managed?, port_fields, health_version != nil, attach_fields)
-           ),
+           refused(refusals(checked, managed?, port_fields, health_version != nil, attach_fields)),
+         {:ok, restart} <- RestartPolicy.prepare(normalised.host, allow_restart?),
          {:ok, health} <- HealthRequest.prepare(normalised.top, health_version),
          {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, allow_managed?),
          :ok <- image_given(normalised.top["Image"]),
@@ -102,7 +105,8 @@ defmodule Opsmaru.Containers.Native.Translate do
          managed?: managed?,
          ports: ports,
          health: health,
-         mount_plan: mount_plan
+         mount_plan: mount_plan,
+         restart: restart
        })}
     end
   end
@@ -116,6 +120,11 @@ defmodule Opsmaru.Containers.Native.Translate do
       {:ok, %{normalised | host: host, top: top}, plan}
     end
   end
+
+  defp without_restart(normalised, true),
+    do: update_in(normalised.host, &Map.delete(&1, "RestartPolicy"))
+
+  defp without_restart(normalised, false), do: normalised
 
   # The stored HostConfig carries the mapped sources, as dockerd stores the
   # body the nested bind policy rewrote. Binds come first, then Mounts, in the

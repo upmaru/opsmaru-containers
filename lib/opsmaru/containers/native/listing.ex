@@ -9,7 +9,7 @@ defmodule Opsmaru.Containers.Native.Listing do
   # native project has containers, so a listing is never silently partial.
 
   alias Opsmaru.Containers.Docker.{EngineRequest, Version}
-  alias Opsmaru.Containers.Native.{HealthRecord, Lifecycle, Ports, RunRecord}
+  alias Opsmaru.Containers.Native.{HealthRecord, Lifecycle, Ports, RestartPolicy, RunRecord}
 
   @list_filters ~w(id name label status ancestor exited health)
   @prune_filters ~w(until label label!)
@@ -133,7 +133,7 @@ defmodule Opsmaru.Containers.Native.Listing do
         running(record, container, now, " (Paused)", "paused")
 
       {status, record} when status in ["Running", "Starting", "Stopping"] ->
-        running(record, container, now, "", "running")
+        live_state(container, record, now)
 
       {_, :missing} ->
         %{state: "created", status: "Created", exit_code: 0, started_at: nil, finished_at: nil}
@@ -157,6 +157,34 @@ defmodule Opsmaru.Containers.Native.Listing do
         }
     end
   end
+
+  defp live_state(
+         container,
+         %RunRecord{
+           version: 2,
+           restarting: true,
+           exit_code: code,
+           finished_at: %DateTime{} = finished
+         } = record,
+         now
+       )
+       when is_integer(code) do
+    if RestartPolicy.active?(container) do
+      elapsed = human_duration(DateTime.diff(now, finished, :millisecond))
+
+      %{
+        state: "restarting",
+        status: "Restarting (#{code}) #{elapsed} ago",
+        exit_code: code,
+        started_at: record.started_at,
+        finished_at: finished
+      }
+    else
+      running(record, container, now, "", "running")
+    end
+  end
+
+  defp live_state(container, record, now), do: running(record, container, now, "", "running")
 
   defp running(record, container, now, suffix, state) do
     started = if match?(%RunRecord{}, record), do: record.started_at, else: container.created
@@ -263,7 +291,7 @@ defmodule Opsmaru.Containers.Native.Listing do
   # Docker shows stopped containers with `all`, a limit or a status filter.
   defp listed?(%{state: state}, query),
     do:
-      state in ["running", "paused"] or query.all or query.limit > 0 or
+      state in ["running", "paused", "restarting"] or query.all or query.limit > 0 or
         Map.has_key?(query.filters, "status")
 
   defp key_match?(container, filters) do
