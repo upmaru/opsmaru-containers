@@ -79,6 +79,8 @@ incus config device remove compose-production-shim:shim-activation eth1 --projec
 
 The Linux Go tests also passed inside this unprivileged OCI. They exercised real Unix sockets as authorized guest root, guest root without effective `CAP_NET_ADMIN` and UID 65534. Scripted rtnetlink replies exercised address conflicts, exact repeat and rollback after link-up rejection.
 
+The Docker connect and disconnect adapter checks the Incus runtime PID and the primary link's identity and addresses. It verifies the secondary device's gateway-free configuration and observes the address on connect or the link's absence on disconnect. The Incus state API does not expose the guest route table. The default-route checks above came from inside the guest during the shim hardware run. Adapter tests use scripted Incus responses.
+
 This qualifies the production shim’s static IPv4 activation and hot-remove on the measured LTS appliance. The remaining network gate covers registry integration, isolation policy, dynamic addressing and future Docker route authorization against a same-UID workload.
 
 ## exOS LTS service DNS

@@ -42,6 +42,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       Listing,
       Logs,
       NetworkCreate,
+      NetworkMembership,
       NetworkRemove,
       Networks,
       Volumes,
@@ -235,6 +236,33 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp serve_native({:network_remove, network}, conn, admission, deadline),
       do: reply(conn, admission, NetworkRemove.remove(admission.context, network, deadline))
+
+    defp serve_native({:network_membership, action, network}, conn, admission, deadline) do
+      case read_checked_body(conn) do
+        {:ok, body, conn} ->
+          result =
+            NetworkMembership.route(
+              admission.context,
+              action,
+              network,
+              body,
+              admission.maximum,
+              deadline
+            )
+
+          case result do
+            :nested ->
+              relay(conn, admission, body, {:length, byte_size(body)}, deadline)
+
+            result ->
+              Exchange.request_bytes(current_exchange(), byte_size(body))
+              reply(conn, admission, result)
+          end
+
+        {:error, status, message} ->
+          refuse(conn, status, message)
+      end
+    end
 
     defp serve_native({:network, network}, conn, admission, _deadline),
       do: json(conn, admission, 200, Networks.response(network))

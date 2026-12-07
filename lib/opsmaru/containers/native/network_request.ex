@@ -68,6 +68,13 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
 
   def endpoint_subnet?(_, _, _), do: false
 
+  def overlaps?(%{"ipv4" => ip, "prefix" => prefix}, pool) do
+    case cidr("#{ip}/#{prefix}") do
+      {:ok, _, _, low, high} -> low <= pool.high and pool.low <= high
+      _ -> true
+    end
+  end
+
   def endpoint_pool(%{"Config" => [ipam]}, config) when is_map(ipam) do
     with {:ok, gateway, prefix, low, high} <- cidr(config["ipv4.address"]),
          true <- gateway > low and gateway < high,

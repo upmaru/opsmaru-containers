@@ -24,6 +24,41 @@ defmodule Opsmaru.Containers.Native.EndpointRequest do
     end
   end
 
+  def member_reference(body) do
+    with {:ok, %OrderedObject{} = object} <- Jason.decode(body, objects: :ordered_objects),
+         {:ok, reference} when is_binary(reference) and byte_size(reference) in 1..255 <-
+           field(object, "container") do
+      {:ok, reference, object}
+    else
+      _ -> {:error, 400, "Invalid Docker network membership request"}
+    end
+  end
+
+  def member_settings(:connect, object, network) do
+    with true <- member_fields?(object, ["container", "endpointconfig"]),
+         {:ok, value} <- field(object, "endpointconfig"),
+         {:ok, %{aliases: [], id: id} = request} <- request(network.name, value),
+         true <- id in [nil, network.id] do
+      {:ok, request}
+    else
+      _ ->
+        {:error, 400,
+         "native engine requires a supported secondary IPv4 endpoint without aliases"}
+    end
+  end
+
+  def member_settings(:disconnect, object, _) do
+    with true <- member_fields?(object, ["container", "force"]),
+         {:ok, value} when value in [nil, false] <- field(object, "force") do
+      {:ok, nil}
+    else
+      _ -> {:error, 400, "native engine does not support forced network disconnect"}
+    end
+  end
+
+  defp member_fields?(%OrderedObject{values: fields}, allowed),
+    do: Enum.all?(fields, fn {key, _} -> String.downcase(key) in allowed end)
+
   defp field(nil, _), do: {:ok, nil}
 
   defp field(%OrderedObject{values: values}, name) do

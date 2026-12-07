@@ -129,6 +129,12 @@ defmodule Opsmaru.Containers.Native.NetworkRegistry do
     |> lock_bridges(registry, deadline, fun)
   end
 
+  def serialize_membership(registry, instance_id, bridge, deadline, fun) do
+    with_lock(registry, {:instance, instance_id}, deadline, fn ->
+      serialize_endpoints(registry, [bridge], deadline, fun)
+    end)
+  end
+
   defp lock_bridges([], _, _, fun), do: fun.()
 
   defp lock_bridges([bridge | rest], registry, deadline, fun) do

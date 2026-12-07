@@ -30,7 +30,9 @@ defmodule Opsmaru.Containers.Native.Backend do
               {:ok, map(), binary()} | {:error, term()}
   @callback patch_instance_devices(Incus.t(), String.t(), map(), binary(), deadline()) ::
               :ok | {:error, term()}
-  @optional_callbacks get_instance: 3, patch_instance_devices: 5
+  @callback change_endpoint(Incus.t(), String.t(), :patch | :put, map(), binary(), deadline()) ::
+              :ok | {:error, term()}
+  @optional_callbacks get_instance: 3, patch_instance_devices: 5, change_endpoint: 6
   @doc "An Incus state change: `start`, `stop`, `freeze` or `unfreeze`."
   @callback update_state(Incus.t(), String.t(), String.t(), boolean(), deadline()) ::
               :ok | {:error, term()}
@@ -334,22 +336,41 @@ defmodule Opsmaru.Containers.Native.Incus do
   @impl true
   def patch_instance_devices(client, instance, body, etag, deadline) do
     with {:ok, client} <- scope(client, deadline) do
-      case Incus.call(client, "PatchInstance", %{"name" => instance}, body: body, etag: etag) do
-        {:ok, %Response{type: "sync"}} ->
-          :ok
-
-        {:error, %Error{http_status: 412}} ->
-          {:error, :precondition}
-
-        {:error, %Error{http_status: 404}} ->
-          {:error, :not_found}
-
-        {:error, %Error{kind: :native, http_status: status}} when status in 400..499 ->
-          {:error, :rejected}
-
-        _ ->
-          {:error, :uncertain}
+      case patch_instance(client, %{"name" => instance}, body, etag) do
+        {:error, %Error{http_status: 404}} -> {:error, :not_found}
+        {:error, %Error{}} -> {:error, :rejected}
+        result -> result
       end
+    end
+  end
+
+  @impl true
+  def change_endpoint(client, instance, method, body, etag, deadline)
+      when method in [:patch, :put] and is_binary(etag) and etag != "" do
+    with {:ok, client} <- scope(client, deadline) do
+      submit_endpoint(client, method, %{"name" => instance}, body, etag)
+    end
+  end
+
+  defp submit_endpoint(client, :patch, args, body, etag),
+    do: patch_instance(client, args, body, etag)
+
+  defp submit_endpoint(client, :put, args, body, etag) do
+    client
+    |> Incus.call("UpdateInstance", args, body: body, etag: etag)
+    |> await(client)
+    |> ok()
+  end
+
+  defp patch_instance(client, args, body, etag) do
+    result = Incus.call(client, "PatchInstance", args, body: body, etag: etag)
+
+    case result do
+      {:ok, %Response{type: "sync"}} -> :ok
+      {:error, %Error{http_status: 412}} -> {:error, :precondition}
+      {:error, %Error{http_status: 404}} -> result
+      {:error, %Error{kind: :native, http_status: status}} when status in 400..499 -> result
+      _ -> {:error, :uncertain}
     end
   end
 

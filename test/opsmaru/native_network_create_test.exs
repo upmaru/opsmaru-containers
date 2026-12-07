@@ -560,7 +560,7 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
     assert snapshot(agent).project == @project
   end
 
-  test "native connect and disconnect are refused before a nested mutation", %{
+  test "malformed native membership is refused before a nested mutation", %{
     context: context,
     engine: engine
   } do
@@ -570,7 +570,7 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
     for action <- ["connect", "disconnect"] do
       response = await(request(context, "POST", "/networks/#{id}/#{action}"))
 
-      assert {501, %{"message" => "native engine: live native network endpoints are unavailable"}} =
+      assert {400, %{"message" => "Invalid Docker network membership request"}} =
                response
     end
 

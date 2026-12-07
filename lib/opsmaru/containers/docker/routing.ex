@@ -22,6 +22,7 @@ defmodule Opsmaru.Containers.Docker.Routing do
           | {:network_prune, [map()]}
           | {:network_remove, map()}
           | {:network, map()}
+          | {:network_membership, :connect | :disconnect, :nested | map()}
           | {:volume, atom(), map()}
           | {:volume_list, [map()]}
           | {:volume_prune, [map()]}
@@ -57,6 +58,17 @@ defmodule Opsmaru.Containers.Docker.Routing do
         :nested -> pending_network(admission.context, reference, deadline)
         error -> error
       end
+    end
+  end
+
+  def route(%{route: %{"path" => path} = route} = admission, _, deadline)
+      when path in ["/networks/{id:.*}/connect", "/networks/{id:.*}/disconnect"] do
+    if Networks.configured?(admission.context) do
+      action = if String.ends_with?(path, "/connect"), do: :connect, else: :disconnect
+      reference = Route.reference(route, admission.decoded_path)
+      membership_route(admission, action, reference, deadline)
+    else
+      :nested
     end
   end
 
@@ -127,6 +139,25 @@ defmodule Opsmaru.Containers.Docker.Routing do
 
       error ->
         error
+    end
+  end
+
+  defp membership_route(admission, action, reference, deadline) do
+    context = admission.context
+
+    with {:ok, networks} <- Networks.list(context, deadline) do
+      case Networks.resolve(networks, context, reference, admission.maximum, deadline) do
+        {:network, network} -> {:network_membership, action, network}
+        :nested -> membership_nested(context, action, reference, deadline)
+        error -> error
+      end
+    end
+  end
+
+  defp membership_nested(context, action, reference, deadline) do
+    case pending_network(context, reference, deadline) do
+      :nested -> {:network_membership, action, :nested}
+      error -> error
     end
   end
 
