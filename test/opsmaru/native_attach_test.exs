@@ -17,6 +17,37 @@ defmodule Opsmaru.Containers.Native.AttachTest do
   @directive "/.opsmaru/state/start.json"
   @stdin_query %{"stdin" => "1", "stdout" => "1", "stderr" => "1", "stream" => "1"}
 
+  @tag :tmp_dir
+  test "the normal Docker start and attach routes cannot deadlock on the first run record", %{
+    tmp_dir: tmp_dir
+  } do
+    root = Path.expand("../..", __DIR__)
+    target = Path.join(tmp_dir, "lib/opsmaru/containers/native/target.ex")
+    readme = Path.join(tmp_dir, "priv/native_init/README.md")
+    File.mkdir_p!(Path.dirname(target))
+    File.mkdir_p!(Path.dirname(readme))
+    File.cp!(Path.join(root, "lib/opsmaru/containers/native/target.ex"), target)
+
+    # Only this child VM can opt the scripted backend into the guarded path.
+    # The fixture neither executes a shim nor changes the shipped digest list.
+    digest = Target.digests()["aarch64"]
+    File.cp!(Path.join(root, "priv/native_init/README.md"), readme)
+    File.write!(readme, ["\nNative attach V2: ", <<96>>, digest, <<96>>, "\n"], [:append])
+
+    paths = Enum.flat_map(:code.get_path(), &["-pa", List.to_string(&1)])
+    fixture = Path.join(root, "test/fixtures/native_attach_start_test.exs")
+    arguments = ["--erl", "+S 2:2" | paths] ++ [fixture, "native-attach-fixture", target]
+
+    task =
+      Task.async(fn ->
+        System.cmd(System.find_executable("elixir"), arguments, stderr_to_stdout: true)
+      end)
+
+    {output, status} = Task.await(task, 15_000)
+    assert status == 0, output
+    assert output =~ "1 test, 0 failures"
+  end
+
   test "accepts the attach before start and saves exact 64 KiB without dropping bytes" do
     {native, container} =
       fixture("Stopped", false, true, %{echo: true, output: [{"2", "immediate stderr"}]})

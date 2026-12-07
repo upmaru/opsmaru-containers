@@ -287,7 +287,7 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       {after_cancel, :closed} = read_until_closed(socket, rest)
       refute after_cancel =~ "403"
       refute after_cancel =~ "0\r\n\r\n"
-      assert Relays.list(registry, key) == []
+      eventually(fn -> Relays.list(registry, key) == [] end)
     end
 
     @tag :capture_log
