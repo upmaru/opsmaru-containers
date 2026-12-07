@@ -108,6 +108,30 @@ This gate establishes resolver behavior on one inherited bridge. Project
 network isolation, alias scoping across multiple managed networks, and
 production shim integration remain separate tasks.
 
+## exOS LTS mounts and copy-up
+
+Task 2.2 passed on 2026-12-07 on a fresh Apple Silicon Macus VM with
+`exos-26.05-lts-2` (Incus 7.0.2, Linux 6.18.65, ZFS 2.4.4-1).
+The disposable `macus-docker-spike` project had two unprivileged OCI
+containers sharing a custom filesystem volume with `security.shifted=true`.
+The earlier copy-up prototype used a controlled release of the marker lock
+for this run. The static Linux ARM64 build used Go 1.25.14 with binary
+SHA-256 `7fd268dc05e2d4579f5db637847b0f1bd2de0f376ecc017ad3ab011f3e30eef6` and
+source SHA-256 `31c3fa2b50e1bf7d8b94762f74cc0ca58a5ba577be78ac5b9688058b1ad1acd4`.
+
+| Check | Observation |
+| --- | --- |
+| Independent ID maps | Both actual UID and GID maps covered 65,536 IDs per container, with disjoint starting offsets of 1,065,536 and 1,131,072. |
+| Shared bind and ownership | The staging and final target referred to the same volume in each container. Both saw the copied file at device/inode `64:128`, with UID 1234, GID 2345 and mode `0604`. Each read the other's separate write with UID 1234, GID 2345 and mode `0660`. |
+| Concurrent copy-up | The second container received `EWOULDBLOCK` on the same marker inode `64:2` while the first held its `flock`. It waited about 364 ms, then saw `done` and skipped copying. Its distinct source content never appeared in the volume. |
+| Tmpfs mounts | Both containers mounted the requested 4 MiB tmpfs and 10 MiB `/dev/shm`. |
+| Persistence | The second container read the first container's data while the first was stopped. An ordinary restart remounted the same data and ownership and skipped copy-up. |
+
+The test removed both instances, the volume, the image and the project.
+The VM stopped normally and both scoped jobs were unloaded. This fixture
+copies a single regular file. Recursive metadata, symlinks, extended
+attributes and interrupted copy-up remain in production task 4.2.
+
 ## Network options considered
 
 1. **Host-owned Incus bridges with isolated workload projects.** The revised design uses a trusted appliance control plane to provision each Compose network as an ordinary Linux bridge in Incus's `default` network project and grant its isolated workload project access to that bridge. The workload project still owns its instances, images and volumes. Both appliance versions provide `restricted.networks.access` for restricted projects that inherit networks with `features.networks=false`. Starting with one bridge per Compose network preserves the proposed separate L2 segments and the native bridge's IPAM and DNS features without requiring OVN. The live exOS probes verified host-scoped create/delete, project allowlists, scoped ACL behavior and the production shim’s static IPv4 hot-add. Dynamic addressing and the final isolation policy still need qualification. The trusted control plane needs an explicit resource ownership rule and must reject access to unrelated bridges. [Incus 7.0.2 project access](https://github.com/lxc/incus/blob/v7.0.2/internal/server/project/project.go#L247-L274), [Incus 7.7.0 project access](https://github.com/lxc/incus/blob/v7.7.0/internal/server/project/project.go#L303-L331), [Incus bridge ACLs](https://linuxcontainers.org/incus/docs/main/howto/network_acls/#differences-between-bridge-and-ovn-networks).

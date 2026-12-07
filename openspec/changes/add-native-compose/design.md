@@ -2,7 +2,7 @@
 
 ## Context
 
-**Planning status.** The Alpine probe established that Incus refuses a project-owned Linux bridge. The exOS LTS follow-up verified host-owned managed bridges, project attachment allowlists, an IPv4 ACL with explicit same-subnet rules, and live address activation by a mapped-root OCI fixture. Decision 2 adopts that network model. The production shim passed the IPv4 activation gate, and the service DNS probe passed on exOS LTS. The remaining [qualification tasks](tasks.md#2-qualification-spike) stay open. The [spike evidence](../../../docs/native-compose-spike.md) records the controls and limits.
+**Planning status.** The Alpine probe established that Incus refuses a project-owned Linux bridge. The exOS LTS follow-up verified host-owned managed bridges, project attachment allowlists, an IPv4 ACL with explicit same-subnet rules, and live address activation by a mapped-root OCI fixture. Decision 2 adopts that network model. The production shim passed the IPv4 activation gate. The service DNS and shifted-volume copy-up probes passed on exOS LTS. The remaining [qualification tasks](tasks.md#2-qualification-spike) stay open. The [spike evidence](../../../docs/native-compose-spike.md) records the controls and limits.
 
 See [proposal.md](proposal.md) and the change this builds on, [add-native-oci-engine](../add-native-oci-engine/design.md) (called "the native change" below; its decisions are cited as N1 to N15). The native change runs a container as an Incus OCI application container with the library's init shim as its entrypoint. It routes container-scoped requests per container, and leaves networks, volumes and events on the nested engine. Its non-goals included Compose, because Compose needs those.
 
@@ -130,7 +130,7 @@ The files live under `/.opsmaru/state/` and are rewritten in place, so a running
 
 ### 6. A Docker volume is an Incus custom volume
 
-`POST /volumes/create` routed to native creates a custom volume of content type `filesystem` in the storage pool the host passes to `Native.Target.new/3` (`storage_pool`). The project must have `features.storage.volumes=true`.
+`POST /volumes/create` routed to native creates a custom volume of content type `filesystem` in the storage pool the host passes to `Native.Target.new/3` (`storage_pool`). The project must have `features.storage.volumes=true`. For the qualified exOS LTS ZFS path, set `security.shifted=true` on the custom volume so Incus can mount it for containers with different UID/GID maps.
 
 - **Identity:** a Docker volume's name is its identity. The Incus name is `ocv-` plus 12 hex characters of a random ID, because Docker names allow characters Incus names may not. Keys: `user.opsmaru.containers.role=volume`, `.name`, `.created`, `.labels` and `.anonymous`.
 - **Driver:** empty or `local`, with no `DriverOpts`. Anything else is refused. `ClusterVolumeSpec` is refused.
