@@ -147,6 +147,7 @@ defmodule Opsmaru.Containers.Docker.EventsStream do
     end)
   end
 
+  # Dockerd compares the exact reference and its familiar repository name.
   defp matches_filter?({"image", values}, event) do
     actor = event["Actor"]
     names = [actor["ID"], actor["Attributes"]["image"] || ""]

@@ -635,6 +635,8 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     }
 
     assert native_matches?(filters, event)
+    assert native_matches?(Map.put(filters, "image", ["docker.io/library/alpine:3.23"]), event)
+    refute native_matches?(Map.put(filters, "image", ["alpine:3.23"]), event)
     refute native_matches?(Map.put(filters, "label", ["project=shop", "oneoff=True"]), event)
     refute native_matches?(Map.put(filters, "event", ["health_status: unhealthy"]), event)
   end
