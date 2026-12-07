@@ -475,6 +475,7 @@ defmodule Opsmaru.Containers.Native.WaitTest do
       "started_at" => "2026-11-27T10:00:00Z",
       "finished_at" => if(code, do: "2026-11-27T10:00:04Z"),
       "exit_code" => code,
+      "signal" => nil,
       "oom_killed" => false
     }
   end

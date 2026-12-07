@@ -5,7 +5,7 @@ defmodule Opsmaru.Containers.Native.Wait do
   # instance, so an exit between the two is seen by the read. Each event for
   # the instance, and a periodic re-read, checks the state again.
 
-  alias Opsmaru.Containers.Native.{Container, Lifecycle, RestartPolicy, RunRecord}
+  alias Opsmaru.Containers.Native.{Container, ExitHistory, Lifecycle, RestartPolicy, RunRecord}
 
   @reread 1_000
   @settle 2_000
@@ -144,11 +144,18 @@ defmodule Opsmaru.Containers.Native.Wait do
   defp awaited_exit(_, _, _), do: :pending
 
   defp read_awaited_exit(waiter, target, deadline) do
-    case RunRecord.exit(waiter.native, waiter.container, target, deadline) do
-      {:ok, %RunRecord{} = exit} -> {:ok, body(exit, waiter)}
-      {:ok, :missing} -> {:ok, not_recorded()}
-      {:ok, :malformed} -> {:error, 500, "native engine: the exit history is malformed"}
-      {:error, _} -> {:error, 503, "native engine: Incus exit history is not available"}
+    case ExitHistory.read(waiter.native, waiter.container.instance, deadline) do
+      {:ok, exits} ->
+        case Enum.find(exits, &(&1.run == target)) do
+          %{code: code} -> {:ok, %{"StatusCode" => code}}
+          nil -> {:ok, not_recorded()}
+        end
+
+      {:error, :exit_history} ->
+        {:error, 500, "native engine: the exit history is malformed"}
+
+      {:error, _} ->
+        {:error, 503, "native engine: Incus exit history is not available"}
     end
   end
 
