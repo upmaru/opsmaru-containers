@@ -380,6 +380,26 @@ Events never carry:
 - error messages;
 - a path admission refused.
 
+## Native port notifications
+
+An explicitly selected native target can publish guest IPv4 TCP and UDP
+ports when its network registry confirms a restricted workload project
+allows proxy devices. A bound port listens in the Incus guest. The host
+owns any forwarding beyond the guest.
+
+`HostConfig.PortBindings` keeps the request. `NetworkSettings.Ports` and
+the container list report active bindings. Dynamic assignments are kept
+as configured proxy devices across stops and reclaimed when the
+container is removed. A stopped container has no live listener, but its
+assignment remains unavailable to this project's allocator.
+
+An optional `ports_changed/3` callback gets the current bound ports
+after native lifecycle requests. Callback failures keep the original
+Docker response and emit `[:opsmaru_containers, :native, :ports_changed]`
+with `duration` in milliseconds. The `reason` is `:refused` for an error
+returned by the callback or `:unconfirmed` when the callback or live state
+could not be confirmed.
+
 ## Route containers to the native engine
 
 A host can run selected containers as Incus OCI application containers in a
@@ -439,7 +459,8 @@ its first start.
 
 - **Engine image:** a native container's image is copied out of dockerd
   with `skopeo`, unpacked with `umoci` inside the engine instance, and
-  uploaded to the native project. The engine image needs both tools.
+  uploaded to the native project. The engine image also needs GNU tar
+  with extended attribute support to preserve `user.*` on the rootfs.
 - **Incus:** the server needs the `instance_oci` API extension. The
   acceptance run used Incus 7.0.1.
 - **Root size:** the library sets none, so the native project's default
@@ -451,7 +472,10 @@ its first start.
 - **Network:** `bridge` and the default network mode use the project
   profile's `eth0`. `--network none` replaces it with no network.
 
-### Translation, refusals and differences
+### Standalone native defaults and differences
+
+These entries describe the standalone configuration. Verified targets can
+enable additional capabilities described under [native Compose](#route-qualified-compose-projects-to-native).
 
 `priv/docker/native-create.json` classifies every create field of the
 pinned API as `translated`, `ignored` or `refused`, with a reason; `mix
@@ -498,9 +522,11 @@ Recorded differences from a Docker container:
   137 after the timeout.
 - **Hostname files:** the kernel hostname is set, but `/etc/hostname` and
   `/etc/hosts` are the image's or Incus's, not Docker's generated files.
-- **Image health checks, image volumes and `/dev/shm`:** a `HEALTHCHECK` is
-  not run, `VOLUME` paths stay in the root filesystem, and `/dev/shm` is
-  Incus's rather than Docker's 64 MiB tmpfs.
+- **Image health checks:** verified V2 shims inherit and run supported image
+  health checks. Legacy shims leave them disabled. Native `CMD-SHELL` uses
+  `/bin/sh -c` and refuses a different effective shell.
+- **Image volumes and `/dev/shm`:** `VOLUME` paths stay in the root filesystem,
+  and `/dev/shm` retains Incus's configuration.
 - **CPU period:** Incus takes the CPU allowance in whole milliseconds, so a
   quota or period that is not one is scaled by the smallest factor that
   keeps the ratio exact: `--cpus 0.015` runs as 3 ms per 200 ms rather than
@@ -529,13 +555,80 @@ Recorded differences from a Docker container:
 - **Wait and stop deadlines:** native wait, stop and restart run within the
   Plug's `:stream_timeout`, as relayed requests do.
 
-### Keep Compose nested
+### Route qualified Compose projects to native
 
-Compose projects need what the native engine refuses: a project network,
-named volumes, published ports and often a TTY or stdin. Route them to
-nested, for example by returning `:nested` from `select_engine/2` for any
-create that carries the `com.docker.compose.project` label. A Compose
-project split across engines would also lose its shared network.
+Existing and unregistered Compose projects use the nested engine. A host
+enables native Compose for a fresh project by retaining its exact
+`com.docker.compose.project` label in owner-controlled state and passing
+`compose_placements: %{project_name => :native}` in the trusted Docker
+`Context`. Confirm that the exact project has no containers, networks or
+volumes on either engine before reserving it. Include stopped containers in
+that inventory. Keep the placement across restarts and serialize reservation
+with target mutations. A Compose label supplied by a Docker client identifies
+the project. The host's trusted placement authorizes the engine.
+
+Use the same placement for container, network and volume creates.
+`select_engine/2` receives `:compose_project` for a retained native project
+and must return `:native`. If the callback denies the request or the native
+target is unavailable, the create fails before an engine mutation. Container
+creates also resolve ownership of referenced networks and volumes and reject
+mixed-engine references. An existing nested project stays nested. Hosts
+without the placement map keep their current admission policy.
+
+Provide these prerequisites before enrolling a project.
+
+- **Registry and restricted project.** Pass the trusted Incus client for the
+  same backend's `default` project as `:network_registry` to
+  `Native.Target.new/3`. Keep workloads in a separate project with
+  `restricted=true`, `features.networks=false`,
+  `restricted.devices.nic=managed`, and an explicit
+  `restricted.networks.access` allowlist. Keep the inherited bridge in that
+  allowlist for normal workload traffic. Each native Docker network gets
+  a host-owned managed IPv4 bridge and ACL in the default registry. The
+  appliance must allow same-bridge traffic, block routed access from other
+  bridges, and enforce assigned IPv4 source addresses. Ordinary bridges
+  allow outbound traffic. Internal bridges block routed egress. Qualify the
+  bridge, ACL and NIC behavior on each supported appliance address family.
+  Keep dual-stack and IPv6 projects nested until qualified.
+- **Storage and devices.** Supply the verified ZFS pool as `:storage_pool`.
+  Use `features.storage.volumes=true` and permit managed disks with
+  `restricted.devices.disk=managed`. Require unprivileged, isolated ID
+  mappings with `restricted.containers.privilege=isolated` and
+  `security.idmap.isolated=true` on the workload profile. The custom
+  filesystem volumes use `security.shifted=true` to share ownership
+  across those maps. The nested image store supplies OCI images. Bind
+  sources require host approval and mapping.
+- **Exact shim and embedded DNS.** Build the shim pinned by the library for
+  the workload architecture. The same exact binary must be qualified for
+  V2 mounts, generated files and attach, and support the V2 health and
+  restart records. The ARM64 digest carries the native Compose capability
+  entries in the [shim README](../priv/native_init/README.md). Keep AMD64
+  Compose workloads nested until the equivalent appliance checks pass.
+  Enable `:events` for native event delivery and supply the measured default
+  bridge IPv4 as `:host_gateway` for the `host-gateway` alias. Service names
+  and aliases resolve through the shim at `127.0.0.11` with records scoped
+  to shared networks.
+- **Published ports.** Permit `restricted.devices.proxy=allow` only on the
+  qualified workload project. Native HTTP API bindings use non-NAT TCP or
+  UDP IPv4 proxy devices on the Incus host. Set the supported ephemeral
+  range with `:ports` (default `49153..60999`). The optional
+  `ports_changed/3` callback receives the effective guest bindings, or an
+  empty list when none are bound. Forwarding to macOS localhost belongs
+  to the host. The Incus proxy can change the client address seen by the
+  workload. A stopped instance's recorded ephemeral claims are reclaimed
+  on removal.
+
+This path covers qualified IPv4 bridge networks and local volumes. Keep
+workloads that need alternate drivers, privileged containers or unsupported
+routing on the nested lane before enrollment. Native local-volume subpaths,
+`docker cp` and Compose Watch file sync remain outside the supported
+profile. Changing a DNS-managed container's network membership after create
+remains unsupported. Native event replay has a bounded 60-second in-memory
+window. `on-failure` after an Incus host restart follows the recorded
+restoration policy. See the [design](../openspec/changes/add-native-compose/design.md)
+for detailed boundaries. The [exOS platform probes](native-compose-spike.md)
+and the [isolated Compose differential](native-compose-acceptance.md) record
+the platform and reference workflow evidence.
 
 ### Native acceptance
 

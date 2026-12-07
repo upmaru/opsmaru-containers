@@ -19,6 +19,8 @@ func main() {
 	switch os.Args[1] {
 	case "exec":
 		os.Exit(runExec(defaultPaths(), os.Args[2:]))
+	case "attach":
+		os.Exit(runAttach(defaultPaths(), os.Args[2:]))
 	case "kill":
 		os.Exit(runKill(defaultPaths(), os.Args[2:]))
 	case "stop":
@@ -26,7 +28,7 @@ func main() {
 	case "network-activate":
 		os.Exit(runNetworkActivate(defaultPaths(), os.Args[2:]))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: init | init exec [--user U] [--cwd D] -- ARGV... | init kill SIGNAL | init stop [--signal S] [--timeout SECONDS] | init network-activate INTERFACE IPv4/PREFIX")
+		fmt.Fprintln(os.Stderr, "usage: init | init exec [--user U] [--cwd D] -- ARGV... | init attach [--stdin] [--run N] | init kill SIGNAL | init stop [--signal S] [--timeout SECONDS] | init network-activate INTERFACE IPv4/PREFIX")
 		os.Exit(2)
 	}
 }

@@ -8,10 +8,10 @@ defmodule Opsmaru.Containers.Native.Listing do
   # same way, and merged. Filters native cannot apply are refused while the
   # native project has containers, so a listing is never silently partial.
 
-  alias Opsmaru.Containers.Docker.EngineRequest
-  alias Opsmaru.Containers.Native.{Lifecycle, RunRecord}
+  alias Opsmaru.Containers.Docker.{EngineRequest, Version}
+  alias Opsmaru.Containers.Native.{HealthRecord, Lifecycle, Ports, RestartPolicy, RunRecord}
 
-  @list_filters ~w(id name label status ancestor exited)
+  @list_filters ~w(id name label status ancestor exited health)
   @prune_filters ~w(until label label!)
   @record_concurrency 8
 
@@ -41,26 +41,64 @@ defmodule Opsmaru.Containers.Native.Listing do
   Native entries for a listing, as Docker's `ContainerSummary`. Reads each
   candidate's run record and resolves `ancestor` values in the nested engine.
   """
-  def entries(context, containers, query, api_version, deadline) do
+  def entries(context, containers, query, api_version, request_version, deadline) do
     native = context.target.native
     candidates = Enum.filter(containers, &key_match?(&1, query.filters))
+    {:ok, version} = Version.parse(request_version)
+    query = Map.put(query, :health_summary?, version >= {1, 52})
 
-    with {:ok, ancestors} <- ancestors(context, query.filters, api_version, deadline),
-         {:ok, states} <- states(native, candidates, deadline) do
-      now = DateTime.utc_now()
+    with {:ok, ancestors} <- ancestors(context, query.filters, api_version, deadline) do
+      selection = %{query: query, ancestors: ancestors, now: DateTime.utc_now()}
 
-      entries =
-        for {container, record} <- states,
-            state = state(container, record, now),
-            listed?(state, query),
-            exited_match?(state, query.filters),
-            status_match?(state, query.filters),
-            ancestor_match?(container, ancestors),
-            do: summary(container, state)
-
-      {:ok, entries}
+      with {:ok, entries} <-
+             observed(candidates, deadline, &listed_entry(native, &1, selection, deadline)),
+           do: {:ok, Enum.reject(entries, &is_nil/1)}
     end
   end
+
+  defp listed_entry(native, container, selection, deadline) do
+    with {:ok, record} <- Lifecycle.record(native, container, deadline),
+         state = state(container, record, selection.now),
+         true <- visible?(container, state, selection) do
+      entry(native, {container, record, state}, selection.query, deadline)
+    else
+      false -> {:ok, nil}
+      error -> error
+    end
+  end
+
+  defp visible?(container, state, %{query: query, ancestors: ancestors}) do
+    listed?(state, query) and exited_match?(state, query.filters) and
+      status_match?(state, query.filters) and ancestor_match?(container, ancestors)
+  end
+
+  defp entry(native, {container, record, state}, query, deadline) do
+    filter = query.filters["health"]
+
+    health =
+      if state.state == "running" or query.health_summary? or filter not in [nil, []],
+        do: HealthRecord.read(native, container, record, deadline),
+        else: :none
+
+    case health_match(health, filter) do
+      {:ok, true} ->
+        projected = HealthRecord.project(container, record, health)
+        {:ok, summary(container, state, projected, query.health_summary?)}
+
+      {:ok, false} ->
+        {:ok, nil}
+
+      error ->
+        error
+    end
+  end
+
+  defp health_match(_, filter) when filter in [nil, []], do: {:ok, true}
+  defp health_match(:none, values), do: {:ok, "none" in values}
+  defp health_match(%{"Status" => status}, values), do: {:ok, status in values}
+
+  defp health_match(_, _),
+    do: {:error, 503, "native engine: the health filter cannot be applied to unconfirmed state"}
 
   @doc "Merges both engines' entries newest first and applies the limit once."
   def merge(nested, native, %{limit: limit}) do
@@ -101,7 +139,7 @@ defmodule Opsmaru.Containers.Native.Listing do
         running(record, container, now, " (Paused)", "paused")
 
       {status, record} when status in ["Running", "Starting", "Stopping"] ->
-        running(record, container, now, "", "running")
+        live_state(container, record, now)
 
       {_, :missing} ->
         %{state: "created", status: "Created", exit_code: 0, started_at: nil, finished_at: nil}
@@ -125,6 +163,34 @@ defmodule Opsmaru.Containers.Native.Listing do
         }
     end
   end
+
+  defp live_state(
+         container,
+         %RunRecord{
+           version: 2,
+           restarting: true,
+           exit_code: code,
+           finished_at: %DateTime{} = finished
+         } = record,
+         now
+       )
+       when is_integer(code) do
+    if RestartPolicy.active?(container) do
+      elapsed = human_duration(DateTime.diff(now, finished, :millisecond))
+
+      %{
+        state: "restarting",
+        status: "Restarting (#{code}) #{elapsed} ago",
+        exit_code: code,
+        started_at: record.started_at,
+        finished_at: finished
+      }
+    else
+      running(record, container, now, "", "running")
+    end
+  end
+
+  defp live_state(container, record, now), do: running(record, container, now, "", "running")
 
   defp running(record, container, now, suffix, state) do
     started = if match?(%RunRecord{}, record), do: record.started_at, else: container.created
@@ -159,45 +225,71 @@ defmodule Opsmaru.Containers.Native.Listing do
   defp human_hours(hours, _) when hours < 24 * 365 * 2, do: "#{div(hours, 24 * 30)} months"
   defp human_hours(_, seconds), do: "#{div(div(seconds, 3600), 24 * 365)} years"
 
-  defp summary(container, state) do
+  defp summary(container, state, health, include_health?) do
     config = container.config
 
-    %{
+    entry = %{
       "Id" => container.id,
       "Names" => ["/" <> container.name],
       "Image" => container.image_ref,
       "ImageID" => container.image_id,
       "Command" => command(config["Path"], config["Args"]),
       "Created" => DateTime.to_unix(container.created),
-      "Ports" => [],
+      "Ports" => container |> Ports.active(container.status) |> Ports.list_ports(),
       "Labels" => container.labels,
       "State" => state.state,
-      "Status" => state.status,
+      "Status" => health_status_text(state, health),
       "HostConfig" => %{
         "NetworkMode" => get_in(config, ["HostConfig", "NetworkMode"]) || "bridge"
       },
-      "NetworkSettings" => %{"Networks" => %{}},
+      "NetworkSettings" => %{"Networks" => container.networks || %{}},
       "Mounts" => if(is_list(config["Mounts"]), do: config["Mounts"], else: [])
     }
+
+    if include_health?, do: add_health_summary(entry, health), else: entry
   end
+
+  defp health_status_text(%{state: "running", status: status}, %{"Status" => "starting"}),
+    do: status <> " (health: starting)"
+
+  defp health_status_text(%{state: "running", status: status}, %{"Status" => health}),
+    do: status <> " (" <> health <> ")"
+
+  defp health_status_text(state, _), do: state.status
+
+  defp add_health_summary(entry, :none),
+    do: Map.put(entry, "Health", %{"Status" => "none", "FailingStreak" => 0})
+
+  defp add_health_summary(entry, %{"Status" => _, "FailingStreak" => _} = health),
+    do: Map.put(entry, "Health", Map.take(health, ["Status", "FailingStreak"]))
+
+  defp add_health_summary(entry, _), do: entry
 
   defp command(path, [_ | _] = args) when is_binary(path), do: Enum.join([path | args], " ")
   defp command(path, _) when is_binary(path), do: path
   defp command(_, _), do: ""
 
   defp states(native, containers, deadline) do
-    containers
-    |> Task.async_stream(&{&1, Lifecycle.record(native, &1, deadline)},
+    observed(containers, deadline, fn container ->
+      with {:ok, record} <- Lifecycle.record(native, container, deadline),
+           do: {:ok, {container, record}}
+    end)
+  end
+
+  defp observed(items, deadline, read) do
+    items
+    |> Task.async_stream(read,
       max_concurrency: @record_concurrency,
       timeout: max(deadline - System.monotonic_time(:millisecond), 1),
       on_timeout: :kill_task
     )
     |> Enum.reduce_while({:ok, []}, fn
-      {:ok, {container, {:ok, record}}}, {:ok, acc} -> {:cont, {:ok, [{container, record} | acc]}}
+      {:ok, {:ok, value}}, {:ok, acc} -> {:cont, {:ok, [value | acc]}}
+      {:ok, {:error, _, _} = error}, _ -> {:halt, error}
       _, _ -> {:halt, {:error, 503, "native engine: Incus is not available"}}
     end)
     |> case do
-      {:ok, states} -> {:ok, Enum.reverse(states)}
+      {:ok, values} -> {:ok, Enum.reverse(values)}
       error -> error
     end
   end
@@ -205,7 +297,7 @@ defmodule Opsmaru.Containers.Native.Listing do
   # Docker shows stopped containers with `all`, a limit or a status filter.
   defp listed?(%{state: state}, query),
     do:
-      state in ["running", "paused"] or query.all or query.limit > 0 or
+      state in ["running", "paused", "restarting"] or query.all or query.limit > 0 or
         Map.has_key?(query.filters, "status")
 
   defp key_match?(container, filters) do

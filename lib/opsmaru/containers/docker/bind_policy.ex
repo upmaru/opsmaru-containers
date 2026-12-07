@@ -20,6 +20,20 @@ defmodule Opsmaru.Containers.Docker.BindPolicy do
 
   def apply(_, _, body, _), do: {:ok, body}
 
+  def volume_fields(body) do
+    with {:ok, decoded} <- Jason.decode(body, objects: :ordered_objects),
+         {:ok, object} <- object(decoded),
+         :ok <- no_driver_options(field(object, "driveropts")) do
+      {:ok, Map.new(object.values, fn {name, value} -> {String.downcase(name), plain(value)} end)}
+    else
+      {:error, 400, _} = error -> error
+      _ -> invalid()
+    end
+  end
+
+  defp plain(%OrderedObject{values: fields}), do: Map.new(fields)
+  defp plain(value), do: value
+
   defp inspect_body(body, transform) do
     with {:ok, decoded} <- Jason.decode(body, objects: :ordered_objects),
          {:ok, object} <- object(decoded),
@@ -119,10 +133,35 @@ defmodule Opsmaru.Containers.Docker.BindPolicy do
 
   defp list(_, _), do: invalid()
 
-  defp optional_object(nil), do: {:ok, nil}
-  defp optional_object(value), do: object(value)
+  @doc false
+  def decode_object(body) do
+    with {:ok, decoded} <- Jason.decode(body, objects: :ordered_objects),
+         do: object(decoded)
+  end
 
-  defp object(%OrderedObject{values: values} = object) do
+  @doc false
+  def compose_project(object) do
+    case field(object, "labels") do
+      nil -> :unplaced
+      %OrderedObject{values: labels} -> compose_label(labels)
+      _ -> :invalid
+    end
+  end
+
+  defp compose_label(labels) do
+    case for({"com.docker.compose.project", project} <- labels, do: project) do
+      [] -> :unplaced
+      [project] when is_binary(project) and project != "" -> {:ok, project}
+      _ -> :invalid
+    end
+  end
+
+  @doc false
+  def optional_object(nil), do: {:ok, nil}
+  def optional_object(value), do: object(value)
+
+  @doc false
+  def object(%OrderedObject{values: values} = object) do
     keys = Enum.map(values, &elem(&1, 0))
 
     if Enum.all?(keys, &Regex.match?(~r/\A[\x20-\x7E]*\z/, &1)) and
@@ -133,11 +172,12 @@ defmodule Opsmaru.Containers.Docker.BindPolicy do
     end
   end
 
-  defp object(_), do: invalid()
+  def object(_), do: invalid()
 
-  defp field(nil, _), do: nil
+  @doc false
+  def field(nil, _), do: nil
 
-  defp field(%OrderedObject{values: values}, name) do
+  def field(%OrderedObject{values: values}, name) do
     Enum.find_value(values, fn {key, value} -> if String.downcase(key) == name, do: {value} end)
     |> case do
       {value} -> value

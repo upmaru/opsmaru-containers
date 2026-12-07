@@ -31,8 +31,10 @@ defmodule Opsmaru.Containers.Docker.Admission do
        %{
          route: route,
          context: context,
+         host: host,
          minimum: Version.format(minimum),
          maximum: Version.format(maximum),
+         version: version || Version.format(maximum),
          decoded_path: decoded_path,
          path: upstream_path(request.path, path, version, maximum, context)
        }}

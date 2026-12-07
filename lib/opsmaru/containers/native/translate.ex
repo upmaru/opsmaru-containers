@@ -23,11 +23,22 @@ defmodule Opsmaru.Containers.Native.Translate do
             fn field -> field |> String.split(".") |> List.last() end
           )
 
-  alias Opsmaru.Containers.Native.{Signal, Target}
+  alias Opsmaru.Containers.Native.{
+    EndpointRequest,
+    HealthRequest,
+    HostFiles,
+    MountRequest,
+    PortRequest,
+    Ports,
+    RestartPolicy,
+    Signal,
+    Target
+  }
 
   @init "/.opsmaru/init"
   @reserved "/.opsmaru"
   @networks ["", "default", "bridge"]
+  @attach_fields ~w(AttachStdin OpenStdin StdinOnce Tty)
 
   @doc "The table class of a field, such as `\"HostConfig.Memory\"`."
   def class(field), do: Map.get(@classes, field)
@@ -55,17 +66,75 @@ defmodule Opsmaru.Containers.Native.Translate do
   Checks a create body before anything is fetched or created: refusals,
   then bind sources through `map_source` (one absolute source to
   `{:ok, mapped}` or `:deny`, or `nil` when the host maps none). Returns
-  `{:ok, prepared}` for `finish/2`, or a Docker-shaped 400.
+  `{:ok, prepared}` for `finish/2`, or a Docker-shaped 400. The native
+  lifecycle allows named networks only with an explicit registry and checks
+  the endpoints separately before image handoff.
   """
-  def prepare(body, map_source) do
+  def prepare(
+        body,
+        map_source,
+        allow_managed? \\ false,
+        health_version \\ nil,
+        options \\ []
+      ) do
+    allow_restart? = Keyword.get(options, :restart, false)
+
     with {:ok, normalised} <- normalise_or_400(body),
-         :ok <- refused(refusals(normalised)),
+         managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
+         allowed_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
+         allowed_fields = allowed_host_files(allowed_fields, managed?, options),
+         {:ok, translated, mount_plan} <-
+           mount_plan(normalised, Keyword.get(options, :mounts, false)),
+         attach_fields = if(Keyword.get(options, :attach, false), do: @attach_fields, else: []),
+         checked = without_restart(translated, allow_restart?),
+         :ok <-
+           refused(
+             refusals(checked, managed?, allowed_fields, health_version != nil, attach_fields)
+           ),
+         {:ok, restart} <- RestartPolicy.prepare(normalised.host, allow_restart?),
+         {:ok, health} <- HealthRequest.prepare(normalised.top, health_version),
+         {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, allow_managed?),
          :ok <- image_given(normalised.top["Image"]),
-         {:ok, devices, mounts} <- binds(normalised.host, map_source) do
-      host = mapped_host(normalised.host, Enum.map(mounts, & &1["Source"]))
-      {:ok, Map.merge(normalised, %{host: host, binds: devices, mounts: mounts})}
+         {:ok, devices, mounts} <- binds(translated.host, map_source) do
+      mapped = mapped_host(translated.host, Enum.map(mounts, & &1["Source"]))
+
+      host =
+        if mount_plan, do: MountRequest.restore_host(normalised.host, mapped), else: mapped
+
+      {:ok,
+       Map.merge(normalised, %{
+         host: host,
+         binds: devices,
+         mounts: mounts,
+         managed?: managed?,
+         ports: ports,
+         health: health,
+         mount_plan: mount_plan,
+         restart: restart
+       })}
     end
   end
+
+  defp allowed_host_files(fields, managed?, options) do
+    if managed? and Keyword.get(options, :generated_files, false),
+      do: fields ++ Enum.map(HostFiles.fields(), &("HostConfig." <> &1)),
+      else: fields
+  end
+
+  defp mount_plan(normalised, false), do: {:ok, normalised, nil}
+
+  defp mount_plan(normalised, true) do
+    with {:ok, plan} <- MountRequest.prepare(normalised.top, normalised.host) do
+      host = Map.drop(plan.bind_host, ["ShmSize", "Tmpfs"])
+      top = Map.delete(normalised.top, "Volumes")
+      {:ok, %{normalised | host: host, top: top}, plan}
+    end
+  end
+
+  defp without_restart(normalised, true),
+    do: update_in(normalised.host, &Map.delete(&1, "RestartPolicy"))
+
+  defp without_restart(normalised, false), do: normalised
 
   # The stored HostConfig carries the mapped sources, as dockerd stores the
   # body the nested bind policy rewrote. Binds come first, then Mounts, in the
@@ -101,23 +170,76 @@ defmodule Opsmaru.Containers.Native.Translate do
   body's `max-size` and `max-file` override one by one, as dockerd merges
   its `log-opts`.
   """
-  def finish(%{top: top, host: host} = prepared, image, log \\ Target.default_log()) do
-    with {:ok, process} <- process(top, host, image["Config"] || %{}) do
+  def finish(
+        %{top: top, host: host} = prepared,
+        image,
+        log \\ Target.default_log(),
+        shim_digest \\ nil
+      ) do
+    image_config = image["Config"] || %{}
+
+    with {:ok, attach} <- attach_spec(top, shim_digest),
+         {:ok, process} <- process(top, host, image_config),
+         {:ok, ports} <-
+           PortRequest.plan(prepared.ports, top["ExposedPorts"], image_config["ExposedPorts"]),
+         {:ok, mount_plan} <- completed_mounts(prepared, image) do
       {:ok,
        %{
-         spec: Map.put(process.spec, "log", log(host["LogConfig"], log)),
+         spec: process.spec |> Map.put("log", log(host["LogConfig"], log)) |> Map.merge(attach),
          hostname: present(top["Hostname"]),
-         config: Map.merge(oci(), limits(host)),
-         devices: Map.merge(network(top, host), prepared.binds),
+         config: oci() |> Map.merge(limits(host)) |> Map.merge(Ports.config(ports)),
+         devices:
+           network(top, host) |> Map.merge(prepared.binds) |> Map.merge(Ports.devices(ports)),
          labels: process.labels,
          autoremove: host["AutoRemove"] == true,
-         docker: docker(top, host, process, prepared.mounts, image)
+         docker:
+           top
+           |> docker(host, process, prepared.mounts, image_config, prepared.ports)
+           |> mounted_docker(host, mount_plan),
+         mount_plan: mount_plan
        }}
     end
   end
 
+  defp completed_mounts(%{mount_plan: nil}, _), do: {:ok, nil}
+
+  defp completed_mounts(%{mount_plan: plan, mounts: binds}, image),
+    do: MountRequest.complete(plan, image, binds)
+
+  defp mounted_docker(docker, _, nil), do: docker
+
+  defp mounted_docker(docker, host, _) do
+    tmpfs = Map.take(host, ["Tmpfs", "ShmSize"])
+    Map.update!(docker, "HostConfig", &Map.merge(&1, tmpfs))
+  end
+
   @doc "The image reference of a prepared body."
   def image(%{top: top}), do: top["Image"]
+
+  defp attach_spec(top, digest) do
+    requested = Enum.filter(@attach_fields, &(top[&1] == true))
+
+    cond do
+      requested == [] ->
+        {:ok, %{}}
+
+      Target.attach_supported?(digest) ->
+        enabled =
+          for {key, field} <- [
+                {"tty", "Tty"},
+                {"open_stdin", "OpenStdin"},
+                {"stdin_once", "StdinOnce"}
+              ],
+              top[field] == true,
+              into: %{},
+              do: {key, true}
+
+        {:ok, Map.put(enabled, "version", 2)}
+
+      true ->
+        refused(requested)
+    end
+  end
 
   defp image_given(image) when is_binary(image) and image != "", do: :ok
   defp image_given(_), do: {:error, 400, "native engine: a create needs an Image"}
@@ -173,21 +295,35 @@ defmodule Opsmaru.Containers.Native.Translate do
 
   # -- Refusals --------------------------------------------------------------
 
-  defp refusals(%{top: top, host: host, net: net, unknown: unknown}) do
+  defp refusals(
+         %{top: top, host: host, net: net, unknown: unknown},
+         managed? \\ false,
+         port_fields \\ [],
+         health? \\ false,
+         attach_fields \\ []
+       ) do
     fields =
-      by_class(top, "") ++
-        by_class(host, "HostConfig.") ++
+      by_class(top, "", attach_fields) ++
+        by_class(host, "HostConfig.", port_fields) ++
         by_class(net, "NetworkingConfig.") ++
         for({field, value} <- unknown, not default?(field, value), do: field) ++
-        values(top, host, net)
+        values(top, host, net, managed?) ++
+        health_refusal(top, health?) ++
+        for(field <- attach_fields, top[field] not in [nil, false, true], do: field)
 
     fields |> Enum.uniq() |> Enum.sort()
   end
 
-  defp by_class(object, prefix) do
+  defp health_refusal(top, false) do
+    if default?("Healthcheck", top["Healthcheck"]), do: [], else: ["Healthcheck"]
+  end
+
+  defp health_refusal(_, true), do: []
+
+  defp by_class(object, prefix, permitted \\ []) do
     for {name, value} <- object,
         field = prefix <> name,
-        class(field) == "refused",
+        class(field) == "refused" and field not in permitted,
         not default?(field, value),
         do: field
   end
@@ -204,17 +340,23 @@ defmodule Opsmaru.Containers.Native.Translate do
   def default?(_, value), do: value in [nil, false, 0, "", [], %{}]
 
   # Translated fields whose value native cannot honour.
-  defp values(top, host, net) do
-    (host_values(host) ++
+  defp values(top, host, net, managed?) do
+    (host_values(host, managed?) ++
        top_values(top) ++
-       [{"NetworkingConfig.EndpointsConfig", endpoints?(net["EndpointsConfig"], host)}])
+       network_values(top, host, net, managed?))
     |> Enum.reject(&elem(&1, 1))
     |> Enum.map(&elem(&1, 0))
   end
 
-  defp host_values(host) do
+  defp network_values(top, _, _, true),
+    do: [{"NetworkDisabled", top["NetworkDisabled"] in [nil, false]}]
+
+  defp network_values(_, host, net, false),
+    do: [{"NetworkingConfig.EndpointsConfig", endpoints?(net["EndpointsConfig"], host)}]
+
+  defp host_values(host, managed?) do
     [
-      {"HostConfig.NetworkMode", network_mode(host) != :error},
+      {"HostConfig.NetworkMode", managed? or network_mode(host) != :error},
       {"HostConfig.RestartPolicy", restart?(host["RestartPolicy"])},
       {"HostConfig.LogConfig", log_config(host["LogConfig"], Target.default_log()) != :error},
       {"HostConfig.Binds", binds_valid?(host["Binds"])},
@@ -609,33 +751,33 @@ defmodule Opsmaru.Containers.Native.Translate do
   # -- Inspect configuration -----------------------------------------------------
 
   # What inspect needs later, kept in `user.opsmaru.containers.config`.
-  defp docker(top, host, process, mounts, image) do
+  defp docker(top, host, process, mounts, image, ports) do
     [path | args] = process.spec["argv"]
 
     %{
       "Path" => path,
       "Args" => args,
       "Mounts" => mounts,
-      "Config" => docker_config(top, process, image["Config"] || %{}),
-      "HostConfig" => docker_host(host)
+      "Config" => docker_config(top, process, image, ports),
+      "HostConfig" => Map.merge(docker_host(host), PortRequest.config(ports))
     }
   end
 
-  defp docker_config(top, process, config) do
+  defp docker_config(top, process, config, ports) do
     %{
       "Domainname" => "",
       "User" => process.spec["user"],
-      "AttachStdin" => false,
+      "AttachStdin" => top["AttachStdin"] == true,
       "AttachStdout" => top["AttachStdout"] == true,
       "AttachStderr" => top["AttachStderr"] == true,
-      "ExposedPorts" => top["ExposedPorts"] || config["ExposedPorts"],
-      "Tty" => false,
-      "OpenStdin" => false,
-      "StdinOnce" => false,
+      "ExposedPorts" => docker_exposed_ports(top, config, ports),
+      "Tty" => top["Tty"] == true,
+      "OpenStdin" => top["OpenStdin"] == true,
+      "StdinOnce" => top["StdinOnce"] == true,
       "Env" => process.env,
       "Cmd" => process.cmd,
       "Image" => top["Image"],
-      "Volumes" => config["Volumes"],
+      "Volumes" => combined_volumes(config["Volumes"], top["Volumes"]),
       "WorkingDir" => inherited(top, config, "WorkingDir") || "",
       "Entrypoint" => if(process.entrypoint == [], do: nil, else: process.entrypoint),
       "OnBuild" => nil,
@@ -644,6 +786,17 @@ defmodule Opsmaru.Containers.Native.Translate do
       "StopTimeout" => top["StopTimeout"]
     }
   end
+
+  defp docker_exposed_ports(top, config, %{publish_all: true}) do
+    {:ok, exposed} = PortRequest.exposed_ports(top["ExposedPorts"], config["ExposedPorts"])
+    exposed
+  end
+
+  defp docker_exposed_ports(top, config, _), do: top["ExposedPorts"] || config["ExposedPorts"]
+
+  defp combined_volumes(image, nil), do: image
+  defp combined_volumes(image, %{} = declared), do: Map.merge(image || %{}, declared)
+  defp combined_volumes(image, _), do: image
 
   @host_defaults %{
     "Memory" => 0,
@@ -666,6 +819,11 @@ defmodule Opsmaru.Containers.Native.Translate do
 
     @host_defaults
     |> Map.merge(given)
+    |> Map.merge(
+      host
+      |> Map.take(HostFiles.fields())
+      |> Map.reject(fn {_, value} -> value in [nil, []] end)
+    )
     |> Map.merge(%{
       "Binds" => host["Binds"],
       "NetworkMode" => present(host["NetworkMode"]) || "bridge",

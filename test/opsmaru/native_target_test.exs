@@ -91,6 +91,48 @@ defmodule Opsmaru.Containers.Native.TargetTest do
     end
   end
 
+  test "validates optional storage pool and ephemeral port range without connecting", %{
+    tmp_dir: dir
+  } do
+    {arm, digest} = binary(dir, "arm", "arm64 shim")
+    digests = %{"aarch64" => digest}
+    native = client("native")
+    init = %{"aarch64" => arm}
+
+    assert {:ok, %{storage_pool: nil, ports: 49_153..60_999}} =
+             Native.Target.build(native, init, digests)
+
+    assert {:ok, %{storage_pool: "pool", ports: 1..65_535, host_gateway: "10.180.0.1"}} =
+             Native.Target.build(native, init, digests,
+               storage_pool: "pool",
+               ports: 1..65_535,
+               host_gateway: "10.180.0.1"
+             )
+
+    for invalid <- ["", " pool", " ", :pool] do
+      assert {:error, {:invalid_native_storage_pool, ^invalid}} =
+               Native.Target.build(native, init, digests, storage_pool: invalid)
+    end
+
+    for invalid <- [nil, [], 0..1, 65_535..65_536, 2..1//-1, 1..5//2] do
+      assert {:error, {:invalid_native_ports, ^invalid}} =
+               Native.Target.build(native, init, digests, ports: invalid)
+    end
+
+    for invalid <- [
+          "",
+          " 10.180.0.1",
+          "0.0.0.0",
+          "127.0.0.1",
+          "224.0.0.1",
+          "2001:db8::1",
+          <<255>>
+        ] do
+      assert {:error, {:invalid_native_host_gateway, ^invalid}} =
+               Native.Target.build(native, init, digests, host_gateway: invalid)
+    end
+  end
+
   test "the README digests are what new/2 checks against", %{tmp_dir: dir} do
     {path, _} = binary(dir, "arm", "not the released shim")
 
@@ -116,6 +158,8 @@ defmodule Opsmaru.Containers.Native.TargetTest do
           %{native | init: %{"x86_64" => shim}},
           %{native | log: %{max_size: 100, max_files: 5}},
           %{native | log: nil},
+          %{native | storage_pool: ""},
+          %{native | ports: 0..1},
           :native
         ] do
       assert Context.validate(context(invalid)) == {:error, :invalid_context}

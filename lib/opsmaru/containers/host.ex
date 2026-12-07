@@ -2,8 +2,8 @@ defmodule Opsmaru.Containers.Host do
   @moduledoc """
   Host-owned Docker request policy. Both listener adapters call the same policy.
 
-  Implementations perform local admission only. Backend access begins after
-  admission. The deadline is shared by context, authorization and bind mapping.
+  Admission callbacks perform local policy checks only. Backend access begins
+  after admission. Context, authorization and bind mapping share a deadline.
   """
 
   alias Opsmaru.Containers.Context
@@ -13,18 +13,44 @@ defmodule Opsmaru.Containers.Host do
   @callback map_bind_source(Context.t(), String.t()) :: {:ok, String.t()} | :deny
 
   @doc """
-  Chooses the engine for a container or network create.
+  Chooses the engine for a container, network or volume create.
 
   The request is the classified request with `:route` and the decoded create
-  body under `:body`. It runs under the admission deadline. A missing
-  callback, a failing or late answer, or any value other than `:native`
-  selects `:nested`.
+  body under `:body`. Container creates also carry `:references`, a list of
+  resolved `t:Opsmaru.Containers.Native.create_reference/0` entries. Missing references
+  have no canonical name or ID. Reference reads and selection share the
+  admission deadline. The selected engine must match resolved ownership.
+
+  When the trusted context supplies Compose placement, the selector receives
+  `:compose_project` for a retained native project. It must return `:native`
+  for that create to proceed. Nested placement uses the nested engine with
+  the usual checks. For other requests, a missing callback, a failing or late
+  answer, or any value other than `:native` selects `:nested`.
   """
   @callback select_engine(Context.t(), create_request :: map()) :: :nested | :native
-  @optional_callbacks map_bind_source: 2, select_engine: 2
+
+  @doc """
+  Receives the bound ports for a native container after a lifecycle change.
+
+  Each binding has `IP`, `PrivatePort`, `PublicPort` and `Type` keys, as in
+  Docker's container listing. These are the Incus guest's listeners. The
+  list is empty when the container has no bound ports. The callback's result
+  does not change the Docker response.
+  """
+  @callback ports_changed(Context.t(), container_id :: String.t(), ports :: list()) :: term()
+
+  @optional_callbacks map_bind_source: 2, select_engine: 2, ports_changed: 3
 
   @doc false
   def decide(module, function, args, deadline) do
+    case call(module, function, args, deadline) do
+      :callback_failed -> {:ok, :deny}
+      result -> result
+    end
+  end
+
+  @doc false
+  def call(module, function, args, deadline) do
     if remaining(deadline) > 0 do
       reply_to = Process.alias()
 
@@ -37,7 +63,7 @@ defmodule Opsmaru.Containers.Host do
       try do
         receive do
           {^reply_to, result} ->
-            if remaining(deadline) > 0, do: {:ok, result}, else: :error
+            if remaining(deadline) > 0, do: result, else: :error
 
           {:DOWN, ^monitor, :process, ^pid, _} ->
             :error
@@ -62,11 +88,11 @@ defmodule Opsmaru.Containers.Host do
   end
 
   defp invoke(module, function, args) do
-    apply(module, function, args)
+    {:ok, apply(module, function, args)}
   rescue
-    _ -> :deny
+    _ -> :callback_failed
   catch
-    _, _ -> :deny
+    _, _ -> :callback_failed
   end
 
   defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)

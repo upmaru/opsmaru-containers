@@ -3,10 +3,19 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
 
   import Bitwise
 
-  @mtu "com.docker.network.driver.mtu"
+  alias Opsmaru.Containers.Docker.BindPolicy
 
-  def decode(body) do
-    with {:ok, %{} = object} <- Jason.decode(body),
+  @mtu "com.docker.network.driver.mtu"
+  @fields ~w(Name Driver Scope EnableIPv4 EnableIPv6 Internal Attachable Ingress ConfigOnly ConfigFrom Options Labels IPAM)
+  @canonical Map.new(@fields, &{String.downcase(&1), &1})
+  @ipam_fields Map.new(~w(Driver Options Config), &{String.downcase(&1), &1})
+  @subnet_fields Map.new(
+                   ~w(Subnet Gateway IPRange AuxiliaryAddresses),
+                   &{String.downcase(&1), &1}
+                 )
+
+  def decode(body, placement? \\ false) do
+    with {:ok, %{} = object} <- fields(body, placement?, :native),
          {:ok, name} <- name(object["Name"]),
          :ok <- flags(object),
          {:ok, options} <- strings(object["Options"], "Options"),
@@ -26,6 +35,61 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
       {:error, _, _} = error -> error
       _ -> invalid("Invalid Docker JSON request")
     end
+  end
+
+  @doc false
+  def fields(body, placement?), do: fields(body, placement?, :collision)
+
+  defp fields(body, false, _), do: Jason.decode(body)
+
+  defp fields(body, true, purpose) do
+    with {:ok, object} <- BindPolicy.decode_object(body),
+         {:ok, %{} = values} <- Jason.decode(body) do
+      case BindPolicy.compose_project(object) do
+        {:ok, _project} ->
+          placed_fields(canonicalize(values, @canonical), object, purpose)
+
+        :unplaced ->
+          {:ok, values}
+
+        :invalid ->
+          invalid("Invalid Compose create labels")
+      end
+    end
+  end
+
+  defp placed_fields(%{"IPAM" => %{} = ipam} = values, object, :native) do
+    with {:ok, ordered_ipam} <- BindPolicy.object(BindPolicy.field(object, "ipam")),
+         :ok <- validate_subnet_keys(BindPolicy.field(ordered_ipam, "config")) do
+      ipam = canonicalize(ipam, @ipam_fields)
+
+      ipam =
+        case ipam do
+          %{"Config" => subnets} when is_list(subnets) ->
+            %{ipam | "Config" => Enum.map(subnets, &canonicalize(&1, @subnet_fields))}
+
+          _ ->
+            ipam
+        end
+
+      {:ok, %{values | "IPAM" => ipam}}
+    end
+  end
+
+  defp placed_fields(values, _, _), do: {:ok, values}
+
+  defp validate_subnet_keys(subnets) when is_list(subnets) do
+    if Enum.all?(subnets, &match?({:ok, _}, BindPolicy.object(&1))),
+      do: :ok,
+      else: invalid("Invalid network IPAM configuration")
+  end
+
+  defp validate_subnet_keys(_), do: :ok
+
+  defp canonicalize(values, fields) do
+    Map.new(values, fn {key, value} ->
+      {Map.get(fields, String.downcase(key), key), value}
+    end)
   end
 
   def digest(request) do
@@ -55,6 +119,61 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
   end
 
   def subnet(%{"Config" => [%{"Subnet" => subnet}]}), do: subnet
+
+  def endpoint_subnet?(address, gateway, prefix)
+      when is_binary(gateway) and is_integer(prefix) and prefix in 1..30 do
+    with {:ok, gateway, _, low, high} <- cidr("#{gateway}/#{prefix}"),
+         {:ok, ip} <- address(address) do
+      ip > low and ip < high and gateway > low and gateway < high and ip != gateway
+    else
+      _ -> false
+    end
+  end
+
+  def endpoint_subnet?(_, _, _), do: false
+
+  def overlaps?(%{"ipv4" => ip, "prefix" => prefix}, pool) do
+    case cidr("#{ip}/#{prefix}") do
+      {:ok, _, _, low, high} -> low <= pool.high and pool.low <= high
+      _ -> true
+    end
+  end
+
+  def endpoint_pool(%{"Config" => [ipam]}, config) when is_map(ipam) do
+    with {:ok, gateway, prefix, low, high} <- cidr(config["ipv4.address"]),
+         true <- gateway > low and gateway < high,
+         true <- "#{format(low)}/#{prefix}" == ipam["Subnet"],
+         true <- format(gateway) == ipam["Gateway"],
+         {:ok, range} <- range(ipam["IPRange"], low, high),
+         true <- (range || "") == (config["ipv4.dhcp.ranges"] || ""),
+         {:ok, aux} <- aux(ipam["AuxiliaryAddresses"], low, high) do
+      {:ok, first, last} = allocation_bounds(range, low, high)
+
+      {:ok,
+       %{
+         gateway: gateway,
+         prefix: prefix,
+         low: low,
+         high: high,
+         first: first,
+         last: last,
+         auxiliary: Map.values(aux || %{})
+       }}
+    else
+      _ -> :error
+    end
+  end
+
+  def endpoint_pool(_, _), do: :error
+
+  defp allocation_bounds(nil, low, high), do: {:ok, low + 1, high - 1}
+
+  defp allocation_bounds(range, _, _) do
+    [first, last] = String.split(range, "-", parts: 2)
+    {:ok, first} = address(first)
+    {:ok, last} = address(last)
+    {:ok, first, last}
+  end
 
   defp name(name) when is_binary(name) and byte_size(name) in 1..255 do
     if Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9_.-]*\z/, name),
@@ -224,16 +343,16 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
 
   defp cidr(_), do: invalid("Invalid IPv4 subnet")
 
-  defp address(value) when is_binary(value) do
+  def address(value) when is_binary(value) do
     case :inet.parse_ipv4strict_address(String.to_charlist(value)) do
       {:ok, {a, b, c, d}} -> {:ok, :binary.decode_unsigned(<<a, b, c, d>>)}
       _ -> :error
     end
   end
 
-  defp address(_), do: :error
+  def address(_), do: :error
 
-  defp format(integer) do
+  def format(integer) do
     <<a, b, c, d>> = <<integer::32>>
     :inet.ntoa({a, b, c, d}) |> List.to_string()
   end

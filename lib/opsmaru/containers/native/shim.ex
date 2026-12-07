@@ -5,9 +5,12 @@ defmodule Opsmaru.Containers.Native.Shim do
   # file and hashed again here, so a file changed since `Target.new/3` is
   # never pushed.
 
+  alias Opsmaru.Containers.Native.Target
+
   @root "/.opsmaru"
   @init @root <> "/init"
   @spec_path @root <> "/spec.json"
+  @state @root <> "/state"
 
   def init_path, do: @init
 
@@ -22,10 +25,20 @@ defmodule Opsmaru.Containers.Native.Shim do
     with :ok <- absent(backend.head_file(client, instance, @root, deadline)),
          {:ok, bytes} <- verified(shim),
          :ok <- pushed(backend.push_file(client, instance, @root, :directory, 0o700, deadline)),
-         :ok <- pushed(backend.push_file(client, instance, @init, bytes, 0o755, deadline)) do
+         :ok <- pushed(backend.push_file(client, instance, @init, bytes, 0o755, deadline)),
+         :ok <- state_directory(native, instance, shim.sha256, deadline) do
       spec = Jason.encode!(spec)
       pushed(backend.push_file(client, instance, @spec_path, spec, 0o600, deadline))
     end
+  end
+
+  defp state_directory(native, instance, digest, deadline) do
+    if Target.attach_supported?(digest),
+      do:
+        pushed(
+          native.backend.push_file(native.client, instance, @state, :directory, 0o700, deadline)
+        ),
+      else: :ok
   end
 
   defp absent({:error, :not_found}), do: :ok

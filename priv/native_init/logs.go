@@ -101,12 +101,17 @@ func decodeLogs(reader io.Reader) ([]logRecord, error) {
 
 // Logger owns the log directory. One goroutine writes records in the order
 // the stream copiers send them.
+type logMessage struct {
+	record logRecord
+	synced chan error
+}
+
 type Logger struct {
 	dir      string
 	maxSize  int64
 	maxFiles int
 	discard  bool
-	records  chan logRecord
+	records  chan logMessage
 	done     chan struct{}
 	file     *os.File
 	number   uint64
@@ -123,7 +128,7 @@ func openLogger(dir string, spec LogSpec) (*Logger, error) {
 		maxSize:  spec.MaxSize,
 		maxFiles: spec.MaxFiles,
 		discard:  spec.Driver == "none",
-		records:  make(chan logRecord, logRecordsCap),
+		records:  make(chan logMessage, logRecordsCap),
 		done:     make(chan struct{}),
 	}
 	if !logger.discard {
@@ -136,7 +141,15 @@ func openLogger(dir string, spec LogSpec) (*Logger, error) {
 }
 
 func (logger *Logger) send(record logRecord) {
-	logger.records <- record
+	logger.records <- logMessage{record: record}
+}
+
+// Flush waits for earlier records to be written and synced before the run's
+// exit is visible. The same logger continues to own the files for later runs.
+func (logger *Logger) Flush() error {
+	synced := make(chan error, 1)
+	logger.records <- logMessage{synced: synced}
+	return <-synced
 }
 
 // Close writes every queued record, then syncs and closes the file.
@@ -156,11 +169,16 @@ func (logger *Logger) Close() error {
 
 func (logger *Logger) loop() {
 	defer close(logger.done)
-	for record := range logger.records {
-		if logger.discard {
-			continue
+	for message := range logger.records {
+		if message.synced != nil {
+			var err error
+			if logger.file != nil {
+				err = logger.file.Sync()
+			}
+			message.synced <- err
+		} else if !logger.discard {
+			logger.write(message.record)
 		}
-		logger.write(record)
 	}
 }
 
@@ -302,18 +320,22 @@ type copier struct {
 	stream  byte
 	run     uint32
 	logger  *Logger
+	attach  *attachHub
 	drainBy atomic.Int64
 	done    chan struct{}
 }
 
-func startCopier(reader *os.File, stream byte, run uint32, logger *Logger) *copier {
-	c := &copier{reader: reader, stream: stream, run: run, logger: logger, done: make(chan struct{})}
+func startCopier(reader *os.File, stream byte, run uint32, logger *Logger, attach *attachHub) *copier {
+	c := &copier{reader: reader, stream: stream, run: run, logger: logger, attach: attach, done: make(chan struct{})}
 	go c.loop()
 	return c
 }
 
 // drain ends the copier at the deadline even if a descendant keeps the pipe open.
 func (c *copier) drain(deadline time.Time) {
+	if c == nil {
+		return
+	}
 	c.drainBy.Store(deadline.UnixNano())
 	_ = c.reader.SetReadDeadline(deadline)
 	<-c.done
@@ -340,6 +362,7 @@ func (c *copier) loop() {
 		size, err := c.reader.Read(buffer)
 		now := time.Now()
 		if size > 0 {
+			c.attach.publish(c.stream, buffer[:size])
 			if len(pending) == 0 {
 				pendingAt = now
 			}

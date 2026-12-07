@@ -12,8 +12,10 @@ real-Incus and Macus acceptance are tracked in the
 [OpenSpec change](openspec/changes/add-docker-engine-foundation). Native
 containers have fixture, real-Incus and differential evidence on arm64 and
 are tracked in
-[add-native-oci-engine](openspec/changes/add-native-oci-engine); host
-acceptance has not been run.
+[add-native-oci-engine](openspec/changes/add-native-oci-engine). Native
+Compose passed the reference workflow on isolated ARM64 exOS LTS. See the
+[native Compose acceptance report](docs/native-compose-acceptance.md) and
+[OpenSpec change](openspec/changes/add-native-compose).
 
 ## Design in brief
 
@@ -33,10 +35,13 @@ acceptance has not been run.
   shim, which the host builds, runs inside each one: it starts the exact
   Docker argv, records exit status and writes the logs. Images are copied
   from dockerd with `skopeo` and `umoci` in the engine. Fields and routes the
-  native engine cannot honour are refused by name, never sent to nested
-  instead, and Compose projects should stay nested. See
+  native engine cannot honour are refused by name. See
   [native containers](docs/embedding.md#route-containers-to-the-native-engine)
-  for the translation, the refusals and the recorded differences from Docker.
+  for the translation and recorded differences from Docker.
+- **Native Compose, opt in per project.** A host can reserve an exact Compose
+  project for native containers, IPv4 bridge networks and local volumes when
+  its appliance and shim are qualified. Existing and unregistered projects
+  continue using dockerd. See [native Compose embedding](docs/embedding.md#route-qualified-compose-projects-to-native).
 
 ## Development
 

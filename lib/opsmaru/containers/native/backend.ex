@@ -26,6 +26,18 @@ defmodule Opsmaru.Containers.Native.Backend do
   @callback delete_image(Incus.t(), String.t(), deadline()) :: :ok | {:error, term()}
   @callback create_instance(Incus.t(), map(), deadline()) :: :ok | {:error, term()}
   @callback instance_state(Incus.t(), String.t(), deadline()) :: result(map())
+  @callback get_instance(Incus.t(), String.t(), deadline()) ::
+              {:ok, map(), binary()} | {:error, term()}
+  @callback patch_instance_devices(Incus.t(), String.t(), map(), binary(), deadline()) ::
+              :ok | {:error, term()}
+  @callback change_endpoint(Incus.t(), String.t(), :patch | :put, map(), binary(), deadline()) ::
+              :ok | {:error, term()}
+  @callback replace_dns_records(Incus.t(), String.t(), binary(), deadline()) ::
+              :ok | {:error, term()}
+  @optional_callbacks get_instance: 3,
+                      patch_instance_devices: 5,
+                      change_endpoint: 6,
+                      replace_dns_records: 4
   @doc "An Incus state change: `start`, `stop`, `freeze` or `unfreeze`."
   @callback update_state(Incus.t(), String.t(), String.t(), boolean(), deadline()) ::
               :ok | {:error, term()}
@@ -91,7 +103,7 @@ defmodule Opsmaru.Containers.Native.Incus do
   @moduledoc false
   @behaviour Opsmaru.Containers.Native.Backend
 
-  alias Opsmaru.Containers.Native.Container
+  alias Opsmaru.Containers.Native.{Container, Volume}
   alias Opsmaru.Incus
 
   alias Opsmaru.Incus.{
@@ -212,6 +224,91 @@ defmodule Opsmaru.Containers.Native.Incus do
     end
   end
 
+  def list_volumes(client, pool, deadline) do
+    with {:ok, client} <- volume_client(client, pool, deadline),
+         {:ok, %Response{metadata: models}} <-
+           Incus.call(client, "GetStoragePoolVolumes", %{"pool" => pool}),
+         {:ok, volumes} <- observe_volumes(models, client.connection.project) do
+      {:ok, Enum.reverse(volumes)}
+    end
+  end
+
+  def get_volume(client, pool, incus_name, deadline) do
+    with {:ok, client} <- volume_client(client, pool, deadline) do
+      read_volume(client, pool, incus_name)
+    end
+  end
+
+  # Incus can expose a database row before the driver creates the backing.
+  # A positive usage read goes through the storage driver rather than the row.
+  def volume_backed?(client, pool, incus_name, deadline) do
+    with true <- Volume.incus_name?(incus_name),
+         {:ok, client} <- volume_client(client, pool, deadline),
+         {:ok, %Response{metadata: %Model{data: %{"usage" => %{"used" => bytes}}}}} <-
+           Incus.call(client, "GetStoragePoolVolumeState", volume_args(pool, incus_name)) do
+      is_integer(bytes) and bytes > 0
+    else
+      _ -> false
+    end
+  end
+
+  # Each create submits the caller's prepared Incus key once. The caller can
+  # observe that same key after an uncertain response without issuing a POST.
+  def create_volume(client, pool, %Volume{} = volume, deadline) do
+    with true <- Volume.incus_name?(volume.incus_name),
+         {:ok, client} <- volume_client(client, pool, deadline) do
+      client
+      |> Incus.call("CreateStoragePoolVolume", %{"pool" => pool},
+        body: Volume.create_body(volume)
+      )
+      |> volume_mutation(client)
+    else
+      false -> {:error, :invalid_volume_identity}
+      {:error, _} = error -> error
+    end
+  end
+
+  def delete_volume(client, pool, %Volume{} = volume, deadline) do
+    with {:ok, client} <- volume_client(client, pool, deadline),
+         {:ok, observed} <- read_volume(client, pool, volume.incus_name),
+         true <- Volume.same_identity?(volume, observed),
+         [] <- observed.used_by,
+         {:ok, client} <- scope(client, deadline) do
+      client
+      |> Incus.call("DeleteStoragePoolVolume", volume_args(pool, volume.incus_name))
+      |> volume_mutation(client)
+    else
+      false -> {:error, :invalid_volume_identity}
+      [_ | _] -> {:error, :in_use}
+      {:error, _} = error -> error
+    end
+  end
+
+  # Persist the exact cleanup owner on the volume before its instance may
+  # disappear. Carry forward the complete writable config under the ETag.
+  def change_volume_cleanup(client, pool, %Volume{} = volume, owner, deadline) do
+    with {:ok, client} <- volume_client(client, pool, deadline),
+         {:ok, observed, data, etag} <- volume_snapshot(client, pool, volume.incus_name),
+         true <- is_binary(etag) and etag != "",
+         true <- Volume.cleanup_change?(volume, observed, owner, client.connection.project),
+         {:ok, client} <- scope(client, deadline) do
+      body = %{
+        "config" => Volume.cleanup_config(data["config"], owner),
+        "description" => data["description"] || ""
+      }
+
+      client
+      |> Incus.call("UpdateStoragePoolVolume", volume_args(pool, volume.incus_name),
+        body: body,
+        etag: etag
+      )
+      |> volume_mutation(client)
+    else
+      false -> {:error, :invalid_volume_identity}
+      {:error, _} = error -> error
+    end
+  end
+
   @impl true
   def import_image(client, properties, metadata, rootfs, deadline) do
     image = %{"properties" => properties, "public" => false}
@@ -252,6 +349,58 @@ defmodule Opsmaru.Containers.Native.Incus do
       |> Incus.call("CreateInstance", %{}, body: body)
       |> await(client)
       |> ok()
+    end
+  end
+
+  @impl true
+  def get_instance(client, instance, deadline) do
+    with {:ok, client} <- scope(client, deadline) do
+      case Incus.call(client, "GetInstance", %{"name" => instance}) do
+        {:ok, %Response{metadata: %Model{data: data}, etag: etag}} -> {:ok, data, etag}
+        {:error, %Error{http_status: 404}} -> {:error, :not_found}
+        _ -> {:error, :unavailable}
+      end
+    end
+  end
+
+  @impl true
+  def patch_instance_devices(client, instance, body, etag, deadline) do
+    with {:ok, client} <- scope(client, deadline) do
+      case patch_instance(client, %{"name" => instance}, body, etag) do
+        {:error, %Error{http_status: 404}} -> {:error, :not_found}
+        {:error, %Error{}} -> {:error, :rejected}
+        result -> result
+      end
+    end
+  end
+
+  @impl true
+  def change_endpoint(client, instance, method, body, etag, deadline)
+      when method in [:patch, :put] and is_binary(etag) and etag != "" do
+    with {:ok, client} <- scope(client, deadline) do
+      submit_endpoint(client, method, %{"name" => instance}, body, etag)
+    end
+  end
+
+  defp submit_endpoint(client, :patch, args, body, etag),
+    do: patch_instance(client, args, body, etag)
+
+  defp submit_endpoint(client, :put, args, body, etag) do
+    client
+    |> Incus.call("UpdateInstance", args, body: body, etag: etag)
+    |> await(client)
+    |> ok()
+  end
+
+  defp patch_instance(client, args, body, etag) do
+    result = Incus.call(client, "PatchInstance", args, body: body, etag: etag)
+
+    case result do
+      {:ok, %Response{type: "sync"}} -> :ok
+      {:error, %Error{http_status: 412}} -> {:error, :precondition}
+      {:error, %Error{http_status: 404}} -> result
+      {:error, %Error{kind: :native, http_status: status}} when status in 400..499 -> result
+      _ -> {:error, :uncertain}
     end
   end
 
@@ -414,21 +563,38 @@ defmodule Opsmaru.Containers.Native.Incus do
   @impl true
   def subscribe(client, deadline) do
     with {:ok, client} <- scope(client, deadline),
-         do: Events.subscribe(client, types: ["lifecycle"])
+         {:ok, channel} <- Events.subscribe(client, types: ["lifecycle"]) do
+      {:ok, {channel, client.connection.request_context}}
+    end
   end
 
   @impl true
-  def next_event(channel, timeout) do
-    case Events.next(channel, timeout) do
+  def next_event({_channel, request}, 0), do: event_result(:timeout, request)
+
+  def next_event({channel, request}, timeout),
+    do: channel |> Events.next(timeout) |> event_result(request)
+
+  # The SDK uses :deadline for both a quiet receive and expiration of the
+  # subscription itself. Only a live subscription can keep polling.
+  defp event_result(result, request) do
+    case RequestContext.status(request) do
+      :active -> active_event_result(result)
+      kind -> {:error, %Error{kind: kind}}
+    end
+  end
+
+  defp active_event_result(result) do
+    case result do
       {:ok, %Model{data: event}} -> {:ok, event}
       {:error, %Error{kind: kind}} when kind in [:timeout, :deadline] -> :timeout
+      :timeout -> :timeout
       :eof -> {:error, :closed}
       {:error, _} = error -> error
     end
   end
 
   @impl true
-  def close_events(channel) do
+  def close_events({channel, _request}) do
     Events.close(channel)
     :ok
   end
@@ -522,6 +688,62 @@ defmodule Opsmaru.Containers.Native.Incus do
   end
 
   @impl true
+  def replace_dns_records(client, instance, data, deadline) do
+    with {:ok, session} <- sftp_open(client, instance, deadline) do
+      try do
+        put_dns_records(session, data)
+      after
+        sftp_close(session)
+      end
+    end
+  end
+
+  defp put_dns_records(session, data) do
+    root = "/.opsmaru"
+    directory = root <> "/state"
+
+    with {:ok, _} <- SFTP.has_extension(session, "posix-rename@openssh.com"),
+         {:ok, parent} <- SFTP.lstat(session, root),
+         {:ok, state} <- SFTP.lstat(session, directory),
+         true <- SFTP.Stat.dir?(parent) and SFTP.Stat.dir?(state) do
+      suffix = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+      temporary = directory <> "/.dns-" <> suffix
+
+      with {:ok, file} <- SFTP.open_file(session, temporary, [:create, :exclusive, :write_only]) do
+        written = write_dns_temp(file, data)
+        closed = SFTP.File.close(file)
+        publish_dns_file(session, temporary, directory <> "/dns.json", written, closed)
+      end
+    else
+      _ -> {:error, :dns_directory_unavailable}
+    end
+  end
+
+  defp write_dns_temp(file, data) do
+    with :ok <- SFTP.File.chmod(file, 0o600),
+         do: SFTP.File.write(file, data)
+  end
+
+  defp publish_dns_file(session, temporary, destination, :ok, :ok) do
+    case SFTP.posix_rename(session, temporary, destination) do
+      :ok ->
+        :ok
+
+      {:error, %Error{kind: :sftp_status}} ->
+        SFTP.remove(session, temporary)
+        {:error, :dns_rename_refused}
+
+      _ ->
+        {:error, :uncertain}
+    end
+  end
+
+  defp publish_dns_file(session, temporary, _, _, _) do
+    SFTP.remove(session, temporary)
+    {:error, :dns_temp_write_failed}
+  end
+
+  @impl true
   def sftp_open(client, instance, deadline) do
     with {:ok, client} <- scope(client, deadline), do: SFTP.instance(client, instance)
   end
@@ -555,6 +777,72 @@ defmodule Opsmaru.Containers.Native.Incus do
     SFTP.close(session)
     :ok
   end
+
+  # A project without local custom volumes would resolve these calls to default.
+  defp volume_client(%Incus{connection: %{project: project}} = client, pool, deadline)
+       when is_binary(project) and project not in ["", "default"] and
+              is_binary(pool) and byte_size(pool) > 0 do
+    with {:ok, client} <- scope(client, deadline),
+         {:ok, %Response{metadata: %Model{data: data}}} <-
+           Incus.call(client, "GetProject", %{"name" => project}),
+         %{"name" => ^project, "config" => %{"features.storage.volumes" => "true"}} <- data do
+      scope(client, deadline)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :isolated_volume_project_required}
+    end
+  end
+
+  defp volume_client(_, _, _), do: {:error, :isolated_volume_project_required}
+
+  defp observe_volumes(models, project),
+    do: Enum.reduce_while(models, {:ok, []}, &observe_volume(&1, &2, project))
+
+  defp observe_volume(%Model{data: data}, {:ok, volumes}, project) do
+    case Volume.observe(data, project) do
+      {:ok, %Volume{incus_name: key, name: name} = volume} ->
+        if Volume.key(name) == key,
+          do: {:cont, {:ok, [volume | volumes]}},
+          else: {:halt, {:error, :invalid_volume_identity}}
+
+      :foreign ->
+        {:cont, {:ok, volumes}}
+
+      {:error, _} = error ->
+        {:halt, error}
+    end
+  end
+
+  defp read_volume(client, pool, name) do
+    with {:ok, volume, _, _} <- volume_snapshot(client, pool, name), do: {:ok, volume}
+  end
+
+  defp volume_snapshot(client, pool, name) do
+    with true <- Volume.incus_name?(name),
+         {:ok, %Response{metadata: %Model{data: %{"name" => ^name} = data}, etag: etag}} <-
+           Incus.call(client, "GetStoragePoolVolume", volume_args(pool, name)),
+         {:ok, volume} <- Volume.observe(data, client.connection.project) do
+      {:ok, volume, data, etag}
+    else
+      {:error, %Error{kind: :native, http_status: 404}} -> {:error, :not_found}
+      :foreign -> {:error, :unowned_volume}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_volume_identity}
+    end
+  end
+
+  defp volume_args(pool, name), do: %{"pool" => pool, "volType" => "custom", "name" => name}
+
+  defp volume_mutation({:ok, %Response{type: "sync"}}, _), do: :ok
+
+  defp volume_mutation(
+         {:error,
+          %Error{kind: :native, http_status: 400, message: "The storage volume is still in use"}},
+         _
+       ),
+       do: {:error, :in_use}
+
+  defp volume_mutation(result, client), do: result |> await(client) |> ok()
 
   defp scope(client, deadline) do
     case remaining(deadline) do

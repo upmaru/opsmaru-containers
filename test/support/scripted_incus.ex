@@ -12,6 +12,8 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
     * `:images` - image maps, as `GetImages` returns them
     * `:exec` - `fn instance, command -> result end`
     * `:import` - `fn properties, metadata, rootfs_bytes -> result end`
+    * `:before_state_change` - `fn instance, action -> :ok end`, called in the
+      request process before changing the fixture's instance status
     * `:on_state` - `fn instance, action, state -> state end`, run after a
       state change is applied, so a test can play the shim (write a run
       record, stop the instance)
@@ -45,7 +47,10 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       images: [],
       exec: nil,
       import: nil,
+      before_state_change: fn _, _ -> :ok end,
       on_state: fn _, _, state -> state end,
+      start_error: nil,
+      port_updates: [],
       on_subscribe: & &1,
       events: [],
       image_files: [],
@@ -53,7 +58,9 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       operations: %{},
       delete_refusals: 0,
       read_failures: 0,
-      after_state: & &1
+      after_state: & &1,
+      membership_results: [],
+      dns_results: []
     }
 
     {:ok, agent} =
@@ -224,6 +231,116 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   @impl true
+  def get_instance(client, instance, _deadline) do
+    report(client, {:get_instance, instance})
+
+    case Enum.find(get(client, :instances), &(&1["name"] == instance)) do
+      nil -> {:error, :not_found}
+      row -> {:ok, row, device_etag(row)}
+    end
+  end
+
+  @impl true
+  def patch_instance_devices(client, instance, patch, etag, _deadline) do
+    report(client, {:patch_instance_devices, instance, patch, etag})
+
+    conditional_change(client, instance, etag, :port_updates, fn state, _ ->
+      put_instance(state, instance, fn row ->
+        row
+        |> Map.update!("config", &Map.merge(&1, patch["config"]))
+        |> Map.update!("devices", &Map.merge(&1, patch["devices"]))
+      end)
+    end)
+  end
+
+  @impl true
+  def change_endpoint(client, instance, method, body, etag, _deadline) do
+    report(client, {:change_endpoint, instance, method, body})
+
+    conditional_change(client, instance, etag, :membership_results, fn state, row ->
+      put_membership(state, row, method, body)
+    end)
+  end
+
+  defp conditional_change(client, instance, etag, queue, apply) do
+    Agent.get_and_update(client.server, fn state ->
+      case Enum.find(state.instances, &(&1["name"] == instance)) do
+        nil -> {{:error, :not_found}, state}
+        row -> apply_conditional(state, row, etag, queue, apply)
+      end
+    end)
+  end
+
+  defp apply_conditional(state, row, etag, queue, apply) do
+    if etag == device_etag(row) do
+      apply_script(Map.fetch!(state, queue), state, row, queue, apply)
+    else
+      {{:error, :precondition}, state}
+    end
+  end
+
+  defp apply_script([:precondition | rest], state, _, queue, _),
+    do: {{:error, :precondition}, Map.replace!(state, queue, rest)}
+
+  defp apply_script([:lost | rest], state, _, queue, _),
+    do: {{:error, :uncertain}, Map.replace!(state, queue, rest)}
+
+  defp apply_script([{:error, _} = error | rest], state, _, queue, _),
+    do: {error, Map.replace!(state, queue, rest)}
+
+  defp apply_script([:lost_after_write | rest], state, row, queue, apply),
+    do: {{:error, :uncertain}, apply.(Map.replace!(state, queue, rest), row)}
+
+  defp apply_script(_, state, row, _, apply), do: {:ok, apply.(state, row)}
+
+  defp put_membership(state, found, method, body) do
+    devices =
+      case method do
+        :patch -> Map.merge(found["devices"], body["devices"] || %{})
+        :put -> body["devices"]
+      end
+
+    config =
+      case method do
+        :patch -> Map.merge(found["config"], body["config"] || %{})
+        :put -> body["config"]
+      end
+
+    config = for {key, value} <- config, value != "", into: %{}, do: {key, value}
+
+    put_instance(state, found["name"], fn row ->
+      row
+      |> Map.put("devices", devices)
+      |> Map.put("config", config)
+      |> membership_expansion(devices)
+      |> membership_network(devices)
+    end)
+  end
+
+  defp membership_expansion(%{"expanded_devices" => _} = row, devices),
+    do: Map.put(row, "expanded_devices", devices)
+
+  defp membership_expansion(row, _), do: row
+
+  defp membership_network(%{"state" => %{"network" => current}} = row, devices)
+       when is_map(current) do
+    network =
+      Enum.reduce(devices, Map.take(current, Map.keys(devices)), fn
+        {name, %{"type" => "nic"}}, acc ->
+          Map.put_new(acc, name, %{"state" => "down", "addresses" => []})
+
+        _, acc ->
+          acc
+      end)
+
+    put_in(row["state"]["network"], network)
+  end
+
+  defp membership_network(row, _), do: row
+
+  defp device_etag(row), do: Integer.to_string(:erlang.phash2(row))
+
+  @impl true
   def instance_state(client, instance, _deadline) do
     report(client, {:instance_state, instance})
 
@@ -243,6 +360,7 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
 
   @impl true
   def update_state(client, instance, action, force, _deadline) do
+    :ok = get(client, :before_state_change).(instance, action)
     report(client, {:update_state, instance, action, force})
 
     status = %{
@@ -252,10 +370,16 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       "unfreeze" => "Running"
     }
 
-    Agent.update(client.server, fn state ->
-      state = put_status(state, instance, status[action])
-      state.on_state.(instance, action, state)
-    end)
+    case get(client, :start_error) do
+      {:error, _} = error when action == "start" ->
+        error
+
+      _ ->
+        Agent.update(client.server, fn state ->
+          state = put_status(state, instance, status[action])
+          state.on_state.(instance, action, state)
+        end)
+    end
   end
 
   @doc "Set an instance's status in a state map."
@@ -491,6 +615,28 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   # -- SFTP --------------------------------------------------------------------
+
+  @impl true
+  def replace_dns_records(client, instance, data, _deadline) do
+    report(client, {:replace_dns_records, instance, data})
+
+    Agent.get_and_update(client.server, fn state ->
+      case state.dns_results do
+        [:lost | rest] ->
+          {{:error, :uncertain}, %{state | dns_results: rest}}
+
+        [:lost_after_write | rest] ->
+          written = put_file(state, instance, "/.opsmaru/state/dns.json", data)
+          {{:error, :uncertain}, %{written | dns_results: rest}}
+
+        [:refused | rest] ->
+          {{:error, :dns_rename_refused}, %{state | dns_results: rest}}
+
+        _ ->
+          {:ok, put_file(state, instance, "/.opsmaru/state/dns.json", data)}
+      end
+    end)
+  end
 
   @impl true
   def sftp_open(client, instance, _deadline) do

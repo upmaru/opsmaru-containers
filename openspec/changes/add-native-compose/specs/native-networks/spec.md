@@ -39,6 +39,15 @@ Native networks SHALL accept the `bridge` driver and `default` IPAM and honour r
 - **WHEN** a host selects native for an IPv6-enabled network on a backend whose IPv6 behavior is still unqualified
 - **THEN** it receives a Docker-shaped unavailable error and the registry and project allowlist are unchanged
 
+### Requirement: Ordinary network policy
+
+An ordinary native IPv4 network SHALL retain routing and NAT, with an owned managed-bridge ACL that allows same-subnet ingress, rejects other new ingress by default, and allows egress. It SHALL preserve same-bridge TCP and managed DNS. The host SHALL verify the matching policy before granting access or attaching an endpoint.
+
+#### Scenario: Two ordinary Compose bridges
+
+- **WHEN** containers on two owned ordinary native bridges try fresh direct routed connections across the bridges
+- **THEN** the connections are refused and containers on each bridge can still reach their own peers
+
 ### Requirement: Internal network policy
 
 An internal native network SHALL retain routing for local delivery and disable NAT for each enabled family. Its Incus-managed ACL SHALL allow same-subnet ingress and egress with default reject in both directions. New routed traffic SHALL fail across the internal network boundary. Same-bridge communication and baseline Incus bridge services such as managed DNS SHALL remain available.
@@ -69,7 +78,7 @@ Registry bridges and associated ACLs SHALL carry the Docker network ID and ownin
 
 ### Requirement: Native network endpoints
 
-Each network a native container joins SHALL be an Incus NIC with static addresses for its enabled families, held for the life of the endpoint. For each family use the requested address when valid, or the lowest free address. Concurrent creates and connects SHALL allocate distinct addresses. Connect and disconnect SHALL add and remove the device on created, running and stopped containers. A cross-engine or cross-owner network attachment SHALL be refused before mutation.
+Each network a native container joins SHALL be an Incus NIC with static addresses for its enabled families, held for the life of the endpoint. Static IPv4 endpoints SHALL use managed NIC source filtering. For each family use the requested address when valid, or the lowest free address. Concurrent creates and connects SHALL allocate distinct addresses. Connect and disconnect SHALL add and remove the device on created, running and stopped containers. A cross-engine or cross-owner network attachment SHALL be refused before mutation.
 
 #### Scenario: Address survives restart
 

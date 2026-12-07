@@ -15,6 +15,9 @@ defmodule Opsmaru.Containers.Transport.Stream do
   @callback send(term(), iodata(), integer()) :: :ok | {:error, term()}
   @callback shutdown_write(term(), integer()) :: :ok | {:error, term()}
   @callback close(term()) :: :ok
+  @callback write_credit(term(), pos_integer(), integer()) ::
+              {:ok, pos_integer()} | :eof | {:error, term()}
+  @optional_callbacks write_credit: 3
 
   @doc false
   def recv(%__MODULE__{adapter: adapter, handle: handle}, limit, deadline),
@@ -27,6 +30,13 @@ defmodule Opsmaru.Containers.Transport.Stream do
   @doc false
   def shutdown_write(%__MODULE__{adapter: adapter, handle: handle}, deadline),
     do: adapter.shutdown_write(handle, deadline)
+
+  @doc false
+  def write_credit(%__MODULE__{adapter: adapter, handle: handle}, limit, deadline) do
+    if function_exported?(adapter, :write_credit, 3),
+      do: adapter.write_credit(handle, limit, deadline),
+      else: {:ok, limit}
+  end
 
   @doc false
   def close(%__MODULE__{adapter: adapter, handle: handle}), do: adapter.close(handle)

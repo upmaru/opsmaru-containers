@@ -12,6 +12,8 @@ defmodule Opsmaru.Containers.Native.Images do
   alias Opsmaru.Containers.Docker.EngineRequest
 
   @property "opsmaru.containers.image_id"
+  @handoff_property "opsmaru.containers.image_handoff_version"
+  @handoff_version "2"
   @image_id ~r/\Asha256:([0-9a-f]{64})\z/
   @architectures %{"arm64" => "aarch64", "amd64" => "x86_64"}
   @work "/var/lib/opsmaru-containers/handoff"
@@ -31,21 +33,26 @@ defmodule Opsmaru.Containers.Native.Images do
   mktemp -d "$2"
   """
 
-  # Arguments: image ID, Incus architecture, work directory. No value is
-  # interpolated into the script.
+  # Arguments: image ID, Incus architecture, work directory, JSON properties.
+  # Work on the copied OCI layout only. The Docker volume plan still reads
+  # the original image declarations from dockerd.
   @convert ~S"""
   set -eu
-  id=$1 arch=$2 dir=$3
+  id=$1 arch=$2 dir=$3 properties=$4
   skopeo copy -q "docker-daemon:$id" "oci:$dir/oci:img"
+  umoci config --image "$dir/oci:img" --no-history --clear=config.volume
   umoci unpack --image "$dir/oci:img" "$dir/bundle" >/dev/null
-  printf '{"architecture":"%s","creation_date":%s,"expiry_date":0,"properties":{"type":"oci","opsmaru.containers.image_id":"%s"},"templates":null}\n' \
-    "$arch" "$(date +%s)" "$id" > "$dir/metadata.yaml"
+  printf '{"architecture":"%s","creation_date":%s,"expiry_date":0,"properties":%s,"templates":null}\n' \
+    "$arch" "$(date +%s)" "$properties" > "$dir/metadata.yaml"
   tar -C "$dir" -cf "$dir/metadata.tar" metadata.yaml -C "$dir/bundle" config.json
-  tar -C "$dir/bundle/rootfs" -cf "$dir/rootfs.tar" .
+  tar --xattrs --xattrs-include='user.*' -C "$dir/bundle/rootfs" -cf "$dir/rootfs.tar" .
   gzip -1 "$dir/rootfs.tar"
   """
 
-  def property, do: @property
+  @doc false
+  def handoff_properties(image_id) do
+    %{"type" => "oci", @property => image_id, @handoff_property => @handoff_version}
+  end
 
   @doc """
   Resolves `reference` in the nested engine and returns the native project's
@@ -54,12 +61,19 @@ defmodule Opsmaru.Containers.Native.Images do
   does not have gets dockerd's own status and message.
   """
   def ensure(context, reference, api_version, deadline) do
+    with {:ok, image} <- inspect_image(context, reference, api_version, deadline),
+         {:ok, fingerprint} <- ensure_image(context, image["Id"], image["Architecture"], deadline) do
+      {:ok, %{fingerprint: fingerprint, image: image}}
+    end
+  end
+
+  @doc false
+  def inspect_image(context, reference, api_version, deadline) do
     target = "/v#{api_version}/images/#{URI.encode(reference, &URI.char_unreserved?/1)}/json"
 
     case EngineRequest.json(context, "GET", target, nil, deadline) do
-      {:ok, 200, %{"Id" => id} = image} ->
-        with {:ok, fingerprint} <- ensure_image(context, id, image["Architecture"], deadline),
-             do: {:ok, %{fingerprint: fingerprint, image: image}}
+      {:ok, 200, %{"Id" => id} = image} when is_binary(id) ->
+        {:ok, image}
 
       {:ok, status, %{"message" => message}} when status in 400..499 ->
         {:error, status, message}
@@ -90,11 +104,11 @@ defmodule Opsmaru.Containers.Native.Images do
     end
   end
 
-  @doc "The fingerprint of the native project's image for a Docker image ID."
+  @doc "The fingerprint of the current handoff format for a Docker image ID."
   def find(native, image_id, deadline) do
     case native.backend.list_images(native.client, deadline) do
       {:ok, images} ->
-        case Enum.find(images, &(get_in(&1, ["properties", @property]) == image_id)) do
+        case Enum.find(images, &current_handoff?(&1, image_id)) do
           %{"fingerprint" => fingerprint} -> {:ok, fingerprint}
           nil -> :none
         end
@@ -102,6 +116,11 @@ defmodule Opsmaru.Containers.Native.Images do
       {:error, _} ->
         {:error, 503, "native engine: Incus is not available"}
     end
+  end
+
+  defp current_handoff?(image, image_id) do
+    get_in(image, ["properties", @property]) == image_id and
+      get_in(image, ["properties", @handoff_property]) == @handoff_version
   end
 
   @doc """
@@ -128,11 +147,14 @@ defmodule Opsmaru.Containers.Native.Images do
     %{client: engine, instance: instance} = context.target
     native = context.target.native
     backend = native.backend
+    properties = handoff_properties(image_id)
 
     with :ok <- tools(backend, engine, instance, deadline),
          {:ok, dir} <- reserve_workspace(backend, engine, instance, digest, deadline) do
       try do
-        with :ok <- convert(backend, engine, instance, [image_id, architecture, dir], deadline),
+        arguments = [image_id, architecture, dir, Jason.encode!(properties)]
+
+        with :ok <- convert(backend, engine, instance, arguments, deadline),
              {:ok, metadata} <-
                file(
                  backend.read_file(
@@ -144,7 +166,6 @@ defmodule Opsmaru.Containers.Native.Images do
                  )
                ) do
           rootfs = stream(backend, engine, instance, dir <> "/rootfs.tar.gz", deadline)
-          properties = %{"type" => "oci", @property => image_id}
 
           upload(native, image_id, deadline, fn ->
             backend.import_image(native.client, properties, metadata, rootfs, deadline)

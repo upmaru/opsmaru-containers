@@ -1,8 +1,16 @@
 defmodule Opsmaru.Containers.Native.NetworkCreate do
   @moduledoc false
 
+  alias Opsmaru.Containers.Context
   alias Opsmaru.Containers.Docker.EngineRequest
-  alias Opsmaru.Containers.Native.{NetworkRegistry, NetworkRemove, NetworkRequest, Networks}
+
+  alias Opsmaru.Containers.Native.{
+    Events,
+    NetworkRegistry,
+    NetworkRemove,
+    NetworkRequest,
+    Networks
+  }
 
   @prefix "user.opsmaru.containers."
   @pending @prefix <> "network_pending."
@@ -11,16 +19,19 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
 
   def create(context, body, maximum, deadline) do
     with {:ok, registry} <- registry(context),
-         {:ok, request} <- NetworkRequest.decode(body) do
-      NetworkRegistry.serialize(registry, deadline, fn ->
-        provision(registry, context, request, maximum, deadline)
+         {:ok, request} <- NetworkRequest.decode(body, Context.compose_placement?(context)) do
+      operation = fn -> provision(registry, context, request, maximum, deadline) end
+
+      Events.with_activity(context, deadline, fn ->
+        NetworkRegistry.serialize(registry, deadline, operation)
       end)
     end
   end
 
   def check_nested(context, body, fun, deadline) do
     with {:ok, registry} <- registry(context),
-         {:ok, %{"Name" => name}} when is_binary(name) and name != "" <- Jason.decode(body) do
+         {:ok, %{"Name" => name}} when is_binary(name) and name != "" <-
+           NetworkRequest.fields(body, Context.compose_placement?(context)) do
       NetworkRegistry.serialize(registry, deadline, fn ->
         nested_create(registry, name, deadline, fun)
       end)
@@ -55,6 +66,31 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
       {:ok, false}
     end
   end
+
+  def reference_claims(config) do
+    Enum.reduce_while(config, {:ok, []}, fn
+      {@pending <> _ = key, encoded}, {:ok, claims} ->
+        case reference_claim(key, encoded) do
+          {:ok, claim} -> {:cont, {:ok, [claim | claims]}}
+          :error -> {:halt, unavailable("stored network reservation cannot be verified")}
+        end
+
+      _, acc ->
+        {:cont, acc}
+    end)
+  end
+
+  defp reference_claim(key, encoded) when is_binary(encoded) do
+    with {:ok, %{"name" => name}} when is_binary(name) <- Jason.decode(encoded),
+         true <- reservation_key(name) == key,
+         {:ok, claim} <- decode(encoded, name) do
+      {:ok, Map.take(claim, [:id, :name])}
+    else
+      _ -> :error
+    end
+  end
+
+  defp reference_claim(_, _), do: :error
 
   defp matches_reservation?({@pending <> _key, encoded}, reference) when is_binary(encoded) do
     case Jason.decode(encoded) do
@@ -204,20 +240,21 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
     )
   end
 
-  defp await_acl(_registry, %{internal: false}, _reservation, _bridge, _ipam, _key, _deadline),
-    do: :ok
-
-  defp await_acl(registry, %{internal: true}, reservation, bridge, ipam, key, deadline) do
+  defp await_acl(registry, request, reservation, bridge, ipam, key, deadline) do
     name = acl_name(bridge.name)
-    desired = acl(registry, reservation, name, NetworkRequest.subnet(ipam))
+    desired = acl(registry, reservation, name, NetworkRequest.subnet(ipam), request.internal)
 
-    with {:ok, admitted?} <- advance(registry, key, reservation, "acl", deadline) do
+    with true <- compatible_acl?(bridge.data, name),
+         {:ok, admitted?} <- advance(registry, key, reservation, "acl", deadline) do
       outcome =
         if admitted?,
           do: registry.backend.create_network_acl(registry.client, desired, deadline),
           else: :observing
 
       observe_acl(registry, desired, reservation, key, outcome, deadline)
+    else
+      false -> unavailable("Incus bridge #{bridge.name} references a different ACL")
+      error -> error
     end
   end
 
@@ -226,13 +263,21 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
       {:ok, data, _} ->
         if owned_acl?(data, desired),
           do: :ok,
-          else: unavailable("the reserved Incus ACL cannot be verified")
+          else:
+            unavailable(
+              "the reserved Incus ACL cannot be verified for #{bridge_name(reservation.id)}"
+            )
 
       :missing when outcome == :rejected ->
         recover_rejection(registry, key, reservation, "acl", "bridge", deadline)
 
+      :missing when reservation.step == "policy" ->
+        unavailable(
+          "Incus bridge #{bridge_name(reservation.id)} is missing its reserved ACL. Reconcile the bridge before retrying"
+        )
+
       _ ->
-        unavailable("waiting for the reserved Incus bridge ACL")
+        unavailable("waiting for the reserved Incus bridge ACL on #{bridge_name(reservation.id)}")
     end
   end
 
@@ -261,25 +306,83 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
     end
   end
 
-  defp await_network_policy(registry, request, reservation, name, ipam, key, deadline) do
-    desired = %{
-      (@prefix <> "phase") => "ready",
-      (@prefix <> "ipam") => Jason.encode!(ipam)
-    }
+  def endpoint_pool(registry, network, workload, deadline) do
+    with true <- network.bridge in NetworkRegistry.access(workload),
+         false <- NetworkRemove.reserved_id?(workload, network.id),
+         {:ok, %{"config" => config} = bridge, _} <-
+           registry.backend.get_network(registry.client, network.bridge, deadline),
+         ^network <- Networks.owned(bridge, registry.project),
+         true <- restricted_references?(bridge["used_by"], registry.project),
+         {:ok, pool} <- NetworkRequest.endpoint_pool(network.ipam, config),
+         policy =
+           Map.delete(policy(network.bridge, network.ipam, network.internal), @prefix <> "ipam"),
+         true <- requested_bridge?(policy, config),
+         true <- qualified_bridge?(config, network.internal),
+         digest when is_binary(digest) <- config[@prefix <> "request"],
+         true <- Regex.match?(~r/\A[0-9a-f]{64}\z/, digest),
+         expected =
+           acl(
+             registry,
+             %{id: network.id, digest: digest},
+             acl_name(network.bridge),
+             NetworkRequest.subnet(network.ipam),
+             network.internal
+           ),
+         {:ok, current_acl, _} <-
+           registry.backend.get_network_acl(registry.client, expected["name"], deadline),
+         true <- owned_acl?(current_acl, expected) do
+      {:ok, pool}
+    else
+      _ -> unavailable("the current policy for network #{network.name} cannot be verified")
+    end
+  end
 
-    desired =
-      if request.internal do
-        Map.merge(desired, %{
-          "security.acls" => acl_name(name),
-          "security.acls.default.ingress.action" => "reject",
-          "security.acls.default.egress.action" => "reject"
-        })
-      else
-        desired
-      end
+  defp restricted_references?(references, project) when is_list(references) do
+    Enum.all?(references, fn
+      reference when is_binary(reference) ->
+        case URI.new(reference) do
+          {:ok, %URI{scheme: nil, host: nil, path: path, query: query}}
+          when is_binary(path) and is_binary(query) ->
+            String.starts_with?(path, ["/1.0/instances/", "/1.0/profiles/"]) and
+              URI.decode_query(query)["project"] == project
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
+    end)
+  end
+
+  defp restricted_references?(_, _), do: false
+
+  defp qualified_bridge?(config, internal?) do
+    config["ipv4.routing"] == "true" and
+      config["ipv4.nat"] == to_string(not internal?) and
+      config["ipv6.address"] == "none" and
+      config["ipv4.dhcp"] in [nil, "", "true"] and
+      config["bridge.driver"] in [nil, "", "native"] and
+      config["bridge.external_interfaces"] in [nil, ""] and
+      config["ipv4.routes"] in [nil, ""]
+  end
+
+  defp policy(name, ipam, internal?) do
+    %{
+      (@prefix <> "phase") => "ready",
+      (@prefix <> "ipam") => Jason.encode!(ipam),
+      "security.acls" => acl_name(name),
+      "security.acls.default.ingress.action" => "reject",
+      "security.acls.default.egress.action" => if(internal?, do: "reject", else: "allow")
+    }
+  end
+
+  defp await_network_policy(registry, request, reservation, name, ipam, key, deadline) do
+    desired = policy(name, ipam, request.internal)
 
     with {:ok, data, etag} <- registry.backend.get_network(registry.client, name, deadline),
          true <- owned_bridge?(data, registry.project, reservation, name),
+         true <- compatible_acl?(data, desired["security.acls"]),
          {:ok, admitted?} <- advance(registry, key, reservation, "policy", deadline) do
       outcome =
         if admitted?,
@@ -287,33 +390,23 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
             update_verified_network(registry, reservation, name, data, etag, desired, deadline, 3),
           else: :observing
 
-      policy_result(
-        registry,
-        reservation,
-        name,
-        desired,
-        key,
-        request.internal,
-        outcome,
-        deadline
-      )
+      policy_result(registry, reservation, name, desired, key, outcome, deadline)
     else
       {:error, _, _} = error -> error
-      _ -> unavailable("the reserved bridge's policy cannot be verified")
+      _ -> unavailable("the reserved bridge's policy cannot be verified for #{name}")
     end
   end
 
-  defp policy_result(registry, reservation, name, desired, key, internal?, outcome, deadline) do
+  defp policy_result(registry, reservation, name, desired, key, outcome, deadline) do
     case verify_policy(registry, reservation, name, desired, deadline) do
       :ok ->
         :ok
 
       {:pending, :owned} when outcome in [:rejected, :precondition] ->
-        previous = if internal?, do: "acl", else: "bridge"
-        recover_rejection(registry, key, reservation, "policy", previous, deadline)
+        recover_rejection(registry, key, reservation, "policy", "acl", deadline)
 
       _ ->
-        unavailable("waiting for verified Incus network policy")
+        unavailable("waiting for verified Incus network policy on #{name}")
     end
   end
 
@@ -338,7 +431,8 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
       :precondition when tries > 1 ->
         with {:ok, fresh, fresh_etag} <-
                registry.backend.get_network(registry.client, name, deadline),
-             true <- owned_bridge?(fresh, registry.project, reservation, name) do
+             true <- owned_bridge?(fresh, registry.project, reservation, name),
+             true <- compatible_acl?(fresh, desired["security.acls"]) do
           update_verified_network(
             registry,
             reservation,
@@ -378,7 +472,7 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
       offset <= 0 ->
         {:ok, config, false}
 
-      offset == 1 or {current.step, desired} == {"bridge", "policy"} ->
+      offset == 1 ->
         {:ok, Map.put(config, key, Jason.encode!(%{current | step: desired})), true}
 
       true ->
@@ -448,22 +542,35 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
     }
   end
 
-  defp acl(registry, reservation, name, subnet) do
+  defp compatible_acl?(%{"config" => config}, name),
+    do: config["security.acls"] in [nil, "", name]
+
+  defp acl(registry, reservation, name, subnet, internal?) do
+    egress =
+      if internal?,
+        do: [%{"action" => "allow", "destination" => subnet, "state" => "enabled"}],
+        else: []
+
     %{
       "name" => name,
       "config" => ownership(registry.project, reservation),
       "ingress" => [%{"action" => "allow", "source" => subnet, "state" => "enabled"}],
-      "egress" => [%{"action" => "allow", "destination" => subnet, "state" => "enabled"}]
+      "egress" => egress
     }
   end
 
-  defp owned_acl?(%{"name" => name, "config" => config} = observed, %{"name" => name} = expected) do
+  defp owned_acl?(
+         %{"name" => name, "config" => config, "ingress" => ingress, "egress" => egress},
+         %{"name" => name} = expected
+       ) do
     requested_bridge?(expected["config"], config) and
-      rules_match?(observed["ingress"], expected["ingress"]) and
-      rules_match?(observed["egress"], expected["egress"])
+      rules_match?(ingress, expected["ingress"]) and
+      rules_match?(egress, expected["egress"])
   end
 
   defp owned_acl?(_, _), do: false
+
+  defp rules_match?(observed, []) when observed in [nil, []], do: true
 
   defp rules_match?([rule], [expected]) do
     requested_bridge?(expected, rule) and

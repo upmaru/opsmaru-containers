@@ -29,30 +29,38 @@ if Code.ensure_loaded?(Plug.Conn) do
       BindPolicy,
       EngineRequest,
       EngineSelection,
+      EventsStream,
       Exchange,
       HTTP,
       Relays,
       Route,
-      Routing
+      Routing,
+      Version
     }
 
     alias Opsmaru.Containers.Native.{
+      Attach,
+      Events,
       Exec,
       Lifecycle,
       Listing,
       Logs,
       NetworkCreate,
+      NetworkMembership,
       NetworkRemove,
       Networks,
+      Volumes,
       Wait
     }
 
-    alias Opsmaru.Containers.Transport
+    alias Opsmaru.Containers.{Context, Transport}
     alias Opsmaru.Containers.Transport.Stream
 
     @chunk_bytes 65_536
+    @event_poll 50
+    @event_setup_timeout 5_000
     @max_checked_body 1_048_576
-    @guarded_paths ["/containers/create", "/volumes/create", "/exec/{name:.*}/start"]
+    @guarded_paths ["/containers/create", "/exec/{name:.*}/start"]
     @exchange_key {__MODULE__, :exchange}
     @guard_key {__MODULE__, :guard}
 
@@ -235,8 +243,49 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp serve_native({:network_remove, network}, conn, admission, deadline),
       do: reply(conn, admission, NetworkRemove.remove(admission.context, network, deadline))
 
+    defp serve_native({:network_membership, action, network}, conn, admission, deadline) do
+      case read_checked_body(conn) do
+        {:ok, body, conn} ->
+          result =
+            NetworkMembership.route(
+              admission.context,
+              action,
+              network,
+              body,
+              admission.maximum,
+              deadline
+            )
+
+          case result do
+            :nested ->
+              relay(conn, admission, body, {:length, byte_size(body)}, deadline)
+
+            result ->
+              Exchange.request_bytes(current_exchange(), byte_size(body))
+              reply(conn, admission, result)
+          end
+
+        {:error, status, message} ->
+          refuse(conn, status, message)
+      end
+    end
+
     defp serve_native({:network, network}, conn, admission, _deadline),
       do: json(conn, admission, 200, Networks.response(network))
+
+    defp serve_native({:volume_list, volumes}, conn, admission, deadline),
+      do: volume_list(conn, admission, volumes, deadline)
+
+    defp serve_native({:volume_prune, volumes}, conn, admission, deadline),
+      do: volume_prune(conn, admission, volumes, deadline)
+
+    defp serve_native({:volume, :inspect, volume}, conn, admission, _deadline),
+      do: reply(conn, admission, Volumes.inspect_volume(admission.context, volume))
+
+    defp serve_native({:volume, :remove, volume}, conn, admission, deadline) do
+      force? = Volumes.force?(conn.query_string)
+      reply(conn, admission, Volumes.remove(admission.context, volume, deadline, force?))
+    end
 
     defp serve_native({:native, container}, conn, admission, deadline),
       do: native(conn, admission, container, deadline)
@@ -267,6 +316,21 @@ if Code.ensure_loaded?(Plug.Conn) do
         {:network_create, conn, bytes, :nested} ->
           nested_network_create(conn, admission, bytes, now() + options.stream)
 
+        {:volume_create, conn, fields} ->
+          deadline = now() + options.stream
+
+          reply(
+            conn,
+            admission,
+            Volumes.create(admission.context, fields, admission.maximum, deadline)
+          )
+
+        {:nested_volume_create, conn, bytes, name} ->
+          nested_volume_create(conn, admission, bytes, name, now() + options.stream)
+
+        {:nested_container_create, conn, bytes, names} ->
+          nested_container_create(conn, admission, bytes, names, now() + options.stream)
+
         {:native_create, conn, body} ->
           query = URI.decode_query(conn.query_string)
           deadline = now() + options.stream
@@ -280,7 +344,8 @@ if Code.ensure_loaded?(Plug.Conn) do
               query,
               body,
               admission.maximum,
-              deadline
+              deadline,
+              admission.version
             )
           )
 
@@ -300,6 +365,57 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
+    defp nested_volume_create(conn, admission, bytes, name, deadline) do
+      relay_request = fn ->
+        relay(conn, admission, bytes, {:length, byte_size(bytes)}, deadline)
+      end
+
+      case Volumes.check_nested(admission.context, name, relay_request, deadline) do
+        {:error, _, _} = error -> reply(conn, admission, error)
+        conn -> conn
+      end
+    end
+
+    defp nested_container_create(conn, admission, bytes, names, deadline) do
+      relay_request = fn ->
+        relay(conn, admission, bytes, {:length, byte_size(bytes)}, deadline)
+      end
+
+      case Volumes.check_nested_container(admission.context, names, relay_request, deadline) do
+        {:error, _, _} = error -> reply(conn, admission, error)
+        conn -> conn
+      end
+    end
+
+    defp volume_list(conn, admission, volumes, deadline) do
+      target = append_query(admission.path, conn.query_string)
+
+      with {:ok, entries} <- Volumes.entries(admission.context, volumes, conn.query_string),
+           {:ok, 200, nested} <- engine(admission, "GET", target, deadline),
+           {:ok, result} <- Volumes.merge(nested, entries) do
+        json(conn, admission, 200, result)
+      else
+        {:ok, status, body} -> json(conn, admission, status, body)
+        {:error, status, message} -> reply(conn, admission, {:error, status, message})
+        {:error, :engine} -> error(conn, 502, "Docker engine connection failed", :upstream_failed)
+      end
+    end
+
+    defp volume_prune(conn, admission, volumes, deadline) do
+      target = append_query(admission.path, conn.query_string)
+
+      with {:ok, candidates} <-
+             Volumes.prune_candidates(volumes, conn.query_string, admission.version),
+           {:ok, 200, nested} <- engine(admission, "POST", target, deadline),
+           {:ok, result} <- Volumes.prune(admission.context, candidates, nested, deadline) do
+        json(conn, admission, 200, result)
+      else
+        {:ok, status, body} -> json(conn, admission, status, body)
+        {:error, status, message} -> reply(conn, admission, {:error, status, message})
+        {:error, :engine} -> error(conn, 502, "Docker engine connection failed", :upstream_failed)
+      end
+    end
+
     # The nested engine answers first, so its own validation and errors reach
     # the client unchanged. Native entries are merged into its answer.
     defp native_list(conn, admission, containers, deadline) do
@@ -308,7 +424,14 @@ if Code.ensure_loaded?(Plug.Conn) do
       with {:ok, query} <- Listing.list_query(conn.query_string),
            {:ok, 200, nested} when is_list(nested) <- engine(admission, "GET", target, deadline),
            {:ok, native} <-
-             Listing.entries(admission.context, containers, query, admission.maximum, deadline) do
+             Listing.entries(
+               admission.context,
+               containers,
+               query,
+               admission.maximum,
+               admission.version,
+               deadline
+             ) do
         json(conn, admission, 200, Listing.merge(nested, native, query))
       else
         {:ok, status, body} -> json(conn, admission, status, body)
@@ -375,6 +498,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     @native_routes %{
       "/containers/{name:.*}/start" => :start,
+      "/containers/{name:.*}/resize" => :resize,
       "/containers/{name:.*}/stop" => :stop,
       "/containers/{name:.*}/kill" => :kill,
       "/containers/{name:.*}/restart" => :restart,
@@ -456,7 +580,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    # Logs are streamed as Docker's multiplexed stream. The status line is
+    # Logs use raw TTY output or Docker's multiplexed frames. The status line is
     # sent with the first record, or once the records already written are
     # read, so a malformed log before any output is still an error status.
     defp native_logs(conn, admission, container, query, deadline) do
@@ -471,21 +595,34 @@ if Code.ensure_loaded?(Plug.Conn) do
       Process.put(key, {:pending, conn})
       native = admission.context.target.native
 
+      headers = [
+        {"content-type", logs_content_type(options.tty?, admission.version)},
+        {"api-version", admission.maximum}
+      ]
+
       try do
         with_client_monitor(conn, fn monitor ->
-          emit = &logs_emit(&1, key, admission, monitor)
+          emit = &logs_emit(&1, key, headers, monitor)
 
           native
           |> Logs.stream(container, options, emit, deadline)
-          |> logs_result(key, admission, monitor)
+          |> logs_result(key, headers, monitor)
         end)
       after
         Process.delete(key)
       end
     end
 
-    defp logs_result(:ok, key, admission, monitor) do
-      logs_emit(:begin, key, admission, monitor)
+    defp logs_content_type(true, _), do: "application/vnd.docker.raw-stream"
+
+    defp logs_content_type(false, version) do
+      if Version.parse(version) >= {:ok, {1, 42}},
+        do: "application/vnd.docker.multiplexed-stream",
+        else: "application/vnd.docker.raw-stream"
+    end
+
+    defp logs_result(:ok, key, headers, monitor) do
+      logs_emit(:begin, key, headers, monitor)
       {_, conn} = Process.get(key)
       conn
     end
@@ -500,16 +637,13 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp logs_emit(:poll, _, _, monitor), do: if(client_gone?(monitor), do: :halt, else: :ok)
 
-    defp logs_emit(:begin, key, admission, _) do
+    defp logs_emit(:begin, key, headers, _) do
       case Process.get(key) do
         {:pending, conn} ->
           Exchange.sent(current_exchange(), :sent)
           commit(200)
 
-          conn =
-            conn
-            |> Plug.Conn.put_resp_content_type("application/vnd.docker.multiplexed-stream", nil)
-            |> Plug.Conn.put_resp_header("api-version", admission.maximum)
+          conn = Plug.Conn.merge_resp_headers(conn, headers)
 
           Process.put(key, {:open, write_head(fn -> Plug.Conn.send_chunked(conn, 200) end)})
           :ok
@@ -522,8 +656,8 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp logs_emit({:data, data}, key, admission, monitor) do
-      with :ok <- logs_emit(:begin, key, admission, monitor) do
+    defp logs_emit({:data, data}, key, headers, monitor) do
+      with :ok <- logs_emit(:begin, key, headers, monitor) do
         {:open, conn} = Process.get(key)
         bytes = IO.iodata_to_binary(data)
 
@@ -541,17 +675,20 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp lifecycle(:start, context, container, _, _, deadline),
-      do: Lifecycle.start(context, container, deadline)
+    defp lifecycle(:start, context, container, _, admission, deadline),
+      do: Lifecycle.start(context, container, deadline, admission.host)
 
-    defp lifecycle(:stop, context, container, query, _, deadline),
-      do: Lifecycle.stop(context, container, query, deadline)
+    defp lifecycle(:resize, context, container, query, _, deadline),
+      do: Attach.resize(context.target.native, container, query, deadline)
 
-    defp lifecycle(:kill, context, container, query, _, deadline),
-      do: Lifecycle.kill(context, container, query, deadline)
+    defp lifecycle(:stop, context, container, query, admission, deadline),
+      do: Lifecycle.stop(context, container, query, deadline, admission.host)
 
-    defp lifecycle(:restart, context, container, query, _, deadline),
-      do: Lifecycle.restart(context, container, query, deadline)
+    defp lifecycle(:kill, context, container, query, admission, deadline),
+      do: Lifecycle.kill(context, container, query, deadline, admission.host)
+
+    defp lifecycle(:restart, context, container, query, admission, deadline),
+      do: Lifecycle.restart(context, container, query, deadline, admission.host)
 
     defp lifecycle(:pause, context, container, _, _, deadline),
       do: Lifecycle.pause(context, container, deadline)
@@ -562,8 +699,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp lifecycle(:rename, context, container, query, admission, deadline),
       do: Lifecycle.rename(context, container, query, admission.maximum, deadline)
 
-    defp lifecycle(:remove, context, container, query, _, deadline),
-      do: Lifecycle.remove(context, container, query, deadline)
+    defp lifecycle(:remove, context, container, query, admission, deadline),
+      do: Lifecycle.remove(context, container, query, deadline, admission.host)
 
     defp lifecycle(:inspect, context, container, _, _, deadline),
       do: Lifecycle.inspect(context, container, deadline)
@@ -687,14 +824,29 @@ if Code.ensure_loaded?(Plug.Conn) do
            %{route: %{"path" => "/networks/create"}} = admission,
            deadline
          ) do
-      if EngineSelection.selects?(host) or Networks.configured?(admission.context) do
-        with {:ok, bytes, conn} <- read_checked_body(conn) do
-          Exchange.request_bytes(current_exchange(), byte_size(bytes))
-          engine = EngineSelection.select(host, request, admission, bytes, deadline)
+      if EngineSelection.selects?(host) or Networks.configured?(admission.context) or
+           Context.compose_placement?(admission.context) do
+        with {:ok, bytes, conn} <- read_checked_body(conn),
+             _ <- Exchange.request_bytes(current_exchange(), byte_size(bytes)),
+             engine when engine in [:native, :nested] <-
+               EngineSelection.select(host, request, admission, bytes, deadline) do
           {:network_create, conn, bytes, engine}
         end
       else
         unchecked_body(conn)
+      end
+    end
+
+    defp prepare_body(
+           conn,
+           host,
+           request,
+           %{route: %{"path" => "/volumes/create"}} = admission,
+           deadline
+         ) do
+      with {:ok, bytes, conn} <- read_checked_body(conn),
+           _ <- Exchange.request_bytes(current_exchange(), byte_size(bytes)) do
+        volume_body(conn, host, request, admission, bytes, deadline)
       end
     end
 
@@ -716,22 +868,39 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
+    defp volume_body(conn, host, request, admission, bytes, deadline) do
+      if Volumes.configured?(admission.context),
+        do: selected_volume_body(conn, host, request, admission, bytes, deadline),
+        else: checked_body(conn, host, request, admission, bytes, deadline)
+    end
+
+    defp selected_volume_body(conn, host, request, admission, bytes, deadline) do
+      with {:ok, fields} <- BindPolicy.volume_fields(bytes) do
+        case EngineSelection.select(host, request, admission, bytes, deadline) do
+          :native -> {:volume_create, conn, fields}
+          :nested -> {:nested_volume_create, conn, bytes, fields["name"]}
+          {:error, _, _} = error -> error
+        end
+      end
+    end
+
     defp checked_body(conn, host, request, admission, bytes, deadline) do
-      case engine_for(admission.route["path"], host, request, admission, bytes, deadline) do
+      case EngineSelection.select(host, request, admission, bytes, deadline) do
         :native ->
           {:native_create, conn, bytes}
 
         :nested ->
           with {:ok, bytes} <- BindPolicy.apply(host, admission, bytes, deadline),
                do: {:ok, conn, bytes, {:length, byte_size(bytes)}}
+
+        {:nested, names} ->
+          with {:ok, bytes} <- BindPolicy.apply(host, admission, bytes, deadline),
+               do: {:nested_container_create, conn, bytes, names}
+
+        {:error, _, _} = error ->
+          error
       end
     end
-
-    # A create the host routes to native is never sent to nested instead.
-    defp engine_for("/containers/create", host, request, admission, bytes, deadline),
-      do: EngineSelection.select(host, request, admission, bytes, deadline)
-
-    defp engine_for(_, _, _, _, _, _), do: :nested
 
     defp detached_exec("/exec/{name:.*}/start", bytes) do
       case Jason.decode(bytes, objects: :ordered_objects) do
@@ -813,22 +982,40 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp exchange(conn, admission, stream, body, framing, deadline, monitor) do
       target = append_query(admission.path, conn.query_string)
+      sent = event_clock_start(admission)
 
       case HTTP.send_head(stream, conn.method, target, conn.req_headers, framing, deadline) do
         :ok ->
           conn
           |> request_body(stream, body, framing, deadline, monitor)
-          |> respond_to_exchange(admission, monitor)
+          |> respond_to_exchange(admission, monitor, sent)
 
         {:error, _} ->
           error(conn, 502, "Docker engine connection failed", :upstream_failed)
       end
     end
 
-    defp respond_to_exchange({conn, {:ok, response}}, admission, monitor),
-      do: respond(conn, response, admission, monitor)
+    defp event_clock_start(%{
+           route: %{"path" => "/events", "native" => %{"class" => "translated"}},
+           context: %{target: %{native: %{events?: true}}}
+         }),
+         do: System.monotonic_time(:nanosecond)
 
-    defp respond_to_exchange({conn, {:error, _}}, _, _),
+    defp event_clock_start(_), do: nil
+
+    # Dockerd sees the original request and supplies the HTTP status before
+    # native query restrictions are considered or a response is committed.
+    defp respond_to_exchange({conn, {:ok, %{status: 200} = response}}, admission, monitor, sent)
+         when is_integer(sent) do
+      receipt = {sent, System.monotonic_time(:nanosecond)}
+      Exchange.sent(current_exchange(), :sent)
+      respond_events(conn, response, admission, monitor, receipt)
+    end
+
+    defp respond_to_exchange({conn, {:ok, response}}, admission, monitor, _),
+      do: respond_nested(conn, response, admission, monitor)
+
+    defp respond_to_exchange({conn, {:error, _}}, _, _, _),
       do: error(conn, 502, "Docker engine connection failed", :upstream_failed)
 
     defp request_body(conn, stream, _, :none, deadline, monitor) do
@@ -1004,7 +1191,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp consume(_, _), do: {:error, :invalid_request_length}
 
-    defp respond(conn, response, admission, monitor) do
+    defp respond_nested(conn, response, admission, monitor) do
       Exchange.sent(current_exchange(), :sent)
       caps = admission.context.capabilities
       rewrite? = caps.maximum != admission.maximum or caps.minimum != admission.minimum
@@ -1029,6 +1216,149 @@ if Code.ensure_loaded?(Plug.Conn) do
           |> write_head()
           |> stream_response(response, monitor)
       end
+    end
+
+    defp respond_events(conn, response, admission, monitor, receipt) do
+      deadline = min(response.deadline, now() + @event_setup_timeout)
+
+      with {:ok, query} <- EventsStream.query(conn.query_string),
+           {:ok, collector} <- Events.ensure(admission.context, deadline),
+           :ok <- allowed_event_filters(query, collector, deadline),
+           {:ok, source} <- EventsStream.open(response, admission.version),
+           {:ok, clock} <- EventsStream.appliance_time(query, response.headers, receipt),
+           {:ok, cursor, _coverage, replay} <-
+             Events.follow(collector, query.since, query.until, clock, deadline) do
+        state = %{
+          collector: collector,
+          cursor: cursor,
+          query: query,
+          source: source,
+          deadline: response.deadline,
+          monitor: monitor
+        }
+
+        merge_events(conn, response, admission, state, replay)
+      else
+        :nested -> respond_nested(conn, response, admission, monitor)
+        {:error, status, message} -> refuse(conn, status, message)
+        {:error, :event_gap} -> refuse(conn, 503, "native engine: event history is incomplete")
+        {:error, _} -> refuse(conn, 503, "native engine: Incus events are not available")
+      end
+    end
+
+    defp allowed_event_filters(query, collector, deadline) do
+      case EventsStream.unsupported(query) do
+        [] ->
+          :ok
+
+        [key | _] ->
+          case Events.has_objects?(collector, deadline) do
+            {:ok, true} ->
+              {:error, 400, "native engine: unsupported event filter #{inspect(key)}"}
+
+            {:ok, false} ->
+              :nested
+
+            error ->
+              error
+          end
+      end
+    end
+
+    defp merge_events(conn, response, admission, state, replay) do
+      commit(200)
+      conn = response_headers(conn, response, admission, false)
+      conn = native_event_coverage(conn, state.query)
+      conn = write_head(fn -> Plug.Conn.send_chunked(conn, 200) end)
+
+      case write_native_events(conn, state, replay) do
+        {:ok, conn} -> event_loop(conn, state)
+        {:closed, conn} -> conn
+      end
+    after
+      Events.leave(state.collector, state.cursor, now() + @event_poll)
+    end
+
+    # Incus lifecycle delivery has no ingestion watermark. Keep following
+    # native records through nested EOF, and disclose that a finite merged
+    # range may miss records that have not yet arrived at the collector.
+    defp native_event_coverage(conn, %{until: nil}), do: conn
+
+    defp native_event_coverage(conn, _),
+      do: Plug.Conn.put_resp_header(conn, "x-opsmaru-native-event-history", "partial")
+
+    # The upstream protocol gives no boundary between Docker history and
+    # live records. Emit the retained native prefix first, then interleave
+    # complete Docker records and fresh native events while the relay is open.
+    defp event_loop(conn, state) do
+      case with_task(fn -> EventsStream.next(state.source) end, fn reader ->
+             await_event(conn, state, reader.ref)
+           end) do
+        {:next, conn, source} -> event_loop(conn, %{state | source: source})
+        {:closed, conn} -> conn
+      end
+    end
+
+    defp await_event(conn, state, reader) do
+      case wait_for_io(reader, nil, state.monitor, min(@event_poll, remaining(state.deadline))) do
+        {:response, {:ok, frame, source}} ->
+          with {:ok, conn} <- write_event(conn, frame),
+               {:ok, conn} <- flush_native_events(conn, state) do
+            {:next, conn, source}
+          end
+
+        {:response, :eof} ->
+          with {:ok, conn} <- flush_native_events(conn, state), do: {:closed, conn}
+
+        {:response, {:error, _}} ->
+          event_stream_failed(:backend_closed)
+
+        :pending ->
+          if remaining(state.deadline) == 0, do: event_stream_failed(:deadline)
+
+          with {:ok, conn} <- flush_native_events(conn, state),
+               do: await_event(conn, state, reader)
+      end
+    end
+
+    defp flush_native_events(conn, state) do
+      case Events.next(
+             state.collector,
+             state.cursor,
+             min(state.deadline, now() + @event_setup_timeout)
+           ) do
+        {:ok, events} -> write_native_events(conn, state, events)
+        {:error, :deadline} -> event_stream_failed(:deadline)
+        {:error, _} -> event_stream_failed(:backend_closed)
+      end
+    end
+
+    defp write_native_events(conn, state, events) do
+      events
+      |> Elixir.Stream.filter(&EventsStream.matches?(&1, state.query))
+      |> Enum.reduce_while({:ok, conn}, fn event, {:ok, conn} ->
+        case write_event(conn, EventsStream.encode(state.source, event)) do
+          {:ok, _} = reply -> {:cont, reply}
+          closed -> {:halt, closed}
+        end
+      end)
+    end
+
+    defp write_event(conn, bytes) do
+      case chunk(conn, bytes) do
+        {:ok, conn} ->
+          Exchange.response_bytes(current_exchange(), IO.iodata_length(bytes))
+          {:ok, conn}
+
+        {:error, _} ->
+          Exchange.interrupt(current_exchange(), :caller_closed)
+          {:closed, conn}
+      end
+    end
+
+    defp event_stream_failed(reason) do
+      Exchange.interrupt(current_exchange(), reason)
+      raise "Docker event stream ended before completion"
     end
 
     defp respond_version(conn, response, admission, monitor) do

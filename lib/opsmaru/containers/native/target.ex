@@ -14,7 +14,7 @@ defmodule Opsmaru.Containers.Native.Target do
   Docker's `local` driver default.
   """
 
-  alias Opsmaru.Containers.Native.NetworkRegistry
+  alias Opsmaru.Containers.Native.{NetworkRegistry, NetworkRequest}
   alias Opsmaru.Incus
   alias Opsmaru.Incus.{Connection, Context}
 
@@ -43,10 +43,42 @@ defmodule Opsmaru.Containers.Native.Target do
   if map_size(@digests) != map_size(@architectures),
     do: raise("priv/native_init/README.md must list one digest per architecture")
 
+  # A digest is eligible for mounts only after the associated shim and
+  # appliance have completed the production mount qualification. The digest
+  # is still checked against the normal architecture pin and loaded bytes.
+  @mount_digests File.read!(@readme)
+                 |> String.split("\n")
+                 |> Enum.flat_map(fn line ->
+                   Regex.run(~r/\ANative mounts V2: `([0-9a-f]{64})`\z/, line,
+                     capture: :all_but_first
+                   ) || []
+                 end)
+
+  # Interactive attach is enabled only for the exact measured shim.
+  @attach_digests File.read!(@readme)
+                  |> String.split("\n")
+                  |> Enum.flat_map(fn line ->
+                    Regex.run(~r/\ANative attach V2: \x60([0-9a-f]{64})\x60\z/, line,
+                      capture: :all_but_first
+                    ) || []
+                  end)
+
+  @generated_file_digests for line <- String.split(File.read!(@readme), "\n"),
+                              [digest] <-
+                                [
+                                  Regex.run(
+                                    ~r/\ANative generated files V2: `([0-9a-f]{64})`\z/,
+                                    line,
+                                    capture: :all_but_first
+                                  )
+                                ],
+                              do: digest
+
   # The shim's own bounds for rotation (`priv/native_init/spec.go`).
   @min_log_size 4_096
   @max_log_files 10_000
   @default_log %{max_size: 20_971_520, max_files: 5}
+  @default_ports 49_153..60_999
 
   @enforce_keys [:client, :init]
   # `backend` is the module making Incus calls. Tests replace it.
@@ -54,6 +86,10 @@ defmodule Opsmaru.Containers.Native.Target do
     :client,
     :init,
     :network_registry,
+    :storage_pool,
+    :host_gateway,
+    events?: false,
+    ports: @default_ports,
     log: @default_log,
     backend: Opsmaru.Containers.Native.Incus
   ]
@@ -66,6 +102,10 @@ defmodule Opsmaru.Containers.Native.Target do
           init: %{architecture() => shim()},
           log: log(),
           network_registry: NetworkRegistry.t() | nil,
+          storage_pool: String.t() | nil,
+          host_gateway: String.t() | nil,
+          events?: boolean(),
+          ports: Range.t(),
           backend: module()
         }
 
@@ -83,6 +123,14 @@ defmodule Opsmaru.Containers.Native.Target do
     * `:network_registry` - optional trusted Incus client for the same
       backend's `default` project. Supply it only for a restricted workload
       project whose native network access the host has explicitly enabled.
+    * `:storage_pool` - the optional Incus storage pool for native volumes.
+      It must be a nonempty pool name if provided.
+    * `:host_gateway` - the IPv4 address of the host's default bridge for the
+      Docker `host-gateway` alias. Required only when a workload uses that alias.
+    * `:events` - opt in to explicit native event collection. Building a
+      target never opens a subscription.
+    * `:ports` - an ascending, contiguous range within 1–65535 for ephemeral
+      published ports. Defaults to 49153–60999.
   """
   @spec new(Incus.t(), %{architecture() => Path.t()}, keyword()) ::
           {:ok, t()} | {:error, term()}
@@ -92,7 +140,44 @@ defmodule Opsmaru.Containers.Native.Target do
   def digests, do: @digests
 
   @doc false
+  def mounts_supported?(%__MODULE__{storage_pool: pool, init: init}) when is_binary(pool),
+    do: Enum.any?(init, fn {_, shim} -> mounts_supported?(shim) end)
+
+  def mounts_supported?(%{sha256: digest}), do: digest in @mount_digests
+  def mounts_supported?(_), do: false
+
+  @doc false
+  def attach_supported?(digest), do: Enum.member?(@attach_digests, digest)
+
+  @doc false
+  def attach_configured?(%__MODULE__{init: init}),
+    do: Enum.any?(init, fn {_, shim} -> attach_supported?(shim.sha256) end)
+
+  @doc false
   def default_log, do: @default_log
+
+  @doc false
+  # Every exact current architecture build contains the V2 health writer.
+  def healthchecks?(%__MODULE__{init: init}),
+    do: Enum.any?(init, fn {_, shim} -> healthchecks?(shim) end)
+
+  def healthchecks?(%{sha256: digest}), do: digest in Map.values(@digests)
+  def healthchecks?(_), do: false
+
+  @doc false
+  def generated_files?(%__MODULE__{init: init}),
+    do: Enum.any?(init, fn {_, shim} -> generated_files?(shim) end)
+
+  def generated_files?(%{sha256: digest}), do: digest in @generated_file_digests
+  def generated_files?(_), do: false
+
+  @doc false
+  # The shipped architecture builds contain the V2 restart supervisor.
+  def restart_policies?(%__MODULE__{init: init}),
+    do: Enum.any?(init, fn {_, shim} -> restart_policies?(shim) end)
+
+  def restart_policies?(%{sha256: digest}), do: digest in Map.values(@digests)
+  def restart_policies?(_), do: false
 
   @doc false
   # Whether a rotation is one the shim accepts.
@@ -108,14 +193,64 @@ defmodule Opsmaru.Containers.Native.Target do
 
   def build(%Incus{} = client, init, digests, options)
       when is_map(init) and map_size(init) > 0 and is_list(options) do
-    with {:ok, log} <- log_option(Keyword.get(options, :log, %{})),
+    storage_pool = Keyword.get(options, :storage_pool)
+    host_gateway = Keyword.get(options, :host_gateway)
+    ports = Keyword.get(options, :ports, @default_ports)
+    events? = Keyword.get(options, :events, false)
+
+    with :ok <- validate_events(events?),
+         {:ok, log} <- log_option(Keyword.get(options, :log, %{})),
+         :ok <- validate_storage_pool(storage_pool),
+         :ok <- validate_host_gateway(host_gateway),
+         :ok <- validate_ports(ports),
          {:ok, registry} <- NetworkRegistry.new(Keyword.get(options, :network_registry), client),
          {:ok, verified} <- verify_all(init, digests) do
-      {:ok, %__MODULE__{client: client, init: verified, log: log, network_registry: registry}}
+      {:ok,
+       %__MODULE__{
+         client: client,
+         init: verified,
+         log: log,
+         events?: events?,
+         network_registry: registry,
+         storage_pool: storage_pool,
+         host_gateway: host_gateway,
+         ports: ports
+       }}
     end
   end
 
   def build(_, _, _, _), do: {:error, :invalid_native_target}
+
+  defp validate_events(value) when is_boolean(value), do: :ok
+  defp validate_events(_), do: {:error, :invalid_native_events}
+
+  defp validate_storage_pool(nil), do: :ok
+
+  defp validate_storage_pool(pool) when is_binary(pool) and byte_size(pool) > 0 do
+    if String.valid?(pool) and String.trim(pool) == pool,
+      do: :ok,
+      else: {:error, {:invalid_native_storage_pool, pool}}
+  end
+
+  defp validate_storage_pool(pool), do: {:error, {:invalid_native_storage_pool, pool}}
+
+  defp validate_host_gateway(nil), do: :ok
+
+  defp validate_host_gateway(address) do
+    with true <- is_binary(address) and String.valid?(address),
+         {:ok, value} <- NetworkRequest.address(address),
+         true <- value in 0x0100_0000..0x7EFF_FFFF or value in 0x8000_0000..0xDFFF_FFFF do
+      :ok
+    else
+      _ -> {:error, {:invalid_native_host_gateway, address}}
+    end
+  end
+
+  defp validate_ports(%Range{first: first, last: last, step: 1})
+       when first in 1..65_535 and last in 1..65_535 and first <= last,
+       do: :ok
+
+  defp validate_ports(ports), do: {:error, {:invalid_native_ports, ports}}
 
   defp verify_all(init, digests) do
     Enum.reduce_while(init, {:ok, %{}}, fn {architecture, path}, {:ok, verified} ->
@@ -188,6 +323,10 @@ defmodule Opsmaru.Containers.Native.Target do
           init: init,
           log: log,
           network_registry: registry,
+          storage_pool: storage_pool,
+          host_gateway: host_gateway,
+          ports: ports,
+          events?: events?,
           backend: backend
         },
         %Incus{
@@ -196,11 +335,17 @@ defmodule Opsmaru.Containers.Native.Target do
         }
       )
       when is_map(init) and map_size(init) > 0 and is_atom(backend) and not is_nil(backend) do
-    is_binary(project) and project != "" and project != nested_project and log?(log) and
+    is_binary(project) and project != "" and project != nested_project and
+      valid_options?(log, storage_pool, ports, events?, host_gateway) and
       Enum.all?(init, &verified?/1) and NetworkRegistry.valid?(registry, workload)
   end
 
   def valid?(_, _), do: false
+
+  defp valid_options?(log, storage_pool, ports, events?, host_gateway) do
+    log?(log) and validate_storage_pool(storage_pool) == :ok and validate_ports(ports) == :ok and
+      validate_events(events?) == :ok and validate_host_gateway(host_gateway) == :ok
+  end
 
   defp verified?({architecture, %{path: path, sha256: digest}}) when is_binary(path),
     do: Map.get(@digests, architecture) == digest and Path.type(path) == :absolute

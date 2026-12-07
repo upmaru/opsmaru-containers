@@ -4,7 +4,7 @@ The Alpine reference run on 2026-12-06 used a fresh Apple Silicon Macus VM, Incu
 
 ## Verdict
 
-**The original project-owned bridge failed.** Incus refused a managed bridge in `macus-docker-spike` with `features.networks=true`. The revised [Native Compose change](../openspec/changes/add-native-compose/design.md) adopts host-owned managed bridges and Incus IPv4 ACLs. Gate 2.3 remains open for the revised model's production integration and acceptance. The DNS and mount tests below isolate their own prerequisites.
+**The original project-owned bridge failed.** Incus refused a managed bridge in `macus-docker-spike` with `features.networks=true`. The revised [Native Compose change](../openspec/changes/add-native-compose/design.md) adopts host-owned managed bridges and Incus IPv4 ACLs. The table below records the initial reference run. The [exOS LTS registry probe](#docker-registry-lifecycle-on-published-exos-lts) later qualified the revised bridge policy. The [remaining exOS LTS probes](#volume-port-restart-event-and-attach-probes-on-exos-lts) recorded the volume, port, restart, event, and terminal results.
 
 | Task | Result | Observation |
 | --- | --- | --- |
@@ -79,7 +79,222 @@ incus config device remove compose-production-shim:shim-activation eth1 --projec
 
 The Linux Go tests also passed inside this unprivileged OCI. They exercised real Unix sockets as authorized guest root, guest root without effective `CAP_NET_ADMIN` and UID 65534. Scripted rtnetlink replies exercised address conflicts, exact repeat and rollback after link-up rejection.
 
+The Docker connect and disconnect adapter checks the Incus runtime PID and the primary link's identity and addresses. It verifies the secondary device's gateway-free configuration and observes the address on connect or the link's absence on disconnect. The Incus state API does not expose the guest route table. The default-route checks above came from inside the guest during the shim hardware run. Adapter tests use scripted Incus responses.
+
 This qualifies the production shim’s static IPv4 activation and hot-remove on the measured LTS appliance. The remaining network gate covers registry integration, isolation policy, dynamic addressing and future Docker route authorization against a same-UID workload.
+
+## exOS LTS service DNS
+
+Task 2.1 passed on 2026-12-07 on a fresh Apple Silicon Macus VM booting
+the published `exos-26.05-lts-2` image (Incus 7.0.2, Linux 6.18.65,
+ZFS 2.4.4-1). The run used the isolated `macus-docker-spike` project,
+with an unprivileged OCI subject and peer attached to the inherited bridge.
+
+- **Probe.** The Go 1.25.14 Linux arm64 responder from `b6e42df` had SHA-256
+  `7634c3899a4346005c71c0ad6959119da2bc232d81b78486f8ac7f319bc0ed80`.
+  The mapped-root entrypoint bind-mounted the generated `/etc/resolv.conf`.
+  The inode and mount table matched the generated file, and socket inspection
+  confirmed both UDP and TCP on `127.0.0.11:53`.
+- **Resolvers.** Alpine musl userland and Debian 13.8 glibc `getent` resolved
+  the injected service name through the generated resolver settings. Go
+  1.25.14 resolved A, AAAA and PTR records and reached the bridge's dnsmasq
+  for the Incus peer on UDP and TCP. The AAAA check exercised DNS record
+  handling over the IPv4 listener. Dual-stack workload networking stays
+  under task 9.5.
+- **Update and cleanup.** An atomic replacement changed the service answer
+  and removed a test alias. Fresh lookups saw the update with the same OCI
+  and responder PIDs. The fixture removed its instances, image and project,
+  and verified the inherited bridge configuration was unchanged.
+
+This gate establishes resolver behavior on one inherited bridge. Project
+network isolation, alias scoping across multiple managed networks, and
+production shim integration remain separate tasks.
+
+## exOS LTS mounts and copy-up
+
+Task 2.2 passed on 2026-12-07 on a fresh Apple Silicon Macus VM with
+`exos-26.05-lts-2` (Incus 7.0.2, Linux 6.18.65, ZFS 2.4.4-1).
+The disposable `macus-docker-spike` project had two unprivileged OCI
+containers sharing a custom filesystem volume with `security.shifted=true`.
+The earlier copy-up prototype used a controlled release of the marker lock
+for this run. The static Linux ARM64 build used Go 1.25.14 with binary
+SHA-256 `7fd268dc05e2d4579f5db637847b0f1bd2de0f376ecc017ad3ab011f3e30eef6` and
+source SHA-256 `31c3fa2b50e1bf7d8b94762f74cc0ca58a5ba577be78ac5b9688058b1ad1acd4`.
+
+| Check | Observation |
+| --- | --- |
+| Independent ID maps | Both actual UID and GID maps covered 65,536 IDs per container, with disjoint starting offsets of 1,065,536 and 1,131,072. |
+| Shared bind and ownership | The staging and final target referred to the same volume in each container. Both saw the copied file at device/inode `64:128`, with UID 1234, GID 2345 and mode `0604`. Each read the other's separate write with UID 1234, GID 2345 and mode `0660`. |
+| Concurrent copy-up | The second container received `EWOULDBLOCK` on the same marker inode `64:2` while the first held its `flock`. It waited about 364 ms, then saw `done` and skipped copying. Its distinct source content never appeared in the volume. |
+| Tmpfs mounts | Both containers mounted the requested 4 MiB tmpfs and 10 MiB `/dev/shm`. |
+| Persistence | The second container read the first container's data while the first was stopped. An ordinary restart remounted the same data and ownership and skipped copy-up. |
+
+The test removed both instances, the volume, the image and the project.
+The VM stopped normally and both scoped jobs were unloaded. This fixture
+copies a single regular file. Recursive metadata, symlinks, extended
+attributes and interrupted copy-up remain in production task 4.2.
+
+### Combined Docker mount candidate
+
+The Docker API run used combined candidate `f797e6a` on the published
+`exos-26.05-lts-2` appliance with Incus 7.0.2 and Docker Engine 29.10.0.
+The arm64 init SHA-256 was
+`2d74f62d82a418a66f4c66bab7325b41acdb15fe8ae73f60fd20bf8683056a22`.
+The scratch listener explicitly admitted that digest for mounts.
+
+- Two native Docker starts waited on one held `flock` and returned 204
+  after release. Both saw the same winning file tree and hard-link inode
+  through disjoint UID/GID maps. The read-only target rejected writes, and
+  a write through the other target survived stopping and restarting a peer.
+- An explicit 4 MiB tmpfs had mode 0700. The explicit 10 MiB and default
+  64 MiB `/dev/shm` mounts both had mode 1777. `NoCopy` left an empty
+  target unpopulated, and prepopulated external volume data survived start.
+- A matching owner resumed an interrupted staging copy. A different owner,
+  `NoCopy`, and malformed or publishing markers produced errors recorded
+  in the V2 run record. The failed starts preserved the existing bytes.
+- Two image handoff gaps kept the full mount qualification open. The pinned
+  nested image had both binary and empty `user.*` xattrs. The unmounted
+  native root lacked both before the shim read the image file. The
+  image-declared `/srv/anon` contained a seed file in the pinned layer.
+  The live mount table showed an OCI tmpfs covering that path underneath
+  the shim's ZFS bind. The anonymous volume contained only its copy marker.
+
+Both disposable projects were removed, the default registry matched its
+baseline, and normal shutdown unloaded both scoped Macus jobs.
+
+The targeted retest used combined candidate `e09e24f` with the repaired
+image handoff, the same arm64 init digest, and a fresh appliance of the same
+release. The binary user xattr `61ff00` survived the nested image handoff
+into the unmounted native root and the named shifted ZFS volume. Copy-up
+preserved the native source file's mode, UID, GID, and modification time.
+The image-declared `/srv/anon/data` was present in the stopped native root
+and in the anonymous shifted volume after start. Mount inspection showed
+one ZFS mount at the target. Docker returned 409 for deleting the attached
+volume and 404 for inspecting it after container removal with volumes.
+
+The zero-length user xattr remained absent in the unmounted native root.
+The nested image contained it. Go 1.24.4 retains its empty value in
+`Header.PAXRecords` but leaves it out of `Header.Xattrs`, the field the
+pinned umoci uses to restore attributes. This limits image import. The
+shim's Linux fixture preserves an empty xattr supplied by its source
+filesystem. [Go reader](https://github.com/golang/go/blob/go1.24.4/src/archive/tar/reader.go#L241-L284),
+[umoci metadata restore](https://github.com/opencontainers/umoci/blob/v0.4.7/oci/layer/tar_extract.go#L149-L170).
+
+The retest removed both scoped projects and restored the default registry
+inventory. Normal shutdown unloaded both scoped jobs. Both hardware runs
+cover the `2d74f62d…a22` shim. Mount admission requires qualification of
+the newer shim digest. Production tasks 4.2 and 6.2 remain open.
+
+## Ordinary bridge isolation on published exOS LTS
+
+The 2026-12-07 IPv4 run used a fresh Apple Silicon VM booting
+`exos-26.05-lts-2` (Incus 7.0.2). Two disposable managed bridges in the
+VM's default registry served restricted projects `macus-docker-spike`
+and `native-accept`. An automatically selected subnet and an explicitly
+requested subnet, static addressing before start and while stopped,
+duplicate-address refusal, and attachment allowlist enforcement passed.
+
+| Policy under test | Local TCP and managed DNS | Fresh routed TCP between the two test bridges |
+| --- | --- | --- |
+| Ordinary NAT and routing, no ACL | Passed | Succeeded in both directions with original source addresses |
+| Ordinary NAT and routing, own-subnet ingress allow, default ingress reject and default egress allow on both owned bridges | Passed | Refused in both directions |
+| One internal bridge with its own-subnet ingress and egress allowed, reject defaults, and NAT disabled | Passed | Refused in both directions |
+
+Managed IPv4 source filtering preserved communication from the assigned
+address and refused the controlled unassigned-address case. The first external sink timed out in the ordinary baseline. A follow-up on
+another disposable exOS LTS VM used a fixed public IPv4 Docker Registry
+endpoint with verified TLS and an anonymous response. Both ordinary
+fixtures obtained HTTP 401 with the measured ACL present. After one bridge
+changed to the internal policy, its TCP connection failed while the other
+bridge still received HTTP 401. The internal bridge continued resolving
+the registry through Incus DNS. Restoring its ordinary policy restored
+the HTTPS result. The test establishes external reachability and refusal
+under the respective policies. It did not measure the source address at
+the external endpoint. These were direct Incus controls. The exact Docker
+registry path is a separate check.
+
+The test bridges, ACLs and projects were removed. The inherited bridge
+configuration matched before and after, and the isolated VM jobs were
+unloaded.
+
+## Docker registry lifecycle on published exOS LTS
+
+Task 2.3's final registry check ran on 2026-12-07 on a fresh published
+`exos-26.05-lts-2` VM (Incus 7.0.2), using the corrected network code
+at `43ebf86` and pinned Docker Engine 29.10.0 in `native-accept`.
+The disposable Docker listener selected the native engine for registry
+requests. Its [registry workflow](../test/acceptance/compose/network_registry.sh)
+created an automatically addressed ordinary network and an explicitly
+addressed internal network for `macus-docker-spike`.
+
+Docker showed the expected names, IDs, labels, subnets and gateways.
+Direct Incus inspection found the two matching bridges and ACLs, verified
+their owner and Docker IDs, confirmed the ordinary and internal policy
+settings and the new workload allowlist entries, and verified that the
+other project's configuration and the original bridge were unchanged.
+After exact-ID Docker removal, both lookups returned 404 and Docker and
+Incus inventory matched the baseline. The scoped fixture resources were
+removed. Endpoint allocation and Docker live connect and disconnect
+remain task 5.2.
+
+## Volume, port, restart, event and attach probes on exOS LTS
+
+The owner authorized these probes on a disposable Apple Silicon Macus VM running the published `exos-26.05-lts-2` with Incus 7.0.2, Linux 6.18.65, ZFS 2.4.4-1 and `instance_oci`. The appliance archive SHA-256 was `03a98e9e1faf1a1bf0a9b90c1cb2b5863bd49efdbe4fd6d7cbc5e84ebaab298a`. The Macus launcher revision was `7f7050edc98ad8bf7c9b9cca20eb17095fefeb00`, with `opsmaru_incus` 0.2.11. The probes used the VM's owner-only Incus socket, the restricted `macus-docker-spike` project, and a separate nested Docker control in `native-accept`. Two temporary managed bridges were created in the VM's default network registry.
+
+### ZFS volume lifecycle
+
+Incus created a custom filesystem volume in 113.86 ms and added it to a created, never-started OCI instance in 96.60 ms. These are individual elapsed times, including the Incus requests. The volume's `used_by` listed the instance and its project. Deletion while attached returned `The storage volume is still in use`. Removing the disk device allowed deletion.
+
+### Published IPv4 ports
+
+Non-NAT `bind=host` proxies transferred TCP and UDP from a routed peer. After changing the listener port before the instance's first start, the new port served the sentinel and the old port refused the connection. A duplicate non-NAT TCP listener caused Incus start to fail with `bind: address already in use`. The receiver saw the proxy's `127.0.0.1` source address.
+
+Concrete and wildcard `nat=true` proxies retained the routed client's IPv4 address for TCP and UDP with a static destination. Incus also accepted a NAT rule over an already working host proxy socket, and the new rule redirected a client reaching that endpoint. The initial native path uses non-NAT proxies so Incus claims the host socket and reports collisions. The recorded peer address difference is the proxy's loopback address inside the container. This tested guest IPv4 publishing. Macus forwarding to macOS localhost needs its own acceptance.
+
+The first run reached a missing route from the peer before the positive port control. The retry added routes for the two disposable bridge subnets only and left the peer's default route in place.
+
+### Daemon restart policies
+
+The Incus daemon was gracefully shut down and restarted through socket activation. Its PID changed from 896 to 11929. The Docker control used the pinned 29.10.0 nested engine, restarted separately with `systemctl restart docker.service` and live restore disabled. Its PID changed from 143 to 1288. Each started Docker fixture ran for more than eleven seconds before either a manual stop or the restart. In the table, the columns describe the workload immediately before its own daemon restart. `Created` means a container that had never been started.
+
+| Daemon and setting | Running | Manually stopped | Created |
+| --- | --- | --- | --- |
+| Incus `boot.autostart=true` | Running | Running | Running |
+| Incus `boot.autostart` unset | Running | Stopped | Stopped |
+| Incus `boot.autostart=false` | Stopped | Stopped | Stopped |
+| Docker `always` | Running | Running | Stopped |
+| Docker `unless-stopped` | Running | Stopped | Stopped |
+| Docker `on-failure:2` | Running | Running | Stopped |
+| Docker `no` | Stopped | Stopped | Stopped |
+
+To keep a created native `always` container stopped across host restart, leave Incus autostart disabled until the first successful Docker start. Docker 29.10.0's restore checks that a container has run before and delegates to its restart manager with the persisted exit code and elapsed run time. The control recorded the `on-failure:2` restore outcomes for this fixture. It did not capture every exit code across daemon shutdown. Native `on-failure` remains disabled across Incus host restart, a recorded difference from the two observed Docker restore cases. Its in-instance restart and retry-limit behavior is unchanged by the host restore decision. [Docker 29.10.0 restore](https://github.com/moby/moby/blob/docker-v29.10.0/daemon/daemon.go#L538-L549), [restart decision inputs](https://github.com/moby/moby/blob/docker-v29.10.0/daemon/container/container.go#L507-L515).
+
+The library's scripted Docker route fixtures check the translation against the selected shim, including a successful first child that exits immediately. If the `always` autostart write loses its response, the library rereads the exact owned instance and reports an unconfirmed result when it cannot verify the setting. The fixture also checks that `next-exit` returns the awaited run after later retries, reports an unavailable exit when history was compacted, and that a single `logs -f` stream follows output across retries. This coverage is separate from the daemon control above.
+
+Native `not-running` still waits for the Incus instance to stop. Docker 29.10.0 can wake an already queued `not-running` waiter at a child exit while entering backoff. The 367-exchange Compose reference trace made two waits, both with `condition=removed`. [Docker's restart state transition](https://github.com/moby/moby/blob/docker-v29.10.0/daemon/container/state.go#L289-L312), [reference Compose trace](native-compose-trace.md).
+
+### Lifecycle event fields
+
+The two event subscriptions were open before the mutations. Registry `network-created`, `network-updated`, and `network-deleted` came through the `default` stream with a network resource path and no `context` or event `project`. The workload stream included the following fields:
+
+| Incus action | Observed context | Correlation needed |
+| --- | --- | --- |
+| `instance-created` | `location`, `storage-pool`, `type` | Resolve Docker ownership and identity from the instance. |
+| `instance-started`, `instance-stopped`, `instance-deleted` | Empty | Use the instance's run record and retain identity across deletion. |
+| `instance-updated` after disk add or remove | Empty | Compare the previous and current devices. |
+| `instance-exec` | `command` | Use shim records for exec completion. |
+| `storage-volume-created` | `type: custom` | Scope using the subscription, project query on the source, and owned volume metadata. |
+| `storage-volume-updated`, `storage-volume-deleted` | Empty | Keep owned identity across deletion. The event project was absent. |
+
+Registry network ownership must be cached before deletion. Device events came through as instance updates, so the collector needs observed endpoint and volume state to derive Docker membership and mount events.
+
+### Main-process attach and terminal
+
+The Go 1.25.14 Linux arm64 probe had SHA-256 `60dd895ba62ef5e4abb6cefe43dcf74e49031fec65a2ffbf22226af00915407a`. It served a guest-local attach socket and delegated a terminal to the child after the first attachment. The client buffered text before the instance start. An Incus exec relay connected to the socket after start and received the child's first output before the buffered text echo. The control channel changed the terminal from 40×100 to 30×90. The child reported stdin EOF. One child printed its first output and exited with code 17 in 960 µs. Detaching a separate relay left the same child PID alive while its heartbeat advanced. When no attach connected, the child started after 10,007 ms with the timeout flag set.
+
+The corrected relay probe used Alpine's BusyBox `test` applet to check socket readiness after the direct `/bin/test` path returned 127. The Alpine image was an OCI test workload inside exOS LTS. The probe covered the terminal, guest control socket and Incus exec channel. Docker `/attach` and `/resize` routing, its detach-key handling, and the production shim remain part of implementation acceptance.
+
+The runner removed its containers, volume and temporary bridges, restored the fixture projects' settings, and verified the original bridge was unchanged. It stopped the disposable VM, unloaded the scoped launch jobs, and retained the private logs. The installed Macus instance and OrbStack were untouched.
 
 ## Network options considered
 

@@ -11,23 +11,26 @@ This change builds on add-native-oci-engine and starts after its task 7.5 is rec
 
 Record results in [the spike evidence](../../../docs/native-compose-spike.md). Use explicit opt-in, a fresh isolated exOS LTS appliance with `instance_oci`, a restricted workload project with `features.networks=false` and `features.storage.volumes=true`, and scoped disposable objects in its default network registry. Keep the Alpine Incus 7.0.1 results as reference. The earlier project-owned bridge failed. The exOS LTS controls support decision 2 and leave production integration unverified.
 
-- [ ] 2.1 **Gate: service DNS.** A prototype shim binds `127.0.0.11:53` in an OCI container, bind-mounts a generated `/etc/resolv.conf`, answers from a records file, re-reads it after a push to the running instance, and forwards other names to the bridge's dnsmasq. Check `getent`, glibc, musl and Go resolvers.
-- [ ] 2.2 **Gate: mounts.** In an unprivileged OCI container, the shim bind-mounts a custom volume from its staging path over a target, mounts tmpfs and `/dev/shm`, and copies image content into an empty volume with ownership as seen inside the container. Check that the custom volume is idmapped, that two containers share one volume, that a stopped instance keeps the volume's data, and that two containers started at once on one new volume copy it once: the second blocks on the marker's `flock` until the copy is complete.
-- [ ] 2.3 **Gate: networks.** Qualify one host-owned managed bridge per network in the shared registry with explicit restricted-project access. Verify automatic and requested subnets, duplicate address refusal, static IPv4 for created and stopped OCI devices, scoped ACL behavior, and live add and removal through tasks 2.3a and 2.3b. Verify same-bridge TCP and DNS, routed ingress and egress to disposable controls, ordinary-network isolation and external egress including source-address filtering, and cleanup without touching the original bridge.
+- [x] 2.1 **Gate: service DNS.** A prototype shim binds `127.0.0.11:53` in an OCI container, bind-mounts a generated `/etc/resolv.conf`, answers from a records file, re-reads it after a push to the running instance, and forwards other names to the bridge's dnsmasq. Check `getent`, glibc, musl and Go resolvers.
+  - Passed on 2026-12-07 on published exOS LTS with the isolated OCI probe. The [exOS DNS evidence](../../../docs/native-compose-spike.md#exos-lts-service-dns) records the resolver bind, forwarding and live reload.
+- [x] 2.2 **Gate: mounts.** In an unprivileged OCI container, the shim bind-mounts a custom volume from its staging path over a target, mounts tmpfs and `/dev/shm`, and copies image content into an empty volume with ownership as seen inside the container. Check that the custom volume is idmapped, that two containers share one volume, that a stopped instance keeps the volume's data, and that two containers started at once on one new volume copy it once: the second blocks on the marker's `flock` until the copy is complete.
+  - Passed on 2026-12-07 on published exOS LTS with Incus 7.0.2 and a shifted ZFS volume. The [exOS mount evidence](../../../docs/native-compose-spike.md#exos-lts-mounts-and-copy-up) records the distinct maps, flock contention, mounts and restart.
+- [x] 2.3 **Gate: networks.** Qualify one host-owned managed bridge per network in the shared registry with explicit restricted-project access. Verify automatic and requested subnets, duplicate address refusal, static IPv4 for created and stopped OCI devices, scoped ACL behavior, and live add and removal through tasks 2.3a and 2.3b. Verify same-bridge TCP and DNS, routed ingress and egress to disposable controls, ordinary-network isolation and external egress including source-address filtering, and cleanup without touching the original bridge.
+  - The exOS LTS control found cross-bridge routing on ordinary NAT-only bridges. The measured owned ACL candidate blocked fresh cross-bridge connections and preserved local TCP and DNS. Static IPv4 source filtering and controlled external egress passed on the disposable appliance. The corrected [Docker registry path](../../../docs/native-compose-spike.md#docker-registry-lifecycle-on-published-exos-lts) passed with owned ACLs applied before granting access. IPv6 qualification remains task 9.5.
 - [x] 2.3a **Production shim activation slice.** The existing guest-root-owned control socket accepts the bounded IPv4 request of decision 3. The verified build and refused and idempotent requests are recorded in the [production activation evidence](../../../docs/native-compose-spike.md#production-shim-ipv4-activation).
 - [x] 2.3b **Production shim real-Incus acceptance.** The pinned production binary passed on fresh exOS LTS 7.0.2 with a non-root workload. The [production activation evidence](../../../docs/native-compose-spike.md#production-shim-ipv4-activation) records the commands, exact identity and digest, before and after traffic and interface state, and cleanup.
-- [ ] 2.4 Volumes: create, attach to a created container, delete while attached (the error), and the time to create and attach on ZFS.
-- [ ] 2.5 Ports: a `proxy` device on an OCI container with `bind=host`, TCP and UDP, the error when the port is taken, updating the device before start, and whether `nat=true` with a static address keeps the client address and can listen on a wildcard address. Choose NAT or not in the design.
-- [ ] 2.6 Restarts: `boot.autostart` true, unset and false across an Incus daemon restart, compared with dockerd's behaviour for each restart policy when it restarts.
-- [ ] 2.7 Events: the lifecycle events the selected exOS LTS Incus release emits for shared registry networks and workload volumes, devices and execs, and what their `context` carries.
-- [ ] 2.8 Stdin and TTY: a child on a terminal relayed through an attach socket and an Incus exec of the shim's `attach` mode, with resize, stdin EOF and detach. Include attach before start, as `docker run -it` sends it: stdin typed before the start, output the child writes at once, a child that exits within 10 ms, and the 10 s timeout when no attach connects.
-- [ ] 2.9 Record the verdicts and update the design where a result differs.
+- [x] 2.4 Volumes: create, attach to a created container, delete while attached (the error), and the time to create and attach on ZFS.
+- [x] 2.5 Ports: a `proxy` device on an OCI container with `bind=host`, TCP and UDP, the error when the port is taken, updating the device before start, and whether `nat=true` with a static address keeps the client address and can listen on a wildcard address. Choose NAT or not in the design.
+- [x] 2.6 Restarts: `boot.autostart` true, unset and false across an Incus daemon restart, compared with dockerd's behaviour for each restart policy when it restarts.
+- [x] 2.7 Events: the lifecycle events the selected exOS LTS Incus release emits for shared registry networks and workload volumes, devices and execs, and what their `context` carries.
+- [x] 2.8 Stdin and TTY: a child on a terminal relayed through an attach socket and an Incus exec of the shim's `attach` mode, with resize, stdin EOF and detach. Include attach before start, as `docker run -it` sends it: stdin typed before the start, output the child writes at once, a child that exits within 10 ms, and the 10 s timeout when no attach connects.
+- [x] 2.9 Record the verdicts and update the design where a result differs. The [remaining exOS LTS probes](../../../docs/native-compose-spike.md#volume-port-restart-event-and-attach-probes-on-exos-lts) record 2.4–2.8. Decisions 8 and 10 use non-NAT IPv4 port bindings and defer `always` autostart until the first successful start. Docker's exit-state restoration for `on-failure` differs from native Incus host restoration.
 
 ## 3. Host contract and route table
 
-- [ ] 3.1 Call `select_engine/2` for network and volume create, with the same defaults. Add `:references` for container create, resolved only when the host implements the callback. Verify hosts without the callback are unchanged (the full existing suite).
-- [ ] 3.2 Add `storage_pool`, `ports` and explicit network registry access to `Native.Target.new/3`, with restricted-project prerequisite checks. Add the optional `ports_changed/3` callback.
-- [ ] 3.3 Add the `native` field to the network and volume routes and `/events` in `priv/docker/routes.json`, and extend the reference check.
+- [x] 3.1 Call `select_engine/2` for network and volume create, with the same defaults. Add `:references` for container create, resolved only when the host implements the callback. Verify hosts without the callback are unchanged (the full existing suite).
+- [x] 3.2 Add `storage_pool`, `ports` and explicit network registry access to `Native.Target.new/3`, with restricted-project prerequisite checks. Add the optional `ports_changed/3` callback.
+- [x] 3.3 Add the `native` field to the network and volume routes and `/events` in `priv/docker/routes.json`, and extend the reference check.
 - [ ] 3.4 Update `priv/docker/native-create.json` for decision 14, with the new recorded differences.
 
 ## 4. Shim version 2
@@ -49,7 +52,7 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 
 ## 6. Volumes
 
-- [ ] 6.1 Native volume identity, create, inspect, remove (in use), prune and merged listing.
+- [x] 6.1 Native volume identity, create, inspect, remove (in use), prune and merged listing.
 - [ ] 6.2 Volume, anonymous, image `VOLUME` and tmpfs mounts in create translation, and `RemoveVolumes`.
 
 ## 7. Ports, health and restarts in the library
@@ -66,8 +69,9 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 
 ## 9. Evidence and documentation
 
-- [ ] 9.1 A Compose differential over the reference projects against a nested-only and a native-only listener, normalising only the recorded differences.
-- [ ] 9.2 With explicit opt-in, run it against isolated exOS LTS and record the exact Incus and shim versions and real-Incus evidence. Leave unchecked until run.
-- [ ] 9.3 Document native Compose in the README and `docs/embedding.md`: network registry ownership, restricted project features, qualification per address family, storage pool, port range, `ports_changed/3`, engine choice per Compose project, and the recorded differences.
-- [ ] 9.4 Run `mise run check`.
+- [x] 9.1 A Compose differential over the reference projects against a nested-only and a native-only listener, normalising only the recorded differences.
+- [x] 9.2 With explicit opt-in, run it against isolated exOS LTS and record the exact Incus and shim versions and real-Incus evidence. Leave unchecked until run.
+  - Passed the 42-step nested and native reference workflows on isolated ARM64 exOS LTS with Incus 7.0.2. The [acceptance report](../../../docs/native-compose-acceptance.md) records backend ownership, the exact shim, the corrected offline comparison, and the teardown boundary.
+- [x] 9.3 Document native Compose in the README and `docs/embedding.md`: network registry ownership, restricted project features, qualification per address family, storage pool, port range, `ports_changed/3`, engine choice per Compose project, and the recorded differences.
+- [x] 9.4 Run `mise run check`.
 - [ ] 9.5 Before enabling native IPv6 on an appliance backend, qualify dual-stack subnet and endpoint allocation and inspect, IPv6 live activation, same-bridge TCP, DNS and neighbor discovery, and routed ACL isolation. Verify unchanged primary routing and cleanup. Keep dual-stack Compose nested until that deployment gate passes.

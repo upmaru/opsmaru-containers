@@ -5,7 +5,8 @@ defmodule Mix.Tasks.Docker.Reference do
   Run `mix docker.reference --check` for a read-only consistency check.
 
   Both modes also check `priv/docker/native-create.json` against the create
-  body fields of the pinned OpenAPI description.
+  body fields of the pinned OpenAPI description. Route evidence records native
+  coverage separately from the nested relay.
   """
   use Mix.Task
 
@@ -79,7 +80,7 @@ defmodule Mix.Tasks.Docker.Reference do
 
   defp validate_route!(%{"class" => "nested"} = route) do
     if Map.get(route, "takeover") not in [nil | @takeovers] or
-         not valid_native?(native_scoped?(route), Map.get(route, "native")),
+         not valid_native?(native_scope(route), Map.get(route, "native")),
        do: invalid_route!(route)
   end
 
@@ -90,28 +91,39 @@ defmodule Mix.Tasks.Docker.Reference do
 
   defp validate_route!(route), do: invalid_route!(route)
 
-  # Routes with native handlers record their native classification separately.
-  defp native_scoped?(%{"path" => path}),
-    do:
-      String.starts_with?(path, "/containers") or String.starts_with?(path, "/exec/") or
-        path in [
-          "/networks",
-          "/networks/",
-          "/networks/{id:.+}",
-          "/networks/create",
-          "/networks/prune",
-          "/networks/{id:.*}",
-          "/networks/{id:.*}/connect",
-          "/networks/{id:.*}/disconnect"
-        ]
+  defp native_scope(%{"path" => path})
+       when path in [
+              "/events",
+              "/volumes",
+              "/volumes/{name:.*}",
+              "/volumes/create",
+              "/volumes/prune"
+            ],
+       do: :active
 
-  defp valid_native?(false, native), do: native == nil
-  defp valid_native?(true, %{"class" => "translated"} = native), do: map_size(native) == 1
+  defp native_scope(%{"path" => path}) do
+    if String.starts_with?(path, "/containers") or String.starts_with?(path, "/exec/") or
+         path in [
+           "/networks",
+           "/networks/",
+           "/networks/{id:.+}",
+           "/networks/create",
+           "/networks/prune",
+           "/networks/{id:.*}",
+           "/networks/{id:.*}/connect",
+           "/networks/{id:.*}/disconnect"
+         ],
+       do: :active,
+       else: :none
+  end
 
-  defp valid_native?(true, %{"class" => "refused", "reason" => reason} = native),
-    do: is_binary(reason) and reason != "" and map_size(native) == 2
+  defp valid_native?(:none, native), do: native == nil
+  defp valid_native?(:active, %{"class" => "translated"} = native), do: map_size(native) == 1
 
-  defp valid_native?(true, _), do: false
+  defp valid_native?(:active, %{"class" => "refused", "reason" => reason} = native),
+    do: text?(reason) and map_size(native) == 2
+
+  defp valid_native?(_, _), do: false
 
   defp invalid_route!(route),
     do: Mix.raise("Invalid Docker route classification: #{inspect(route)}")
@@ -144,8 +156,7 @@ defmodule Mix.Tasks.Docker.Reference do
     end)
   end
 
-  # A route that serves native containers keeps their evidence apart, so
-  # nested passthrough evidence never counts for native containers.
+  # Native route evidence is kept apart from nested passthrough evidence.
   defp native_evidence?({route, entry}) do
     case {Map.has_key?(route, "native"), Map.get(entry, "native")} do
       {false, nil} ->

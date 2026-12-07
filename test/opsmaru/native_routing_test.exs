@@ -2,7 +2,7 @@ defmodule Opsmaru.Containers.Native.RoutingTest do
   use ExUnit.Case, async: true
 
   alias Elixir.Plug.{Conn, Test}
-  alias Opsmaru.Containers.Docker.{Plug, Raw}
+  alias Opsmaru.Containers.Docker.{Plug, Raw, Route}
   alias Opsmaru.Containers.Native.{Container, Names}
   alias Opsmaru.Containers.TestSupport.{EngineFixture, ScriptedIncus}
 
@@ -41,6 +41,33 @@ defmodule Opsmaru.Containers.Native.RoutingTest do
 
     assert {200, []} = await(task)
     refute_received {:incus, _}
+  end
+
+  test "events without opt-in and volumes without storage use the nested relay", %{
+    engine: engine,
+    context: context
+  } do
+    for {method, path, body} <- [
+          {"GET", "/events", ""},
+          {"GET", "/volumes", ""},
+          {"GET", "/volumes/web", ""},
+          {"POST", "/volumes/create", ~s({"Name":"web"})},
+          {"POST", "/volumes/prune", ""},
+          {"PUT", "/volumes/web", ~s({"Spec":{}})},
+          {"DELETE", "/volumes/web", ""}
+        ] do
+      assert %{"class" => "nested", "native" => %{"class" => class}} = Route.match(method, path)
+
+      assert class == if(method == "PUT", do: "refused", else: "translated")
+
+      task = request(context, method, path, body)
+      {head, forwarded_body} = serve(engine, 200, ~s({"fixture":"nested"}))
+
+      assert head =~ "#{method} #{path} HTTP/1.1"
+      assert forwarded_body == body
+      assert {200, %{"fixture" => "nested"}} = await(task)
+      refute_received {:incus, _}
+    end
   end
 
   test "a native container by ID or name is never relayed to nested", %{context: context} do
@@ -323,9 +350,14 @@ defmodule Opsmaru.Containers.Native.RoutingTest do
         method
         |> Test.conn(path, body)
         |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
-        |> Plug.call(Plug.init(host: EngineFixture.AllowHost))
 
-      {conn.status, Jason.decode!(conn.resp_body)}
+      conn =
+        if body == "",
+          do: conn,
+          else: Conn.put_req_header(conn, "content-length", "#{byte_size(body)}")
+
+      reply = Plug.call(conn, Plug.init(host: EngineFixture.AllowHost))
+      {reply.status, Jason.decode!(reply.resp_body)}
     end)
   end
 
