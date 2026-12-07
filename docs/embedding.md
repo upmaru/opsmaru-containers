@@ -518,9 +518,11 @@ Recorded differences from a Docker container:
   137 after the timeout.
 - **Hostname files:** the kernel hostname is set, but `/etc/hostname` and
   `/etc/hosts` are the image's or Incus's, not Docker's generated files.
-- **Image health checks, image volumes and `/dev/shm`:** a `HEALTHCHECK` is
-  not run, `VOLUME` paths stay in the root filesystem, and `/dev/shm` is
-  Incus's rather than Docker's 64 MiB tmpfs.
+- **Image health checks:** verified V2 shims inherit and run supported image
+  health checks. Legacy shims leave them disabled. Native `CMD-SHELL` uses
+  `/bin/sh -c` and refuses a different effective shell.
+- **Image volumes and `/dev/shm`:** `VOLUME` paths stay in the root filesystem,
+  and `/dev/shm` retains Incus's configuration.
 - **CPU period:** Incus takes the CPU allowance in whole milliseconds, so a
   quota or period that is not one is scaled by the smallest factor that
   keeps the ratio exact: `--cpus 0.015` runs as 3 ms per 200 ms rather than
