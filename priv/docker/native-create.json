@@ -101,7 +101,7 @@
   "differences": [
     {"topic": "Init", "difference": "The Docker process is not PID 1 (the spike saw PIDs 12 to 14), so default signal dispositions apply. Without --init, a Docker PID 1 with no SIGTERM handler ignores docker stop and is killed after the timeout (exit 137). Natively it exits on SIGTERM (exit 143), as under docker run --init."},
     {"topic": "Hostname files", "difference": "The kernel hostname is set, but /etc/hostname and /etc/hosts are the image's or Incus's, not Docker's generated files."},
-    {"topic": "Image health checks", "difference": "A HEALTHCHECK in the image config is not run, so inspect shows no Health state."},
+    {"topic": "Image health checks", "difference": "Verified V2 shims inherit and run supported image health checks. Legacy shims leave them disabled. The native CMD-SHELL path uses /bin/sh -c; an image's different effective shell is refused."},
     {"topic": "Image volumes", "difference": "VOLUME paths in the image config stay in the container's root filesystem. No anonymous volumes are created."},
     {"topic": "Shared memory", "difference": "/dev/shm is the one Incus provides, not Docker's 64 MiB tmpfs."},
     {"topic": "CPU period", "difference": "Incus takes the CPU allowance in whole milliseconds, so a quota or period that is not one is scaled by the smallest factor that keeps the ratio (NanoCpus 15000000 runs as 3 ms per 200 ms, not Docker's 1.5 ms per 100 ms). The share of CPU is the same; the cgroup's cpu.max shows the scaled pair."},
