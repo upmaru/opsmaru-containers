@@ -10,6 +10,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   alias Opsmaru.Containers.Native.{
     Container,
     Endpoints,
+    Events,
     HealthRecord,
     HealthRequest,
     Images,
@@ -89,8 +90,10 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         endpoints: endpoints
       }
 
-      create_with_mounts(context, attributes, api_version, deadline)
-      |> created()
+      Events.with_activity(context, deadline, fn ->
+        create_with_mounts(context, attributes, api_version, deadline)
+        |> created()
+      end)
     end
   end
 
@@ -333,8 +336,6 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   failed. A failed `execve` is answered as dockerd answers it.
   """
   def start(context, container, deadline, host \\ nil) do
-    native = context.target.native
-
     cond do
       container.status == "Frozen" ->
         {:error, 409, "cannot start a paused container, try unpause instead"}
@@ -343,13 +344,21 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         {:ok, 304}
 
       true ->
-        with {:ok, previous} <- record(native, container, deadline),
-             {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
-             {:ok, record} <- start_run(native, container, run(previous), deadline, bindings),
-             {:ok, 204} = result <- start_result(record) do
-          Ports.notify_current(host, context, container, bindings, deadline)
-          result
-        end
+        Events.with_activity(context, deadline, fn ->
+          start_selected(context, container, deadline, host)
+        end)
+    end
+  end
+
+  defp start_selected(context, container, deadline, host) do
+    native = context.target.native
+
+    with {:ok, previous} <- record(native, container, deadline),
+         {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
+         {:ok, record} <- start_run(native, container, run(previous), deadline, bindings),
+         {:ok, 204} = result <- start_result(record) do
+      Ports.notify_current(host, context, container, bindings, deadline)
+      result
     end
   end
 
@@ -470,7 +479,9 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   def restart(context, container, query, deadline, host \\ nil) do
     with {:ok, timeout} <- stop_timeout(query["t"], container),
          {:ok, signal} <- optional_signal(query["signal"]) do
-      restart_run(context, container, signal, timeout, deadline, host)
+      Events.with_activity(context, deadline, fn ->
+        restart_run(context, container, signal, timeout, deadline, host)
+      end)
     end
   end
 
@@ -480,7 +491,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     result =
       with :ok <- restart_halt(native, container, signal, timeout, deadline),
            {:ok, status} when status in [204, 304] <-
-             start(context, %{container | status: "Stopped"}, deadline, host) do
+             start_selected(context, %{container | status: "Stopped"}, deadline, host) do
         {:ok, 204}
       end
 

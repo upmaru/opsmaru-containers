@@ -2,7 +2,14 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
   @moduledoc false
 
   alias Opsmaru.Containers.Docker.EngineRequest
-  alias Opsmaru.Containers.Native.{NetworkRegistry, NetworkRemove, NetworkRequest, Networks}
+
+  alias Opsmaru.Containers.Native.{
+    Events,
+    NetworkRegistry,
+    NetworkRemove,
+    NetworkRequest,
+    Networks
+  }
 
   @prefix "user.opsmaru.containers."
   @pending @prefix <> "network_pending."
@@ -12,8 +19,10 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
   def create(context, body, maximum, deadline) do
     with {:ok, registry} <- registry(context),
          {:ok, request} <- NetworkRequest.decode(body) do
-      NetworkRegistry.serialize(registry, deadline, fn ->
-        provision(registry, context, request, maximum, deadline)
+      operation = fn -> provision(registry, context, request, maximum, deadline) end
+
+      Events.with_activity(context, deadline, fn ->
+        NetworkRegistry.serialize(registry, deadline, operation)
       end)
     end
   end

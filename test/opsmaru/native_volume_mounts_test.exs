@@ -53,6 +53,11 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     defdelegate instance_state(client, instance, deadline), to: ScriptedIncus
     defdelegate read_file(client, instance, path, limit, deadline), to: ScriptedIncus
 
+    def subscribe(client, _) do
+      report(client, :subscribe)
+      {:error, :unavailable}
+    end
+
     def list_volumes(client, _, _), do: {:ok, Agent.get(agent(client), &Map.values(&1.volumes))}
 
     def get_volume(client, pool, key, _) do
@@ -481,6 +486,33 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     refute_received {:volume_delete, _, _}
     assert {:ok, %Volume{used_by: [_]}} = stored(fixture, "aa_new")
     assert {:ok, %Volume{used_by: [_]}} = stored(fixture, "shared_data")
+  end
+
+  @tag qualified_mount: true, tmp_dir: true
+  test "a mounted create waits for its configured event source before staging", fixture do
+    target = %{fixture.context.target | native: %{fixture.native | events?: true}}
+
+    context = %{
+      fixture.context
+      | target: target,
+        capabilities: %{fixture.context.capabilities | target: target}
+    }
+
+    body = create_body(%{"Binds" => ["aa_new:/one"]})
+
+    task =
+      Task.async(fn ->
+        Lifecycle.create(context, SelectNative, %{}, Jason.encode!(body), @api, deadline())
+      end)
+
+    assert serve(fixture.engine, 200, Map.put(image(%{}), "Architecture", "arm64")) =~
+             "GET /v1.57/images/image/json "
+
+    assert {:error, 503, "native engine: Incus events are not available"} = Task.await(task)
+    assert_received :subscribe
+    refute_received {:volume_create, _, _}
+    refute_received {:instance_create, _}
+    assert :error = stored(fixture, "aa_new")
   end
 
   test "container removal leaves a recoverable exact intent after an uncertain volume delete",

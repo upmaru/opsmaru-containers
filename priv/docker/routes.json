@@ -48,7 +48,7 @@
   {"class":"unsupported","method":"OPTIONS","openapi":false,"path":"/{anyroute:.*}","reason":"Browser preflight is outside the Unix socket profile"},
   {"class":"nested","method":"GET","openapi":true,"path":"/_ping"},
   {"class":"nested","method":"HEAD","openapi":true,"path":"/_ping"},
-  {"class":"nested","method":"GET","native":{"class":"reserved","reason":"native event stream merging is pending"},"openapi":true,"path":"/events"},
+  {"class":"nested","method":"GET","native":{"class":"translated"},"openapi":true,"path":"/events"},
   {"class":"nested","method":"GET","openapi":true,"path":"/info"},
   {"class":"nested","method":"GET","openapi":true,"path":"/version"},
   {"class":"nested","method":"GET","openapi":true,"path":"/system/df"},
