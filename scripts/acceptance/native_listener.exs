@@ -23,6 +23,11 @@
 # every client source to OPSMARU_BIND_SOURCE, which must exist in the engine
 # instance and on the Incus server. The listener writes one JSON line per
 # exchange to `telemetry.jsonl` in the listener directory.
+#
+# Set OPSMARU_NATIVE_NETWORK_REGISTRY=isolated to exercise network registry
+# operations in a disposable exOS VM. This gives the fixture a client for
+# that VM's default network project and requires both scoped workload
+# project names and a loopback Incus HTTPS endpoint.
 
 alias Opsmaru.Containers.Context
 alias Opsmaru.Containers.Docker.{Capabilities, CowboyHandler}
@@ -91,6 +96,26 @@ directory = absolute!.("OPSMARU_LISTENER_DIR")
 if engine_project == native_project,
   do: raise("The native project must differ from the engine's project")
 
+registry? =
+  case environment["OPSMARU_NATIVE_NETWORK_REGISTRY"] do
+    nil ->
+      false
+
+    "isolated" ->
+      allowed_projects = ["macus-docker-spike", "native-accept"]
+      endpoint = URI.parse(url)
+
+      unless engine_project in allowed_projects and native_project in allowed_projects and
+               endpoint.scheme == "https" and endpoint.host in ["127.0.0.1", "::1"] do
+        raise "Network registry acceptance requires two scoped projects and loopback HTTPS"
+      end
+
+      true
+
+    _ ->
+      raise "Set OPSMARU_NATIVE_NETWORK_REGISTRY=isolated to opt in"
+  end
+
 [{_, der, _}] =
   :public_key.pem_decode(File.read!(Path.join(conf, "servercerts/#{remote}.crt")))
 
@@ -114,7 +139,11 @@ connect = fn project ->
   client
 end
 
-{:ok, native} = Native.Target.new(connect.(native_project), %{"aarch64" => shim})
+native_options = if registry?, do: [network_registry: connect.("default")], else: []
+
+{:ok, native} =
+  Native.Target.new(connect.(native_project), %{"aarch64" => shim}, native_options)
+
 target = %Nested.Target{client: connect.(engine_project), instance: instance, native: native}
 
 dialer =
@@ -128,7 +157,10 @@ probe_version = fn ->
   {module, dial_options} = dialer
   deadline = System.monotonic_time(:millisecond) + 30_000
   {:ok, stream} = module.dial(target, dial_options, deadline)
-  :ok = Opsmaru.Containers.Transport.Stream.send(stream, "GET /version HTTP/1.0\r\n\r\n", deadline)
+
+  :ok =
+    Opsmaru.Containers.Transport.Stream.send(stream, "GET /version HTTP/1.0\r\n\r\n", deadline)
+
   :ok = Opsmaru.Containers.Transport.Stream.shutdown_write(stream, deadline)
 
   read = fn read, acc ->
@@ -182,7 +214,9 @@ telemetry = Path.join(directory, "telemetry.jsonl")
       |> Map.take([:adapter, :method, :route, :status, :outcome, :reason])
       |> Map.merge(Map.take(measurements, [:duration, :request_bytes, :response_bytes]))
       |> Map.update(:duration, 0, &System.convert_time_unit(&1, :native, :millisecond))
-      |> Map.new(fn {key, value} -> {key, if(is_atom(value), do: to_string(value), else: value)} end)
+      |> Map.new(fn {key, value} ->
+        {key, if(is_atom(value), do: to_string(value), else: value)}
+      end)
 
     File.write!(path, [Jason.encode!(line), ?\n], [:append])
   end,
