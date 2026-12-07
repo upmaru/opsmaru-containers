@@ -196,12 +196,7 @@ defmodule Opsmaru.Containers.Docker.CreateReferences do
   end
 
   defp nested(kind, reference, admission, deadline) do
-    collection = if kind == :network, do: "networks", else: "volumes"
-
-    path =
-      "/v#{admission.maximum}/#{collection}/" <> URI.encode(reference, &URI.char_unreserved?/1)
-
-    case EngineRequest.json(admission.context, "GET", path, nil, deadline) do
+    case nested_request(kind, reference, admission, deadline) do
       {:ok, 404, _} ->
         {:ok, nil}
 
@@ -214,6 +209,15 @@ defmodule Opsmaru.Containers.Docker.CreateReferences do
       _ ->
         unavailable(kind, reference)
     end
+  end
+
+  defp nested_request(:network, reference, admission, deadline),
+    do: Networks.nested_inspect(admission.context, reference, admission.maximum, deadline)
+
+  defp nested_request(:volume, reference, admission, deadline) do
+    encoded = URI.encode(reference, &URI.char_unreserved?/1)
+    path = "/v#{admission.maximum}/volumes/#{encoded}"
+    EngineRequest.json(admission.context, "GET", path, nil, deadline)
   end
 
   defp nested_result(:volume, reference, %{"Name" => reference}),
