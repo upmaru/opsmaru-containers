@@ -1,0 +1,209 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func copyOwner(letter string) string {
+	return "sha256:" + strings.Repeat(letter, 64)
+}
+
+func TestVolumeCopyUpPreservesContentAndMetadata(t *testing.T) {
+	image, volume := t.TempDir(), t.TempDir()
+	src := filepath.Join(image, "dir", "payload")
+	mustWrite(t, src, "first image")
+	sourceTime := time.Unix(1_650_000_000, 2345)
+	for _, name := range []string{image, filepath.Dir(src), src} {
+		if err := os.Chmod(name, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, sourceTime, sourceTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(src, filepath.Join(image, "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dir/payload", filepath.Join(image, "symlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(image, sourceTime, sourceTime); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := populateVolume(volume, image, mountSpec{owner: copyOwner("a")}); err != nil {
+		t.Fatal(err)
+	}
+	assertVolumeFile(t, volume, "dir/payload", "first image")
+	assertVolumeFile(t, volume, copyMarker, "done\n")
+	for _, name := range []string{".", "dir", "dir/payload"} {
+		info, err := os.Stat(filepath.Join(volume, name))
+		if err != nil || info.Mode().Perm() != 0o750 || !info.ModTime().Equal(sourceTime) {
+			t.Fatalf("metadata for %s is %v, %v", name, info, err)
+		}
+	}
+	original, err := os.Stat(filepath.Join(volume, "dir/payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hardlink, err := os.Stat(filepath.Join(volume, "hardlink"))
+	if err != nil || !os.SameFile(original, hardlink) {
+		t.Fatalf("hard link lost: %v", err)
+	}
+	if link, err := os.Readlink(filepath.Join(volume, "symlink")); err != nil || link != "dir/payload" {
+		t.Fatalf("symlink got %q, %v", link, err)
+	}
+	mustWrite(t, src, "second image")
+	if err := populateVolume(volume, image, mountSpec{owner: copyOwner("b")}); err != nil {
+		t.Fatal(err)
+	}
+	assertVolumeFile(t, volume, "dir/payload", "first image")
+}
+
+func TestVolumeCopyUpPreservesExternalDataAndNoCopyDoesNotClaimVolume(t *testing.T) {
+	image, external, noCopy := t.TempDir(), t.TempDir(), t.TempDir()
+	mustWrite(t, filepath.Join(image, "data"), "image")
+	mustWrite(t, filepath.Join(external, "data"), "external")
+	if err := populateVolume(external, image, mountSpec{owner: copyOwner("a")}); err != nil {
+		t.Fatal(err)
+	}
+	assertVolumeFile(t, external, "data", "external")
+	assertVolumeFile(t, external, copyMarker, "done\n")
+
+	if err := populateVolume(noCopy, image, mountSpec{noCopy: true}); err != nil {
+		t.Fatal(err)
+	}
+	assertVolumeFile(t, noCopy, copyMarker, "")
+	if _, err := os.Stat(filepath.Join(noCopy, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("NoCopy populated the volume: %v", err)
+	}
+	if err := populateVolume(noCopy, image, mountSpec{owner: copyOwner("b")}); err != nil {
+		t.Fatal(err)
+	}
+	assertVolumeFile(t, noCopy, "data", "image")
+}
+
+func TestVolumeCopyUpRecoveryKeepsOwnerAndFailsClosedAfterPublication(t *testing.T) {
+	image, private, partial, malformed := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	mustWrite(t, filepath.Join(image, "a"), "original image")
+	state := copyState{Phase: "staging", Owner: copyOwner("a"), Stage: copyStagePrefix + strings.Repeat("1", 32)}
+	writeFixtureCopyState(t, private, state)
+	mustWrite(t, filepath.Join(private, state.Stage, "old"), "incomplete staging")
+	if err := populateVolume(private, image, mountSpec{owner: copyOwner("b")}); err == nil || !strings.Contains(err.Error(), "original image") {
+		t.Fatalf("another image adopted staged data: %v", err)
+	}
+	if err := populateVolume(private, image, mountSpec{noCopy: true}); err == nil {
+		t.Fatal("NoCopy allowed a mount with an outstanding staged copy")
+	}
+	assertVolumeFile(t, private, filepath.Join(state.Stage, "old"), "incomplete staging")
+	if err := populateVolume(private, image, mountSpec{owner: state.Owner}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(private, state.Stage)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("private staging remains after recovery: %v", err)
+	}
+	assertVolumeFile(t, private, "a", "original image")
+
+	state.Phase = "publishing"
+	writeFixtureCopyState(t, partial, state)
+	mustWrite(t, filepath.Join(partial, "a"), "already published")
+	mustWrite(t, filepath.Join(partial, state.Stage, "b"), "not yet published")
+	mustWrite(t, filepath.Join(malformed, copyMarker), "done\n{\"partial\":")
+	mustWrite(t, filepath.Join(malformed, "a"), "previous root bytes")
+	for _, candidate := range []mountSpec{{owner: state.Owner}, {owner: copyOwner("b")}, {noCopy: true}} {
+		if err := populateVolume(partial, image, candidate); err == nil || !strings.Contains(err.Error(), "interrupted publication") {
+			t.Fatalf("partly published volume was accepted: %v", err)
+		}
+		if err := populateVolume(malformed, image, candidate); err == nil || !strings.Contains(err.Error(), "invalid or interrupted") {
+			t.Fatalf("malformed marker was accepted: %v", err)
+		}
+	}
+	assertVolumeFile(t, partial, "a", "already published")
+	assertVolumeFile(t, partial, filepath.Join(state.Stage, "b"), "not yet published")
+	assertVolumeFile(t, malformed, "a", "previous root bytes")
+}
+
+func TestConcurrentVolumeCopiesWaitAndKeepOneImage(t *testing.T) {
+	volume, first, second := t.TempDir(), t.TempDir(), t.TempDir()
+	mustWrite(t, filepath.Join(first, "shared"), "first")
+	mustWrite(t, filepath.Join(first, "first-only"), "first")
+	mustWrite(t, filepath.Join(second, "shared"), "second")
+	mustWrite(t, filepath.Join(second, "second-only"), "second")
+	marker, err := lockVolume(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer marker.Close()
+	started := make(chan struct{}, 2)
+	done := make(chan error, 2)
+	for i, source := range []string{first, second} {
+		go func() {
+			started <- struct{}{}
+			done <- populateVolume(volume, source, mountSpec{owner: copyOwner([]string{"a", "b"}[i])})
+		}()
+	}
+	<-started
+	<-started
+	select {
+	case err := <-done:
+		t.Fatalf("contender skipped the held volume lock: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	if err := marker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("copy did not finish after releasing the lock")
+		}
+	}
+	winner, err := os.ReadFile(filepath.Join(volume, "shared"))
+	if err != nil || string(winner) != "first" && string(winner) != "second" {
+		t.Fatalf("unexpected winner %q, %v", winner, err)
+	}
+	assertVolumeFile(t, volume, string(winner)+"-only", string(winner))
+	entries, err := os.ReadDir(volume)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("images were combined: %v, %v", entries, err)
+	}
+}
+
+func TestVolumePublicationNeverReplacesDestination(t *testing.T) {
+	root := t.TempDir()
+	source, dest := filepath.Join(root, "staged"), filepath.Join(root, "external")
+	mustWrite(t, source, "staged image")
+	mustWrite(t, dest, "external")
+	if err := renameIntoVolume(source, dest); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("unexpected publication result: %v", err)
+	}
+	assertVolumeFile(t, root, "staged", "staged image")
+	assertVolumeFile(t, root, "external", "external")
+}
+
+func writeFixtureCopyState(t *testing.T, volume string, state copyState) {
+	t.Helper()
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(volume, copyMarker), string(data))
+}
+
+func assertVolumeFile(t *testing.T, root, name, want string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, name))
+	if err != nil || string(data) != want {
+		t.Fatalf("%s = %q, want %q, error %v", name, data, want, err)
+	}
+}
