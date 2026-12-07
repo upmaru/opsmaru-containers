@@ -272,16 +272,35 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
           %{"Type" => "tmpfs", "Target" => "/cache", "ReadOnly" => true}
         ] do
       assert {:error, 400, _} =
-               Translate.prepare(create_body(%{"Mounts" => [bad]}), nil, false, nil, true)
+               Translate.prepare(create_body(%{"Mounts" => [bad]}), nil, false, nil, mounts: true)
     end
 
     input = create_body(%{"Binds" => ["/host:/base:ro", "data:/base/subdir"]})
-    assert {:ok, prepared} = Translate.prepare(input, &{:ok, &1}, false, nil, true)
+    assert {:ok, prepared} = Translate.prepare(input, &{:ok, &1}, false, nil, mounts: true)
 
     assert {:error, 400, "native engine cannot honour: overlapping mount target /base/subdir"} =
              Translate.finish(prepared, image(%{}))
 
     assert {:error, 400, _} = MountRequest.prepare(%{}, %{"Tmpfs" => %{"/tmp" => "noexec"}})
+  end
+
+  test "mount and attach admission opt in independently" do
+    input = create_body(%{"Binds" => ["shared_data:/shared"]}) |> Map.put("Tty", true)
+
+    assert {:error, 400, "native engine cannot honour: Tty"} =
+             Translate.prepare(input, nil, false, nil, mounts: true)
+
+    assert {:error, 400, _} =
+             Translate.prepare(input, nil, false, nil, attach: true)
+
+    assert {:ok, prepared} =
+             Translate.prepare(input, nil, false, nil, mounts: true, attach: true)
+
+    assert prepared.top["Tty"]
+    assert prepared.mount_plan
+
+    assert {:error, 400, "native engine cannot honour: Tty"} =
+             Translate.finish(prepared, image(%{}), Target.default_log(), "unqualified")
   end
 
   test "stages a V2 mount alongside a health check and a published port", fixture do
@@ -294,7 +313,7 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     source = put_in(image(%{})["Config"]["Healthcheck"], %{"StartInterval" => 3_000_000})
     health_shim = fixture.native.init["aarch64"]
 
-    assert {:ok, prepared} = Translate.prepare(input, nil, true, "1.43", true)
+    assert {:ok, prepared} = Translate.prepare(input, nil, true, "1.43", mounts: true)
     assert {:ok, translated} = Translate.finish(prepared, source)
     assert {:ok, healthy} = HealthRequest.apply(translated, prepared.health, source, health_shim)
 
@@ -691,7 +710,9 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
   end
 
   defp translate(input, image_volumes) do
-    assert {:ok, prepared} = Translate.prepare(input, &{:ok, "/mapped" <> &1}, false, nil, true)
+    assert {:ok, prepared} =
+             Translate.prepare(input, &{:ok, "/mapped" <> &1}, false, nil, mounts: true)
+
     assert {:ok, translated} = Translate.finish(prepared, image(image_volumes))
     translated
   end

@@ -36,6 +36,7 @@ defmodule Opsmaru.Containers.Native.Translate do
   @init "/.opsmaru/init"
   @reserved "/.opsmaru"
   @networks ["", "default", "bridge"]
+  @attach_fields ~w(AttachStdin OpenStdin StdinOnce Tty)
 
   @doc "The table class of a field, such as `\"HostConfig.Memory\"`."
   def class(field), do: Map.get(@classes, field)
@@ -72,13 +73,18 @@ defmodule Opsmaru.Containers.Native.Translate do
         map_source,
         allow_managed? \\ false,
         health_version \\ nil,
-        allow_mounts? \\ false
+        options \\ []
       ) do
     with {:ok, normalised} <- normalise_or_400(body),
          managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
          port_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
-         {:ok, translated, mount_plan} <- mount_plan(normalised, allow_mounts?),
-         :ok <- refused(refusals(translated, managed?, port_fields, health_version != nil)),
+         {:ok, translated, mount_plan} <-
+           mount_plan(normalised, Keyword.get(options, :mounts, false)),
+         attach_fields = if(Keyword.get(options, :attach, false), do: @attach_fields, else: []),
+         :ok <-
+           refused(
+             refusals(translated, managed?, port_fields, health_version != nil, attach_fields)
+           ),
          {:ok, health} <- HealthRequest.prepare(normalised.top, health_version),
          {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, allow_managed?),
          :ok <- image_given(normalised.top["Image"]),
@@ -145,16 +151,22 @@ defmodule Opsmaru.Containers.Native.Translate do
   body's `max-size` and `max-file` override one by one, as dockerd merges
   its `log-opts`.
   """
-  def finish(%{top: top, host: host} = prepared, image, log \\ Target.default_log()) do
+  def finish(
+        %{top: top, host: host} = prepared,
+        image,
+        log \\ Target.default_log(),
+        shim_digest \\ nil
+      ) do
     image_config = image["Config"] || %{}
 
-    with {:ok, process} <- process(top, host, image_config),
+    with {:ok, attach} <- attach_spec(top, shim_digest),
+         {:ok, process} <- process(top, host, image_config),
          {:ok, ports} <-
            PortRequest.plan(prepared.ports, top["ExposedPorts"], image_config["ExposedPorts"]),
          {:ok, mount_plan} <- completed_mounts(prepared, image) do
       {:ok,
        %{
-         spec: Map.put(process.spec, "log", log(host["LogConfig"], log)),
+         spec: process.spec |> Map.put("log", log(host["LogConfig"], log)) |> Map.merge(attach),
          hostname: present(top["Hostname"]),
          config: oci() |> Map.merge(limits(host)) |> Map.merge(Ports.config(ports)),
          devices:
@@ -184,6 +196,31 @@ defmodule Opsmaru.Containers.Native.Translate do
 
   @doc "The image reference of a prepared body."
   def image(%{top: top}), do: top["Image"]
+
+  defp attach_spec(top, digest) do
+    requested = Enum.filter(@attach_fields, &(top[&1] == true))
+
+    cond do
+      requested == [] ->
+        {:ok, %{}}
+
+      Target.attach_supported?(digest) ->
+        enabled =
+          for {key, field} <- [
+                {"tty", "Tty"},
+                {"open_stdin", "OpenStdin"},
+                {"stdin_once", "StdinOnce"}
+              ],
+              top[field] == true,
+              into: %{},
+              do: {key, true}
+
+        {:ok, Map.put(enabled, "version", 2)}
+
+      true ->
+        refused(requested)
+    end
+  end
 
   defp image_given(image) when is_binary(image) and image != "", do: :ok
   defp image_given(_), do: {:error, 400, "native engine: a create needs an Image"}
@@ -243,14 +280,17 @@ defmodule Opsmaru.Containers.Native.Translate do
          %{top: top, host: host, net: net, unknown: unknown},
          managed? \\ false,
          port_fields \\ [],
-         health? \\ false
+         health? \\ false,
+         attach_fields \\ []
        ) do
     fields =
-      by_class(top, "") ++
+      by_class(top, "", attach_fields) ++
         by_class(host, "HostConfig.", port_fields) ++
         by_class(net, "NetworkingConfig.") ++
         for({field, value} <- unknown, not default?(field, value), do: field) ++
-        values(top, host, net, managed?) ++ health_refusal(top, health?)
+        values(top, host, net, managed?) ++
+        health_refusal(top, health?) ++
+        for(field <- attach_fields, top[field] not in [nil, false, true], do: field)
 
     fields |> Enum.uniq() |> Enum.sort()
   end
@@ -708,13 +748,13 @@ defmodule Opsmaru.Containers.Native.Translate do
     %{
       "Domainname" => "",
       "User" => process.spec["user"],
-      "AttachStdin" => false,
+      "AttachStdin" => top["AttachStdin"] == true,
       "AttachStdout" => top["AttachStdout"] == true,
       "AttachStderr" => top["AttachStderr"] == true,
       "ExposedPorts" => docker_exposed_ports(top, config, ports),
-      "Tty" => false,
-      "OpenStdin" => false,
-      "StdinOnce" => false,
+      "Tty" => top["Tty"] == true,
+      "OpenStdin" => top["OpenStdin"] == true,
+      "StdinOnce" => top["StdinOnce"] == true,
       "Env" => process.env,
       "Cmd" => process.cmd,
       "Image" => top["Image"],

@@ -54,6 +54,15 @@ defmodule Opsmaru.Containers.Native.Target do
                    ) || []
                  end)
 
+  # Interactive attach is enabled only for the exact measured shim.
+  @attach_digests File.read!(@readme)
+                  |> String.split("\n")
+                  |> Enum.flat_map(fn line ->
+                    Regex.run(~r/\ANative attach V2: \x60([0-9a-f]{64})\x60\z/, line,
+                      capture: :all_but_first
+                    ) || []
+                  end)
+
   # The shim's own bounds for rotation (`priv/native_init/spec.go`).
   @min_log_size 4_096
   @max_log_files 10_000
@@ -121,6 +130,13 @@ defmodule Opsmaru.Containers.Native.Target do
 
   def mounts_supported?(%{sha256: digest}), do: digest in @mount_digests
   def mounts_supported?(_), do: false
+
+  @doc false
+  def attach_supported?(digest), do: Enum.member?(@attach_digests, digest)
+
+  @doc false
+  def attach_configured?(%__MODULE__{init: init}),
+    do: Enum.any?(init, fn {_, shim} -> attach_supported?(shim.sha256) end)
 
   @doc false
   def default_log, do: @default_log

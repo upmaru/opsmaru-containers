@@ -211,11 +211,11 @@ Output from a TTY container is also written to the log records as stdout, so `do
 
 1. answers the attach at once with the upgrade, as dockerd does, and registers it under `:global` by container ID, as attached exec is registered (N9). It reads up to 64 KiB of the client's stdin into a buffer and then stops reading, so the client's writes wait on the socket rather than being dropped;
 2. at start, when an attach with stdin is registered for the container, pushes `/.opsmaru/state/start.json` (`{"await_attach": true}`) before the Incus start. The shim then prepares the child's terminal or pipes but does not `execve` the child until the first connection to the attach socket, or until 10 s have passed, after which it starts the child anyway and records `attach_timeout` in the run record. A start with no attach registered pushes `{"await_attach": false}`;
-3. once the start has returned, opens the Incus exec of `/.opsmaru/init attach`, retrying while the instance is still starting, writes the buffered stdin and the client's terminal size, and then relays both ways.
+3. once Incus acknowledges the instance start, opens the Incus exec of `/.opsmaru/init attach` before waiting for the shim's run record. The library passes the expected run (the previous persisted run plus one, or 1 when there is no previous record). The helper waits up to 10 seconds for the socket and bounds its handshake to 2 seconds. The socket verifies that run before granting I/O or resize. The library does not resubmit an exec with an uncertain outcome. Once connected, it writes the buffered stdin and terminal size and relays both ways.
 
-Because the child has not run before the attach connects, no output is produced that the attach could miss, and stdin typed before the start reaches the child in order. `docker start -a -i` on an existing container takes the same path. An attach to a container that is already running connects straight to the socket and, as in Docker, sees only output from then on.
+Because the child has not run before the attach connects, no output is produced that the attach could miss, and stdin typed before the start reaches the child in order. `docker start -a -i` on an existing container takes the same path. An attach to a running container binds to the current unfinished run and sees only output from then on. A known restart delay is refused. If the run changes before the socket handshake, the helper fails without attaching to the next run. Resize is scoped to a pending or active TTY attach for that run.
 
-Container `resize` and attach with stdin move from refused to translated in the route table. `attach/ws` stays refused.
+Closed-stdin non-TTY attach continues to follow log output. The route and create-field tables keep their existing classifications until the measured shim is qualified for container `resize` and stdin attach. `attach/ws` stays refused.
 
 - **Why in this change:** a nested container cannot join a native project's networks (decision 1), so without this, `docker compose run`, which attaches stdin and by default a TTY, would have no engine to run in once a project is native. Zack chose to include it (2026-12-05).
 
@@ -249,7 +249,7 @@ A host can enable the translated route with `events: true` on its native target.
 
 ### 13. Shim spec version 2
 
-`spec.json` gains `files`, `mounts`, `dns`, `healthcheck`, `restart`, `tty` and `open_stdin`, and becomes version 2. `run.json` gains `restarting`, `restart_count` and `attach_timeout`, and the shim adds `exits.log` (decision 10), reads `start.json` (decision 11), and accepts the bounded secondary NIC control request (decision 3). The shim refuses a spec version it does not know. The library writes version 2 for new containers and keeps reading version 1 run records, so containers created by the native change keep working with their own shim (N4: a container keeps its shim for life). The README's digests and `check:init` cover the new build.
+`spec.json` gains `files`, `mounts`, `dns`, `healthcheck`, `restart`, `tty`, `open_stdin` and `stdin_once`, and becomes version 2. `run.json` gains `restarting`, `restart_count` and `attach_timeout`, and the shim adds `exits.log` (decision 10), reads `start.json` (decision 11), and accepts the bounded secondary NIC control request (decision 3). The shim refuses a spec version it does not know. The library writes version 2 for new containers and keeps reading version 1 run records, so containers created by the native change keep working with their own shim (N4: a container keeps its shim for life). The README's digests and `check:init` cover the new build.
 
 ### 14. Translation table
 
