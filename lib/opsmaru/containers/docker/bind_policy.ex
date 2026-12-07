@@ -133,10 +133,12 @@ defmodule Opsmaru.Containers.Docker.BindPolicy do
 
   defp list(_, _), do: invalid()
 
-  defp optional_object(nil), do: {:ok, nil}
-  defp optional_object(value), do: object(value)
+  @doc false
+  def optional_object(nil), do: {:ok, nil}
+  def optional_object(value), do: object(value)
 
-  defp object(%OrderedObject{values: values} = object) do
+  @doc false
+  def object(%OrderedObject{values: values} = object) do
     keys = Enum.map(values, &elem(&1, 0))
 
     if Enum.all?(keys, &Regex.match?(~r/\A[\x20-\x7E]*\z/, &1)) and
@@ -147,11 +149,12 @@ defmodule Opsmaru.Containers.Docker.BindPolicy do
     end
   end
 
-  defp object(_), do: invalid()
+  def object(_), do: invalid()
 
-  defp field(nil, _), do: nil
+  @doc false
+  def field(nil, _), do: nil
 
-  defp field(%OrderedObject{values: values}, name) do
+  def field(%OrderedObject{values: values}, name) do
     Enum.find_value(values, fn {key, value} -> if String.downcase(key) == name, do: {value} end)
     |> case do
       {value} -> value

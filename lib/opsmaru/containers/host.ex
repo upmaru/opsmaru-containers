@@ -13,10 +13,14 @@ defmodule Opsmaru.Containers.Host do
   @callback map_bind_source(Context.t(), String.t()) :: {:ok, String.t()} | :deny
 
   @doc """
-  Chooses the engine for a container or network create.
+  Chooses the engine for a container, network or volume create.
 
   The request is the classified request with `:route` and the decoded create
-  body under `:body`. It runs under the admission deadline. A missing
+  body under `:body`. Container creates also carry `:references`, a list of
+  resolved `t:Opsmaru.Containers.Native.create_reference/0` entries. Missing references
+  have no canonical name or ID. Reference reads and selection share the
+  admission deadline. The selected engine must match resolved ownership.
+  A missing
   callback, a failing or late answer, or any value other than `:native`
   selects `:nested`.
   """

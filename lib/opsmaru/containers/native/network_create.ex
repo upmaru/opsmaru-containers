@@ -56,6 +56,31 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
     end
   end
 
+  def reference_claims(config) do
+    Enum.reduce_while(config, {:ok, []}, fn
+      {@pending <> _ = key, encoded}, {:ok, claims} ->
+        case reference_claim(key, encoded) do
+          {:ok, claim} -> {:cont, {:ok, [claim | claims]}}
+          :error -> {:halt, unavailable("stored network reservation cannot be verified")}
+        end
+
+      _, acc ->
+        {:cont, acc}
+    end)
+  end
+
+  defp reference_claim(key, encoded) when is_binary(encoded) do
+    with {:ok, %{"name" => name}} when is_binary(name) <- Jason.decode(encoded),
+         true <- reservation_key(name) == key,
+         {:ok, claim} <- decode(encoded, name) do
+      {:ok, Map.take(claim, [:id, :name])}
+    else
+      _ -> :error
+    end
+  end
+
+  defp reference_claim(_, _), do: :error
+
   defp matches_reservation?({@pending <> _key, encoded}, reference) when is_binary(encoded) do
     case Jason.decode(encoded) do
       {:ok, %{"name" => name, "id" => id}} -> reference in [name, id]
