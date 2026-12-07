@@ -152,6 +152,17 @@ differential? =
       raise "Set OPSMARU_COMPOSE_DIFFERENTIAL=isolated to opt in"
   end
 
+compose_projects =
+  if differential? do
+    nonce = fetch!.("OPSMARU_COMPOSE_NONCE")
+
+    unless Regex.match?(~r/\A[a-z0-9]{8,24}\z/, nonce) do
+      raise "Compose differential requires an unused 8–24 character lowercase alphanumeric nonce"
+    end
+
+    %{nested: "ocref-n-" <> nonce, native: "ocref-i-" <> nonce}
+  end
+
 [{_, der, _}] =
   :public_key.pem_decode(File.read!(Path.join(conf, "servercerts/#{remote}.crt")))
 
@@ -296,6 +307,7 @@ if differential? do
     version: 1,
     nested_project: engine_project,
     native_project: native_project,
+    compose_projects: compose_projects,
     shim: native.init["aarch64"].sha256
   }
 
@@ -344,7 +356,8 @@ for engine <- [:nested, :native] do
         {passive_host, {passive, engine}, nil}
 
       {true, :native} ->
-        {native_host, {context, engine}, {native, ownership_path}}
+        placed = %{context | compose_placements: %{compose_projects.native => :native}}
+        {native_host, {placed, engine}, {native, ownership_path}}
 
       {false, _} ->
         {native_host, {context, engine}, nil}

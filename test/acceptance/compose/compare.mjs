@@ -249,19 +249,27 @@ function readManifest(path) {
   assert.equal(fixture.version, 1);
   assert.deepEqual([fixture.native_project, fixture.nested_project].sort(), allowed);
   assert.match(fixture.shim, fullID);
+  const nonce = fixture.compose_projects?.native?.match(/^ocref-i-([a-z0-9]{8,24})$/)?.[1];
+  assert.ok(nonce && fixture.compose_projects.nested === `ocref-n-${nonce}`, "invalid fixture Compose projects");
   return fixture;
 }
 
-function preflight(directory) {
+function preflight(directory, nestedProject, nativeProject) {
   privateFixture(directory, (stat) => stat.isDirectory(), 0o700);
   const nested = privateFixture(join(directory, "nested.sock"), (stat) => stat.isSocket(), 0o600);
   const native = privateFixture(join(directory, "native.sock"), (stat) => stat.isSocket(), 0o600);
   assert.notEqual(nested.ino, native.ino, "differential endpoints alias the same socket");
-  readManifest(join(directory, "compose-differential.json"));
+  const fixture = readManifest(join(directory, "compose-differential.json"));
+  if (nestedProject) matchProjects(fixture, nestedProject, nativeProject);
+}
+
+function matchProjects(fixture, nested, native) {
+  assert.deepEqual(fixture.compose_projects, { nested, native }, "listener and runner Compose projects differ");
 }
 
 function verify(out, manifest, ownership, nestedProject, nativeProject) {
   const fixture = readManifest(manifest);
+  matchProjects(fixture, nestedProject, nativeProject);
   const nested = validateLane(join(out, "nested"), nestedProject);
   const native = validateLane(join(out, "native"), nativeProject);
   assert.deepEqual(nested.ps, native.ps);
@@ -281,7 +289,7 @@ function verify(out, manifest, ownership, nestedProject, nativeProject) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, ...args] = process.argv.slice(2);
-  if (command === "preflight" && args.length === 1) preflight(...args);
+  if (command === "preflight" && [1, 3].includes(args.length)) preflight(...args);
   else if (command === "verify" && args.length === 5) verify(...args);
-  else throw new Error("Usage: compare.mjs preflight DIR | verify OUT MANIFEST OWNERSHIP NESTED_PROJECT NATIVE_PROJECT");
+  else throw new Error("Usage: compare.mjs preflight DIR [NESTED_PROJECT NATIVE_PROJECT] | verify OUT MANIFEST OWNERSHIP NESTED_PROJECT NATIVE_PROJECT");
 }

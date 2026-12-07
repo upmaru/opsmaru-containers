@@ -140,11 +140,13 @@ test("live command preflight recognizes separate owner-private sockets", async (
     }
     const manifest = join(scratch, "compose-differential.json");
     writeFileSync(manifest, JSON.stringify({ version: 1, nested_project: "macus-docker-spike",
-      native_project: incusProject, shim }));
+      native_project: incusProject, shim, compose_projects: { nested: "ocref-n-01234567", native: project } }));
     const cli = fileURLToPath(new URL("compare.mjs", import.meta.url));
-    const run = () => spawnSync(process.execPath, [cli, "preflight", scratch], { encoding: "utf8" });
+    const run = (native = project) => spawnSync(process.execPath,
+      [cli, "preflight", scratch, "ocref-n-01234567", native], { encoding: "utf8" });
     const result = run();
     assert.equal(result.status, 0, result.stderr);
+    assert.match(run("ocref-i-another1").stderr, /listener and runner Compose projects differ/);
     chmodSync(join(scratch, "native.sock"), 0o644);
     assert.match(run().stderr, /expected an owner-private fixture/);
   } finally {

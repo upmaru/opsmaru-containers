@@ -83,7 +83,10 @@ exist yet. Configure the native workload project before starting the listener.
 - A ZFS pool supporting shifted custom filesystem volumes
 
 Run [the listener](../../../scripts/acceptance/native_listener.exs) with its
-documented environment and these additional variables. The reference project
+documented environment and these additional variables. Set
+`OPSMARU_COMPOSE_NONCE` to the same unused 8–24 character lowercase
+alphanumeric nonce in both shells. The native socket uses that exact Compose
+project in the library's trusted placement map. The reference project
 uses `host-gateway`, so supply the observed IPv4 address of the inherited
 bridge to its native target.
 
@@ -102,8 +105,7 @@ failed prerequisite. The fixture uses the product's digest allowlist.
 
 From another shell with the same isolated flags and listener directory, set
 `OPSMARU_DOCKER_CLI` and `OPSMARU_DOCKER_PLUGIN_DIR` to the independent pinned
-binaries, `OPSMARU_COMPOSE_NONCE` to an unused 8–24 character lowercase
-alphanumeric nonce, and `OPSMARU_COMPOSE_OUT` to a new absolute directory.
+binaries and `OPSMARU_COMPOSE_OUT` to a new absolute directory.
 
 ```sh
 mise exec -- sh test/acceptance/compose/differential.sh --dry-run

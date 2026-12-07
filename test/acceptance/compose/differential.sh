@@ -39,7 +39,7 @@ fi
 [ "$#" -eq 0 ] || die "Usage: differential.sh [--dry-run]"
 
 [ -x "$cli" ] && [ -x "$plugins/docker-compose" ] || die "Missing pinned Docker or Compose executable"
-node "$here/compare.mjs" preflight "$directory"
+node "$here/compare.mjs" preflight "$directory" "$nested_project" "$native_project"
 mkdir -m 700 "$out" || die "The differential requires a fresh output directory"
 
 proxy_paths=$(mktemp -d "${TMPDIR:-/tmp}/ocd.XXXXXX")
