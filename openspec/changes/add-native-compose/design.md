@@ -292,10 +292,6 @@ Evidence follows N15:
 - **[Cross-engine projects]** → Engine affinity refuses a Compose project that mixes engines. A host whose policy can send one service nested and another native gets a clear refusal, not a broken project.
 - **[More Incus objects]** → Each Compose network is a Linux bridge and each volume a dataset in the guest. `docker network prune` and `volume prune` clean them as on Docker.
 
-## Open Questions
-
-- Whether `nat=true` proxies can listen on a wildcard address (task 2.5).
-
 ## Planning history
 
 - **2026-12-05, this design:** written after Zack asked whether Compose could also run natively, on top of the native change as of PR #11 (`0248626`). Not yet qualified: task 2 gates translation.
