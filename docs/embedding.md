@@ -459,7 +459,8 @@ its first start.
 
 - **Engine image:** a native container's image is copied out of dockerd
   with `skopeo`, unpacked with `umoci` inside the engine instance, and
-  uploaded to the native project. The engine image needs both tools.
+  uploaded to the native project. The engine image also needs GNU tar
+  with extended attribute support to preserve `user.*` on the rootfs.
 - **Incus:** the server needs the `instance_oci` API extension. The
   acceptance run used Incus 7.0.1.
 - **Root size:** the library sets none, so the native project's default

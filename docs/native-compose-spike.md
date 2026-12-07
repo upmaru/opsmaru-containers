@@ -134,6 +134,36 @@ The VM stopped normally and both scoped jobs were unloaded. This fixture
 copies a single regular file. Recursive metadata, symlinks, extended
 attributes and interrupted copy-up remain in production task 4.2.
 
+### Combined Docker mount candidate
+
+The Docker API run used combined candidate `f797e6a` on the published
+`exos-26.05-lts-2` appliance with Incus 7.0.2 and Docker Engine 29.10.0.
+The arm64 init SHA-256 was
+`2d74f62d82a418a66f4c66bab7325b41acdb15fe8ae73f60fd20bf8683056a22`.
+The scratch listener explicitly admitted that digest for mounts.
+
+- Two native Docker starts waited on one held `flock` and returned 204
+  after release. Both saw the same winning file tree and hard-link inode
+  through disjoint UID/GID maps. The read-only target rejected writes, and
+  a write through the other target survived stopping and restarting a peer.
+- An explicit 4 MiB tmpfs had mode 0700. The explicit 10 MiB and default
+  64 MiB `/dev/shm` mounts both had mode 1777. `NoCopy` left an empty
+  target unpopulated, and prepopulated external volume data survived start.
+- A matching owner resumed an interrupted staging copy. A different owner,
+  `NoCopy`, and malformed or publishing markers produced errors recorded
+  in the V2 run record. The failed starts preserved the existing bytes.
+- Two image handoff gaps kept the full mount qualification open. The pinned
+  nested image had both binary and empty `user.*` xattrs. The unmounted
+  native root lacked both before the shim read the image file. The
+  image-declared `/srv/anon` contained a seed file in the pinned layer.
+  The live mount table showed an OCI tmpfs covering that path underneath
+  the shim's ZFS bind. The anonymous volume contained only its copy marker.
+
+Both disposable projects were removed, the default registry matched its
+baseline, and normal shutdown unloaded both scoped Macus jobs. The image
+handoff changes still need a follow-up run for xattrs and image-declared
+volume contents. Production tasks 4.2 and 6.2 remain open.
+
 ## Ordinary bridge isolation on published exOS LTS
 
 The 2026-12-07 IPv4 run used a fresh Apple Silicon VM booting

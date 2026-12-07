@@ -57,7 +57,10 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
       ScriptedIncus.target(
         instances: [stopped_static()],
         images: [
-          %{"fingerprint" => "fixture-image", "properties" => %{Images.property() => @image_id}}
+          %{
+            "fingerprint" => "fixture-image",
+            "properties" => Images.handoff_properties(@image_id)
+          }
         ]
       )
 
