@@ -2,7 +2,7 @@
 
 ## Context
 
-**Planning status.** The Alpine probe established that Incus refuses a project-owned Linux bridge. The exOS LTS follow-up verified host-owned managed bridges, project attachment allowlists, an IPv4 ACL with explicit same-subnet rules, and live address activation by a mapped-root OCI fixture. Decision 2 adopts that network model. The production shim activation gate and the remaining [qualification tasks](tasks.md#2-qualification-spike) stay open. The [spike evidence](../../../docs/native-compose-spike.md) records the controls and limits.
+**Planning status.** The Alpine probe established that Incus refuses a project-owned Linux bridge. The exOS LTS follow-up verified host-owned managed bridges, project attachment allowlists, an IPv4 ACL with explicit same-subnet rules, and live address activation by a mapped-root OCI fixture. Decision 2 adopts that network model. The production shim passed the IPv4 activation gate, and the service DNS probe passed on exOS LTS. The remaining [qualification tasks](tasks.md#2-qualification-spike) stay open. The [spike evidence](../../../docs/native-compose-spike.md) records the controls and limits.
 
 See [proposal.md](proposal.md) and the change this builds on, [add-native-oci-engine](../add-native-oci-engine/design.md) (called "the native change" below; its decisions are cited as N1 to N15). The native change runs a container as an Incus OCI application container with the library's init shim as its entrypoint. It routes container-scoped requests per container, and leaves networks, volumes and events on the nested engine. Its non-goals included Compose, because Compose needs those.
 
