@@ -36,6 +36,9 @@ defmodule Opsmaru.Containers.Docker.Routing do
   def route(%{route: route}, _, _) when not is_map_key(route, "native"), do: :nested
   def route(%{route: %{"native" => %{"class" => "reserved"}}}, _, _), do: :nested
 
+  # Dockerd must validate the original event request before Plug can merge.
+  def route(%{route: %{"path" => "/events"}}, _, _), do: :nested
+
   def route(%{route: %{"path" => "/networks/create"}}, _, _), do: :nested
 
   def route(%{route: %{"path" => "/networks/prune"}} = admission, _, deadline) do

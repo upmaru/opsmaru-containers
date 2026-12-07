@@ -2,7 +2,7 @@ defmodule Opsmaru.Containers.Native.Volumes do
   @moduledoc false
 
   alias Opsmaru.Containers.Docker.{EngineRequest, Version}
-  alias Opsmaru.Containers.Native.{Networks, Volume}
+  alias Opsmaru.Containers.Native.{Events, Networks, Volume}
 
   @list_filters ~w(name driver label dangling)
   @prune_filters ~w(all label label!)
@@ -15,8 +15,10 @@ defmodule Opsmaru.Containers.Native.Volumes do
   def create(context, fields, maximum, deadline) do
     with :ok <- local_driver(fields),
          {:ok, volume} <- prepare(fields) do
-      serialize(context, volume.name, deadline, fn ->
-        provision(context, volume, maximum, deadline)
+      operation = fn -> provision(context, volume, maximum, deadline) end
+
+      Events.with_activity(context, deadline, fn ->
+        serialize(context, volume.name, deadline, operation)
       end)
     end
   end

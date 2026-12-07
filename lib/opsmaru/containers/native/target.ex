@@ -65,6 +65,7 @@ defmodule Opsmaru.Containers.Native.Target do
     :init,
     :network_registry,
     :storage_pool,
+    events?: false,
     ports: @default_ports,
     log: @default_log,
     backend: Opsmaru.Containers.Native.Incus
@@ -79,6 +80,7 @@ defmodule Opsmaru.Containers.Native.Target do
           log: log(),
           network_registry: NetworkRegistry.t() | nil,
           storage_pool: String.t() | nil,
+          events?: boolean(),
           ports: Range.t(),
           backend: module()
         }
@@ -99,6 +101,8 @@ defmodule Opsmaru.Containers.Native.Target do
       project whose native network access the host has explicitly enabled.
     * `:storage_pool` - the optional Incus storage pool for native volumes.
       It must be a nonempty pool name if provided.
+    * `:events` - opt in to explicit native event collection. Building a
+      target never opens a subscription.
     * `:ports` - an ascending, contiguous range within 1–65535 for ephemeral
       published ports. Defaults to 49153–60999.
   """
@@ -143,8 +147,10 @@ defmodule Opsmaru.Containers.Native.Target do
       when is_map(init) and map_size(init) > 0 and is_list(options) do
     storage_pool = Keyword.get(options, :storage_pool)
     ports = Keyword.get(options, :ports, @default_ports)
+    events? = Keyword.get(options, :events, false)
 
-    with {:ok, log} <- log_option(Keyword.get(options, :log, %{})),
+    with :ok <- validate_events(events?),
+         {:ok, log} <- log_option(Keyword.get(options, :log, %{})),
          :ok <- validate_storage_pool(storage_pool),
          :ok <- validate_ports(ports),
          {:ok, registry} <- NetworkRegistry.new(Keyword.get(options, :network_registry), client),
@@ -154,6 +160,7 @@ defmodule Opsmaru.Containers.Native.Target do
          client: client,
          init: verified,
          log: log,
+         events?: events?,
          network_registry: registry,
          storage_pool: storage_pool,
          ports: ports
@@ -162,6 +169,9 @@ defmodule Opsmaru.Containers.Native.Target do
   end
 
   def build(_, _, _, _), do: {:error, :invalid_native_target}
+
+  defp validate_events(value) when is_boolean(value), do: :ok
+  defp validate_events(_), do: {:error, :invalid_native_events}
 
   defp validate_storage_pool(nil), do: :ok
 
@@ -252,6 +262,7 @@ defmodule Opsmaru.Containers.Native.Target do
           network_registry: registry,
           storage_pool: storage_pool,
           ports: ports,
+          events?: events?,
           backend: backend
         },
         %Incus{
@@ -261,14 +272,15 @@ defmodule Opsmaru.Containers.Native.Target do
       )
       when is_map(init) and map_size(init) > 0 and is_atom(backend) and not is_nil(backend) do
     is_binary(project) and project != "" and project != nested_project and
-      valid_options?(log, storage_pool, ports) and
+      valid_options?(log, storage_pool, ports, events?) and
       Enum.all?(init, &verified?/1) and NetworkRegistry.valid?(registry, workload)
   end
 
   def valid?(_, _), do: false
 
-  defp valid_options?(log, storage_pool, ports) do
-    log?(log) and validate_storage_pool(storage_pool) == :ok and validate_ports(ports) == :ok
+  defp valid_options?(log, storage_pool, ports, events?) do
+    log?(log) and validate_storage_pool(storage_pool) == :ok and validate_ports(ports) == :ok and
+      validate_events(events?) == :ok
   end
 
   defp verified?({architecture, %{path: path, sha256: digest}}) when is_binary(path),
