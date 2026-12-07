@@ -9,9 +9,11 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
   alias Opsmaru.Containers.Native.{
     Container,
+    Endpoints,
     Images,
     Listing,
     Names,
+    Networks,
     Resolver,
     RunRecord,
     Shim,
@@ -37,7 +39,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
   @doc """
   Creates a native container from a create body the host routed to native.
-  Every refusal is decided before the image handoff and the instance create.
+  Body and network admission precede image handoff. Managed endpoints are
+  checked again and their addresses claimed with the stopped instance write.
   """
   def create(%{target: %{native: nil}}, _, _, _, _, _),
     do: {:error, 501, "native engine: the target has no native project"}
@@ -47,7 +50,13 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
     with {:ok, decoded} <- decode(body),
          {:ok, name} <- create_name(query["name"]),
-         {:ok, prepared} <- Translate.prepare(decoded, mapper(host, context, deadline)),
+         {:ok, prepared} <-
+           Translate.prepare(
+             decoded,
+             mapper(host, context, deadline),
+             Networks.configured?(context)
+           ),
+         {:ok, endpoints} <- Endpoints.prepare(prepared, context, body, api_version, deadline),
          {:ok, containers} <- Resolver.containers(context, deadline),
          :nested <- Names.check_native(containers, name, :create),
          :ok <- nested_name(context, name, api_version, deadline),
@@ -61,7 +70,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         image: image,
         image_ref: Translate.image(prepared),
         shim: shim,
-        translated: translated
+        translated: translated,
+        endpoints: endpoints
       }
 
       Container.create(deadline, &create_instance(native, attributes, &1, &2, deadline))
@@ -102,7 +112,17 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
       "start" => false
     }
 
-    case native.backend.create_instance(native.client, body, deadline) do
+    result =
+      Endpoints.claim(attributes.endpoints, native, instance, deadline, fn devices, metadata ->
+        request =
+          body
+          |> Map.update!("devices", &Map.merge(&1, devices))
+          |> Map.update!("config", &Map.merge(&1, metadata))
+
+        native.backend.create_instance(native.client, request, deadline)
+      end)
+
+    case result do
       :ok ->
         push(native, instance, id, attributes.shim, spec, deadline)
 
@@ -117,6 +137,9 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
           {:error, 500,
            "native engine: the instance create outcome is unknown; it was not retried"}
         )
+
+      {:error, _, _} = error ->
+        error
 
       {:error, _} ->
         {:error, 500, "native engine: Incus refused the instance"}
@@ -583,7 +606,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
       "GraphDriver" => %{"Name" => "incus", "Data" => nil},
       "Mounts" => config["Mounts"] || [],
       "Config" => Map.put(config["Config"] || %{}, "Labels", container.labels),
-      "NetworkSettings" => network_settings(host_config["NetworkMode"], state)
+      "NetworkSettings" => network_settings(container, host_config["NetworkMode"], state)
     }
   end
 
@@ -625,14 +648,16 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   defp exec_ids(%{execs: execs}) when map_size(execs) == 0, do: nil
   defp exec_ids(%{execs: execs}), do: Map.keys(execs)
 
-  defp network_settings(mode, state) do
-    networks =
-      case {mode || "bridge", address(state)} do
-        {"none", _} -> %{}
-        {name, address} -> %{name => endpoint(address, state)}
-      end
-
+  defp network_settings(container, mode, state) do
+    networks = container.networks || legacy_networks(mode, state)
     %{"Networks" => networks, "Ports" => %{}, "SandboxID" => "", "SandboxKey" => ""}
+  end
+
+  defp legacy_networks(mode, state) do
+    case {mode || "bridge", address(state)} do
+      {"none", _} -> %{}
+      {name, address} -> %{name => endpoint(address, state)}
+    end
   end
 
   defp address(state) do

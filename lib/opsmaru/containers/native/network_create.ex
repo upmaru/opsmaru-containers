@@ -270,14 +270,79 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
     end
   end
 
-  defp await_network_policy(registry, request, reservation, name, ipam, key, deadline) do
-    desired = %{
+  def endpoint_pool(registry, network, workload, deadline) do
+    with true <- network.bridge in NetworkRegistry.access(workload),
+         false <- NetworkRemove.reserved_id?(workload, network.id),
+         {:ok, %{"config" => config} = bridge, _} <-
+           registry.backend.get_network(registry.client, network.bridge, deadline),
+         ^network <- Networks.owned(bridge, registry.project),
+         true <- restricted_references?(bridge["used_by"], registry.project),
+         {:ok, pool} <- NetworkRequest.endpoint_pool(network.ipam, config),
+         policy =
+           Map.delete(policy(network.bridge, network.ipam, network.internal), @prefix <> "ipam"),
+         true <- requested_bridge?(policy, config),
+         true <- qualified_bridge?(config, network.internal),
+         digest when is_binary(digest) <- config[@prefix <> "request"],
+         true <- Regex.match?(~r/\A[0-9a-f]{64}\z/, digest),
+         expected =
+           acl(
+             registry,
+             %{id: network.id, digest: digest},
+             acl_name(network.bridge),
+             NetworkRequest.subnet(network.ipam),
+             network.internal
+           ),
+         {:ok, current_acl, _} <-
+           registry.backend.get_network_acl(registry.client, expected["name"], deadline),
+         true <- owned_acl?(current_acl, expected) do
+      {:ok, pool}
+    else
+      _ -> unavailable("the current policy for network #{network.name} cannot be verified")
+    end
+  end
+
+  defp restricted_references?(references, project) when is_list(references) do
+    Enum.all?(references, fn
+      reference when is_binary(reference) ->
+        case URI.new(reference) do
+          {:ok, %URI{scheme: nil, host: nil, path: path, query: query}}
+          when is_binary(path) and is_binary(query) ->
+            String.starts_with?(path, ["/1.0/instances/", "/1.0/profiles/"]) and
+              URI.decode_query(query)["project"] == project
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
+    end)
+  end
+
+  defp restricted_references?(_, _), do: false
+
+  defp qualified_bridge?(config, internal?) do
+    config["ipv4.routing"] == "true" and
+      config["ipv4.nat"] == to_string(not internal?) and
+      config["ipv6.address"] == "none" and
+      config["ipv4.dhcp"] in [nil, "", "true"] and
+      config["bridge.driver"] in [nil, "", "native"] and
+      config["bridge.external_interfaces"] in [nil, ""] and
+      config["ipv4.routes"] in [nil, ""]
+  end
+
+  defp policy(name, ipam, internal?) do
+    %{
       (@prefix <> "phase") => "ready",
       (@prefix <> "ipam") => Jason.encode!(ipam),
       "security.acls" => acl_name(name),
       "security.acls.default.ingress.action" => "reject",
-      "security.acls.default.egress.action" => if(request.internal, do: "reject", else: "allow")
+      "security.acls.default.egress.action" => if(internal?, do: "reject", else: "allow")
     }
+  end
+
+  defp await_network_policy(registry, request, reservation, name, ipam, key, deadline) do
+    desired = policy(name, ipam, request.internal)
 
     with {:ok, data, etag} <- registry.backend.get_network(registry.client, name, deadline),
          true <- owned_bridge?(data, registry.project, reservation, name),

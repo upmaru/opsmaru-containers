@@ -24,6 +24,7 @@ defmodule Opsmaru.Containers.Native.NetworkRemove do
   end
 
   def reserved_name?(config, name), do: Enum.any?(pending(config), &(&1.name == name))
+  def reserved_id?(config, id), do: Map.has_key?(config, key(id))
 
   def prune_candidates(networks, query) do
     with {:ok, filters} <- Listing.prune_query(query),
@@ -42,14 +43,20 @@ defmodule Opsmaru.Containers.Native.NetworkRemove do
     registry = context.target.native.network_registry
 
     NetworkRegistry.serialize(registry, deadline, fn ->
-      with {:ok, intent, submit?} <- reserve(registry, network, deadline),
-           :ok <- remove_bridge(registry, intent, submit?, deadline),
-           {:ok, intent, submit_acl?} <- remove_access(registry, intent, deadline),
-           :ok <- remove_acl(registry, intent, submit_acl?, deadline),
-           {:ok, _} <- finish(registry, intent, deadline) do
-        {:ok, 204}
-      end
+      NetworkRegistry.serialize_endpoints(registry, [network.bridge], deadline, fn ->
+        remove_locked(registry, network, deadline)
+      end)
     end)
+  end
+
+  defp remove_locked(registry, network, deadline) do
+    with {:ok, intent, submit?} <- reserve(registry, network, deadline),
+         :ok <- remove_bridge(registry, intent, submit?, deadline),
+         {:ok, intent, submit_acl?} <- remove_access(registry, intent, deadline),
+         :ok <- remove_acl(registry, intent, submit_acl?, deadline),
+         {:ok, _} <- finish(registry, intent, deadline) do
+      {:ok, 204}
+    end
   end
 
   defp reserve(registry, network, deadline) do

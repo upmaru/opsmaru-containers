@@ -176,7 +176,7 @@ defmodule Opsmaru.Containers.Native.Listing do
       "HostConfig" => %{
         "NetworkMode" => get_in(config, ["HostConfig", "NetworkMode"]) || "bridge"
       },
-      "NetworkSettings" => %{"Networks" => %{}},
+      "NetworkSettings" => %{"Networks" => container.networks || %{}},
       "Mounts" => if(is_list(config["Mounts"]), do: config["Mounts"], else: [])
     }
   end

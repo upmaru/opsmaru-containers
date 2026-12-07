@@ -23,7 +23,7 @@ defmodule Opsmaru.Containers.Native.Translate do
             fn field -> field |> String.split(".") |> List.last() end
           )
 
-  alias Opsmaru.Containers.Native.{Signal, Target}
+  alias Opsmaru.Containers.Native.{EndpointRequest, Signal, Target}
 
   @init "/.opsmaru/init"
   @reserved "/.opsmaru"
@@ -55,15 +55,20 @@ defmodule Opsmaru.Containers.Native.Translate do
   Checks a create body before anything is fetched or created: refusals,
   then bind sources through `map_source` (one absolute source to
   `{:ok, mapped}` or `:deny`, or `nil` when the host maps none). Returns
-  `{:ok, prepared}` for `finish/2`, or a Docker-shaped 400.
+  `{:ok, prepared}` for `finish/2`, or a Docker-shaped 400. The native
+  lifecycle allows named networks only with an explicit registry and checks
+  the endpoints separately before image handoff.
   """
-  def prepare(body, map_source) do
+  def prepare(body, map_source, allow_managed? \\ false) do
     with {:ok, normalised} <- normalise_or_400(body),
-         :ok <- refused(refusals(normalised)),
+         managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
+         :ok <- refused(refusals(normalised, managed?)),
          :ok <- image_given(normalised.top["Image"]),
          {:ok, devices, mounts} <- binds(normalised.host, map_source) do
       host = mapped_host(normalised.host, Enum.map(mounts, & &1["Source"]))
-      {:ok, Map.merge(normalised, %{host: host, binds: devices, mounts: mounts})}
+
+      {:ok,
+       Map.merge(normalised, %{host: host, binds: devices, mounts: mounts, managed?: managed?})}
     end
   end
 
@@ -173,13 +178,13 @@ defmodule Opsmaru.Containers.Native.Translate do
 
   # -- Refusals --------------------------------------------------------------
 
-  defp refusals(%{top: top, host: host, net: net, unknown: unknown}) do
+  defp refusals(%{top: top, host: host, net: net, unknown: unknown}, managed? \\ false) do
     fields =
       by_class(top, "") ++
         by_class(host, "HostConfig.") ++
         by_class(net, "NetworkingConfig.") ++
         for({field, value} <- unknown, not default?(field, value), do: field) ++
-        values(top, host, net)
+        values(top, host, net, managed?)
 
     fields |> Enum.uniq() |> Enum.sort()
   end
@@ -204,17 +209,23 @@ defmodule Opsmaru.Containers.Native.Translate do
   def default?(_, value), do: value in [nil, false, 0, "", [], %{}]
 
   # Translated fields whose value native cannot honour.
-  defp values(top, host, net) do
-    (host_values(host) ++
+  defp values(top, host, net, managed?) do
+    (host_values(host, managed?) ++
        top_values(top) ++
-       [{"NetworkingConfig.EndpointsConfig", endpoints?(net["EndpointsConfig"], host)}])
+       network_values(top, host, net, managed?))
     |> Enum.reject(&elem(&1, 1))
     |> Enum.map(&elem(&1, 0))
   end
 
-  defp host_values(host) do
+  defp network_values(top, _, _, true),
+    do: [{"NetworkDisabled", top["NetworkDisabled"] in [nil, false]}]
+
+  defp network_values(_, host, net, false),
+    do: [{"NetworkingConfig.EndpointsConfig", endpoints?(net["EndpointsConfig"], host)}]
+
+  defp host_values(host, managed?) do
     [
-      {"HostConfig.NetworkMode", network_mode(host) != :error},
+      {"HostConfig.NetworkMode", managed? or network_mode(host) != :error},
       {"HostConfig.RestartPolicy", restart?(host["RestartPolicy"])},
       {"HostConfig.LogConfig", log_config(host["LogConfig"], Target.default_log()) != :error},
       {"HostConfig.Binds", binds_valid?(host["Binds"])},

@@ -61,10 +61,11 @@ defmodule Opsmaru.Containers.Native.Networks do
       is_binary(id) and Regex.match?(~r/\A[0-9a-f]{64}\z/, id) and
         bridge == "ocn-" <> binary_part(id, 0, 10)
 
-  defp owned(
-         %{"managed" => true, "type" => "bridge", "name" => bridge, "config" => config},
-         owner
-       ) do
+  @doc false
+  def owned(
+        %{"managed" => true, "type" => "bridge", "name" => bridge, "config" => config},
+        owner
+      ) do
     with %{
            "user.opsmaru.containers.role" => "network",
            "user.opsmaru.containers.phase" => "ready",
@@ -98,7 +99,7 @@ defmodule Opsmaru.Containers.Native.Networks do
     end
   end
 
-  defp owned(_, _), do: nil
+  def owned(_, _), do: nil
 
   defp object(value) when is_binary(value) do
     case Jason.decode(value) do
@@ -253,7 +254,8 @@ defmodule Opsmaru.Containers.Native.Networks do
     end
   end
 
-  defp nested_inspect(context, reference, maximum, deadline) do
+  @doc false
+  def nested_inspect(context, reference, maximum, deadline) do
     encoded = URI.encode(reference, &URI.char_unreserved?/1)
     EngineRequest.json(context, "GET", "/v#{maximum}/networks/#{encoded}", nil, deadline)
   end

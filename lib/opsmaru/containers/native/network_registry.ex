@@ -118,8 +118,29 @@ defmodule Opsmaru.Containers.Native.NetworkRegistry do
 
   @doc false
   def serialize(registry, deadline, fun) do
+    with_lock(registry, :registry, deadline, fun)
+  end
+
+  @doc false
+  def serialize_endpoints(registry, bridges, deadline, fun) do
+    bridges
+    |> Enum.uniq()
+    |> Enum.sort()
+    |> lock_bridges(registry, deadline, fun)
+  end
+
+  defp lock_bridges([], _, _, fun), do: fun.()
+
+  defp lock_bridges([bridge | rest], registry, deadline, fun) do
+    with_lock(registry, {:bridge, bridge}, deadline, fn ->
+      lock_bridges(rest, registry, deadline, fun)
+    end)
+  end
+
+  defp with_lock(registry, scope, deadline, fun) do
     connection = registry.client.connection
-    id = {{__MODULE__, connection.transport, connection.address, registry.project}, self()}
+    key = {__MODULE__, connection.transport, connection.address, registry.project, scope}
+    id = {key, self()}
     nodes = [node() | Node.list()]
 
     cond do
@@ -135,7 +156,7 @@ defmodule Opsmaru.Containers.Native.NetworkRegistry do
 
       true ->
         Process.sleep(min(max(deadline - System.monotonic_time(:millisecond), 0), 20))
-        serialize(registry, deadline, fun)
+        with_lock(registry, scope, deadline, fun)
     end
   end
 
@@ -157,6 +178,8 @@ defmodule Opsmaru.Containers.Native.NetworkIncus do
   alias Opsmaru.Incus.{Error, Model, RequestContext, Response}
 
   def get_project(client, name, deadline), do: get_writable(client, "GetProject", name, deadline)
+
+  def get_profile(client, name, deadline), do: get_resource(client, "GetProfile", name, deadline)
 
   def get_network(client, name, deadline), do: get_resource(client, "GetNetwork", name, deadline)
 
@@ -226,6 +249,14 @@ defmodule Opsmaru.Containers.Native.NetworkIncus do
         _ ->
           :uncertain
       end
+    end
+  end
+
+  def list_leases(client, bridge, deadline) do
+    with {:ok, client} <- scope(client, deadline),
+         {:ok, %Response{metadata: models}} <-
+           Incus.call(client, "GetNetworkLeases", %{"name" => bridge}) do
+      {:ok, Enum.map(models, fn %Model{data: data} -> data end)}
     end
   end
 

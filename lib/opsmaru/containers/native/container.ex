@@ -5,6 +5,8 @@ defmodule Opsmaru.Containers.Native.Container do
   # record. Instances without the role key, or with keys that do not parse,
   # are not native containers and every route ignores them.
 
+  alias Opsmaru.Containers.Native.EndpointRecords
+
   @prefix "user.opsmaru.containers."
   @role @prefix <> "role"
   @exec_prefix @prefix <> "exec."
@@ -23,6 +25,7 @@ defmodule Opsmaru.Containers.Native.Container do
     :init,
     :status,
     :base_image,
+    :networks,
     labels: %{},
     config: %{},
     autoremove: false,
@@ -98,6 +101,7 @@ defmodule Opsmaru.Containers.Native.Container do
          config: create_config,
          status: status(data["status"], config),
          base_image: config["volatile.base_image"],
+         networks: EndpointRecords.networks(data),
          execs: execs(config)
        }}
     else

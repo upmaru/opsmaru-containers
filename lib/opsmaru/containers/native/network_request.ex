@@ -56,6 +56,54 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
 
   def subnet(%{"Config" => [%{"Subnet" => subnet}]}), do: subnet
 
+  def endpoint_subnet?(address, gateway, prefix)
+      when is_binary(gateway) and is_integer(prefix) and prefix in 1..30 do
+    with {:ok, gateway, _, low, high} <- cidr("#{gateway}/#{prefix}"),
+         {:ok, ip} <- address(address) do
+      ip > low and ip < high and gateway > low and gateway < high and ip != gateway
+    else
+      _ -> false
+    end
+  end
+
+  def endpoint_subnet?(_, _, _), do: false
+
+  def endpoint_pool(%{"Config" => [ipam]}, config) when is_map(ipam) do
+    with {:ok, gateway, prefix, low, high} <- cidr(config["ipv4.address"]),
+         true <- gateway > low and gateway < high,
+         true <- "#{format(low)}/#{prefix}" == ipam["Subnet"],
+         true <- format(gateway) == ipam["Gateway"],
+         {:ok, range} <- range(ipam["IPRange"], low, high),
+         true <- (range || "") == (config["ipv4.dhcp.ranges"] || ""),
+         {:ok, aux} <- aux(ipam["AuxiliaryAddresses"], low, high) do
+      {:ok, first, last} = allocation_bounds(range, low, high)
+
+      {:ok,
+       %{
+         gateway: gateway,
+         prefix: prefix,
+         low: low,
+         high: high,
+         first: first,
+         last: last,
+         auxiliary: Map.values(aux || %{})
+       }}
+    else
+      _ -> :error
+    end
+  end
+
+  def endpoint_pool(_, _), do: :error
+
+  defp allocation_bounds(nil, low, high), do: {:ok, low + 1, high - 1}
+
+  defp allocation_bounds(range, _, _) do
+    [first, last] = String.split(range, "-", parts: 2)
+    {:ok, first} = address(first)
+    {:ok, last} = address(last)
+    {:ok, first, last}
+  end
+
   defp name(name) when is_binary(name) and byte_size(name) in 1..255 do
     if Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9_.-]*\z/, name),
       do: {:ok, name},
@@ -224,16 +272,16 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
 
   defp cidr(_), do: invalid("Invalid IPv4 subnet")
 
-  defp address(value) when is_binary(value) do
+  def address(value) when is_binary(value) do
     case :inet.parse_ipv4strict_address(String.to_charlist(value)) do
       {:ok, {a, b, c, d}} -> {:ok, :binary.decode_unsigned(<<a, b, c, d>>)}
       _ -> :error
     end
   end
 
-  defp address(_), do: :error
+  def address(_), do: :error
 
-  defp format(integer) do
+  def format(integer) do
     <<a, b, c, d>> = <<integer::32>>
     :inet.ntoa({a, b, c, d}) |> List.to_string()
   end
