@@ -29,8 +29,10 @@ defmodule Opsmaru.Containers.Host do
   @doc """
   Receives the bound ports for a native container after a lifecycle change.
 
-  The list is empty when the container has no bound ports. The callback's
-  result does not change the Docker response.
+  Each binding has `IP`, `PrivatePort`, `PublicPort` and `Type` keys, as in
+  Docker's container listing. These are the Incus guest's listeners. The
+  list is empty when the container has no bound ports. The callback's result
+  does not change the Docker response.
   """
   @callback ports_changed(Context.t(), container_id :: String.t(), ports :: list()) :: term()
 
@@ -38,6 +40,14 @@ defmodule Opsmaru.Containers.Host do
 
   @doc false
   def decide(module, function, args, deadline) do
+    case call(module, function, args, deadline) do
+      :callback_failed -> {:ok, :deny}
+      result -> result
+    end
+  end
+
+  @doc false
+  def call(module, function, args, deadline) do
     if remaining(deadline) > 0 do
       reply_to = Process.alias()
 
@@ -50,7 +60,7 @@ defmodule Opsmaru.Containers.Host do
       try do
         receive do
           {^reply_to, result} ->
-            if remaining(deadline) > 0, do: {:ok, result}, else: :error
+            if remaining(deadline) > 0, do: result, else: :error
 
           {:DOWN, ^monitor, :process, ^pid, _} ->
             :error
@@ -75,11 +85,11 @@ defmodule Opsmaru.Containers.Host do
   end
 
   defp invoke(module, function, args) do
-    apply(module, function, args)
+    {:ok, apply(module, function, args)}
   rescue
-    _ -> :deny
+    _ -> :callback_failed
   catch
-    _, _ -> :deny
+    _, _ -> :callback_failed
   end
 
   defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)

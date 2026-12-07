@@ -622,17 +622,17 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp lifecycle(:start, context, container, _, _, deadline),
-      do: Lifecycle.start(context, container, deadline)
+    defp lifecycle(:start, context, container, _, admission, deadline),
+      do: Lifecycle.start(context, container, deadline, admission.host)
 
-    defp lifecycle(:stop, context, container, query, _, deadline),
-      do: Lifecycle.stop(context, container, query, deadline)
+    defp lifecycle(:stop, context, container, query, admission, deadline),
+      do: Lifecycle.stop(context, container, query, deadline, admission.host)
 
-    defp lifecycle(:kill, context, container, query, _, deadline),
-      do: Lifecycle.kill(context, container, query, deadline)
+    defp lifecycle(:kill, context, container, query, admission, deadline),
+      do: Lifecycle.kill(context, container, query, deadline, admission.host)
 
-    defp lifecycle(:restart, context, container, query, _, deadline),
-      do: Lifecycle.restart(context, container, query, deadline)
+    defp lifecycle(:restart, context, container, query, admission, deadline),
+      do: Lifecycle.restart(context, container, query, deadline, admission.host)
 
     defp lifecycle(:pause, context, container, _, _, deadline),
       do: Lifecycle.pause(context, container, deadline)
@@ -643,8 +643,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp lifecycle(:rename, context, container, query, admission, deadline),
       do: Lifecycle.rename(context, container, query, admission.maximum, deadline)
 
-    defp lifecycle(:remove, context, container, query, _, deadline),
-      do: Lifecycle.remove(context, container, query, deadline)
+    defp lifecycle(:remove, context, container, query, admission, deadline),
+      do: Lifecycle.remove(context, container, query, deadline, admission.host)
 
     defp lifecycle(:inspect, context, container, _, _, deadline),
       do: Lifecycle.inspect(context, container, deadline)

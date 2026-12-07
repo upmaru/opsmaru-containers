@@ -380,6 +380,26 @@ Events never carry:
 - error messages;
 - a path admission refused.
 
+## Native port notifications
+
+An explicitly selected native target can publish guest IPv4 TCP and UDP
+ports when its network registry confirms a restricted workload project
+allows proxy devices. A bound port listens in the Incus guest. The host
+owns any forwarding beyond the guest.
+
+`HostConfig.PortBindings` keeps the request. `NetworkSettings.Ports` and
+the container list report active bindings. Dynamic assignments are kept
+as configured proxy devices across stops and reclaimed when the
+container is removed. A stopped container has no live listener, but its
+assignment remains unavailable to this project's allocator.
+
+An optional `ports_changed/3` callback gets the current bound ports
+after native lifecycle requests. Callback failures keep the original
+Docker response and emit `[:opsmaru_containers, :native, :ports_changed]`
+with `duration` in milliseconds. The `reason` is `:refused` for an error
+returned by the callback or `:unconfirmed` when the callback or live state
+could not be confirmed.
+
 ## Route containers to the native engine
 
 A host can run selected containers as Incus OCI application containers in a

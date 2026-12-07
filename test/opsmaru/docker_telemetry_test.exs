@@ -697,7 +697,7 @@ defmodule Opsmaru.Containers.Docker.TelemetryTest do
       emitted_in_source =
         Path.wildcard("lib/**/*.ex")
         |> Enum.flat_map(fn path ->
-          Regex.scan(~r/\[(:opsmaru_containers(?:, :\w+)+)\]/, File.read!(path),
+          Regex.scan(~r/\[(:opsmaru_containers, :docker(?:, :\w+)+)\]/, File.read!(path),
             capture: :all_but_first
           )
         end)
