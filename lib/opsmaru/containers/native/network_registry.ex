@@ -135,6 +135,9 @@ defmodule Opsmaru.Containers.Native.NetworkRegistry do
     end)
   end
 
+  def serialize_dns(registry, instance_id, deadline, fun),
+    do: with_lock(registry, {:dns, instance_id}, deadline, fun)
+
   defp lock_bridges([], _, _, fun), do: fun.()
 
   defp lock_bridges([bridge | rest], registry, deadline, fun) do

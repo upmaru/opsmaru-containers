@@ -56,7 +56,8 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       delete_refusals: 0,
       read_failures: 0,
       after_state: & &1,
-      membership_results: []
+      membership_results: [],
+      dns_results: []
     }
 
     {:ok, agent} =
@@ -610,6 +611,28 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   # -- SFTP --------------------------------------------------------------------
+
+  @impl true
+  def replace_dns_records(client, instance, data, _deadline) do
+    report(client, {:replace_dns_records, instance, data})
+
+    Agent.get_and_update(client.server, fn state ->
+      case state.dns_results do
+        [:lost | rest] ->
+          {{:error, :uncertain}, %{state | dns_results: rest}}
+
+        [:lost_after_write | rest] ->
+          written = put_file(state, instance, "/.opsmaru/state/dns.json", data)
+          {{:error, :uncertain}, %{written | dns_results: rest}}
+
+        [:refused | rest] ->
+          {{:error, :dns_rename_refused}, %{state | dns_results: rest}}
+
+        _ ->
+          {:ok, put_file(state, instance, "/.opsmaru/state/dns.json", data)}
+      end
+    end)
+  end
 
   @impl true
   def sftp_open(client, instance, _deadline) do

@@ -5,6 +5,7 @@ defmodule Opsmaru.Containers.Native.NetworkMembership do
 
   alias Opsmaru.Containers.Native.{
     Container,
+    DNS,
     EndpointRecords,
     EndpointRequest,
     Endpoints,
@@ -60,7 +61,9 @@ defmodule Opsmaru.Containers.Native.NetworkMembership do
     with {:ok, request} <- EndpointRequest.member_settings(action, object, network) do
       native = context.target.native
       request = %{action: action, network: network, requested: request, container: container}
-      apply_membership(native, request, deadline)
+      result = apply_membership(native, request, deadline)
+      if result == {:ok, 200}, do: DNS.refresh(native, [network.id], deadline)
+      result
     end
   end
 
@@ -140,7 +143,10 @@ defmodule Opsmaru.Containers.Native.NetworkMembership do
          false <- Map.has_key?(spec, "dns") do
       :ok
     else
-      _ -> unavailable("native network membership requires a verified shim without managed DNS")
+      _ ->
+        unavailable(
+          "native network membership requires a verified version 1 shim spec without managed DNS"
+        )
     end
   end
 

@@ -6,6 +6,9 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
 
   alias Opsmaru.Containers.Native.{
     Container,
+    DNS,
+    DNSRecords,
+    EndpointRecords,
     Endpoints,
     Images,
     Lifecycle,
@@ -396,6 +399,146 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
     refute_received {:incus, {:create_instance, _}}
   end
 
+  describe "native DNS staging" do
+    test "stages verified addresses, ordered bridge DNS, and only its shared aliases",
+         %{context: context, engine: engine, native: native} do
+      shared = body(~s({"primary":{"Aliases":["API","api."]},"side":{"Aliases":["PRIVATE"]}}))
+      viewer = membership_container(context, engine, native, shared, "Stopped")
+
+      peer =
+        membership_container(
+          context,
+          engine,
+          native,
+          body(~s({"primary":{"Aliases":["Api"]},"third":{"Aliases":["other-network"]}})),
+          "Stopped"
+        )
+
+      instance = Container.instance_name(viewer)
+      fixture = prepare(context, shared)
+      assert {:ok, plan} = DNS.inputs("viewer", %{"DnsSearch" => ["example.com"]}, fixture)
+      stage_dns(native, instance, "viewer")
+
+      spec = %{"version" => 1, "files" => %{"hosts" => "keep this value"}}
+
+      assert :ok =
+               DNS.install(
+                 native,
+                 instance,
+                 viewer,
+                 native.init["aarch64"],
+                 spec,
+                 plan,
+                 deadline()
+               )
+
+      assert {:ok, data} =
+               ScriptedIncus.read_file(
+                 native.client,
+                 instance,
+                 "/.opsmaru/spec.json",
+                 4096,
+                 deadline()
+               )
+
+      assert %{
+               "version" => 2,
+               "dns" => %{"upstreams" => ["10.81.0.5"]},
+               "files" => %{
+                 "hosts" => "keep this value",
+                 "resolv_conf" => "nameserver 127.0.0.11\noptions ndots:0\nsearch example.com\n"
+               }
+             } = Jason.decode!(data)
+
+      assert_received {:incus, {:replace_dns_records, ^instance, records}}
+      assert %{"version" => 1, "records" => names} = Jason.decode!(records)
+      assert names["api"] == ["10.81.0.4", "10.81.0.6"]
+      assert names["private"] == ["10.82.0.2"]
+      assert names[binary_part(peer, 0, 12)] == ["10.81.0.6"]
+      refute Map.has_key?(names, "other-network")
+
+      assert {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
+      assert {:ok, %{dns: "ready"} = container} = Container.from_instance(row)
+
+      ScriptedIncus.update(native, &%{&1 | dns_results: [:lost_after_write]})
+      assert :ok = DNS.before_start(native, container, deadline())
+      assert_received {:incus, {:replace_dns_records, ^instance, ^records}}
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+
+      # Changed source inventory makes a lost no-write result distinguishable.
+      ScriptedIncus.update(native, fn state ->
+        %{state | dns_results: [:lost]}
+        |> ScriptedIncus.put_instance(Container.instance_name(peer), fn row ->
+          put_in(row["config"][Container.name_key()], "renamed")
+        end)
+      end)
+
+      assert {:error, 503, _} = DNS.before_start(native, container, deadline())
+      assert_received {:incus, {:replace_dns_records, ^instance, _}}
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+
+      ScriptedIncus.update(native, fn state ->
+        state
+        |> ScriptedIncus.put_status(instance, "Running")
+        |> Map.put(:dns_results, [:refused, :lost_after_write])
+      end)
+
+      :ok = DNS.refresh_peers(native, [@primary_id], deadline())
+      assert_received {:incus, {:replace_dns_records, ^instance, updated}}
+      assert_received {:incus, {:replace_dns_records, ^instance, ^updated}}
+      refute_received {:incus, {:replace_dns_records, _, _}}
+      assert Jason.decode!(updated)["records"]["renamed"] == ["10.81.0.6"]
+    end
+
+    test "a verified peer cannot produce a records file the shim would reject",
+         %{context: context, engine: engine, native: native} do
+      id = membership_container(context, engine, native, body("{}"), "Stopped")
+      instance = Container.instance_name(id)
+      assert {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
+      assert {:ok, [endpoint] = recipient, _} = EndpointRecords.read(row)
+
+      many_names = Enum.map(1..513, &"record-#{&1}")
+      long_label = String.duplicate("a", 60)
+
+      oversized_ptr =
+        Enum.map(1..300, &"ptr-#{&1}.#{long_label}.#{long_label}.#{long_label}.#{long_label}")
+
+      for aliases <- [many_names, oversized_ptr, ["invalid..alias"]] do
+        config = EndpointRecords.config([%{endpoint | "aliases" => aliases}])
+        row = Map.update!(row, "config", &Map.merge(&1, config))
+        assert {:error, 503, _} = DNSRecords.encode(recipient, [row])
+      end
+    end
+
+    test "an internal-only network uses local DNS and refuses custom forwarding",
+         %{context: context, engine: engine, native: native} do
+      create =
+        body(~s({"side":{}}))
+        |> String.replace(~s("NetworkMode":"primary"), ~s("NetworkMode":"side"))
+
+      endpoints = prepare(context, create)
+      assert {:error, 400, _} = DNS.inputs("internal", %{"Dns" => ["1.1.1.1"]}, endpoints)
+      assert {:ok, plan} = DNS.inputs("internal", %{}, endpoints)
+      id = membership_container(context, engine, native, create, "Stopped")
+      instance = Container.instance_name(id)
+      stage_dns(native, instance, "internal")
+
+      assert :ok =
+               DNS.install(native, instance, id, native.init["aarch64"], %{}, plan, deadline())
+
+      assert {:ok, data} =
+               ScriptedIncus.read_file(
+                 native.client,
+                 instance,
+                 "/.opsmaru/spec.json",
+                 4096,
+                 deadline()
+               )
+
+      assert %{"dns" => %{"upstreams" => []}} = Jason.decode!(data)
+    end
+  end
+
   describe "native network membership" do
     test "a running secondary is published after activation and removed with its address",
          %{context: context, engine: engine, native: native} do
@@ -647,6 +790,22 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
     end)
 
     id
+  end
+
+  defp stage_dns(native, instance, name) do
+    ScriptedIncus.update(native, fn state ->
+      files = Map.reject(state.files, fn {{owner, _}, _} -> owner == instance end)
+
+      ScriptedIncus.put_instance(%{state | files: files}, instance, fn row ->
+        config =
+          row["config"]
+          |> Map.put(Container.name_key(), name)
+          |> Map.put(@prefix <> "init", native.init["aarch64"].sha256)
+          |> Map.merge(DNS.config(%{}))
+
+        Map.put(row, "config", config)
+      end)
+    end)
   end
 
   defp live_address(ip) do

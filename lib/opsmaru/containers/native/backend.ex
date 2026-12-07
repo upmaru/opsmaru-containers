@@ -32,7 +32,12 @@ defmodule Opsmaru.Containers.Native.Backend do
               :ok | {:error, term()}
   @callback change_endpoint(Incus.t(), String.t(), :patch | :put, map(), binary(), deadline()) ::
               :ok | {:error, term()}
-  @optional_callbacks get_instance: 3, patch_instance_devices: 5, change_endpoint: 6
+  @callback replace_dns_records(Incus.t(), String.t(), binary(), deadline()) ::
+              :ok | {:error, term()}
+  @optional_callbacks get_instance: 3,
+                      patch_instance_devices: 5,
+                      change_endpoint: 6,
+                      replace_dns_records: 4
   @doc "An Incus state change: `start`, `stop`, `freeze` or `unfreeze`."
   @callback update_state(Incus.t(), String.t(), String.t(), boolean(), deadline()) ::
               :ok | {:error, term()}
@@ -663,6 +668,62 @@ defmodule Opsmaru.Containers.Native.Incus do
           error
       end
     end
+  end
+
+  @impl true
+  def replace_dns_records(client, instance, data, deadline) do
+    with {:ok, session} <- sftp_open(client, instance, deadline) do
+      try do
+        put_dns_records(session, data)
+      after
+        sftp_close(session)
+      end
+    end
+  end
+
+  defp put_dns_records(session, data) do
+    root = "/.opsmaru"
+    directory = root <> "/state"
+
+    with {:ok, _} <- SFTP.has_extension(session, "posix-rename@openssh.com"),
+         {:ok, parent} <- SFTP.lstat(session, root),
+         {:ok, state} <- SFTP.lstat(session, directory),
+         true <- SFTP.Stat.dir?(parent) and SFTP.Stat.dir?(state) do
+      suffix = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+      temporary = directory <> "/.dns-" <> suffix
+
+      with {:ok, file} <- SFTP.open_file(session, temporary, [:create, :exclusive, :write_only]) do
+        written = write_dns_temp(file, data)
+        closed = SFTP.File.close(file)
+        publish_dns_file(session, temporary, directory <> "/dns.json", written, closed)
+      end
+    else
+      _ -> {:error, :dns_directory_unavailable}
+    end
+  end
+
+  defp write_dns_temp(file, data) do
+    with :ok <- SFTP.File.chmod(file, 0o600),
+         do: SFTP.File.write(file, data)
+  end
+
+  defp publish_dns_file(session, temporary, destination, :ok, :ok) do
+    case SFTP.posix_rename(session, temporary, destination) do
+      :ok ->
+        :ok
+
+      {:error, %Error{kind: :sftp_status}} ->
+        SFTP.remove(session, temporary)
+        {:error, :dns_rename_refused}
+
+      _ ->
+        {:error, :uncertain}
+    end
+  end
+
+  defp publish_dns_file(session, temporary, _, _, _) do
+    SFTP.remove(session, temporary)
+    {:error, :dns_temp_write_failed}
   end
 
   @impl true

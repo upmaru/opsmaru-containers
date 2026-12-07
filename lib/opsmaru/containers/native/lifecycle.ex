@@ -10,6 +10,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   alias Opsmaru.Containers.Native.{
     Attach,
     Container,
+    DNS,
     Endpoints,
     Events,
     HealthRecord,
@@ -80,6 +81,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, prepared} <- mount_shim(prepared, shim),
          {:ok, translated} <- Translate.finish(prepared, image, native.log, shim.sha256),
          {:ok, translated} <- HealthRequest.apply(translated, prepared.health, image, shim),
+         {:ok, dns} <- DNS.plan(shim, name, prepared.host, endpoints),
          {:ok, fingerprint} <-
            Images.ensure_image(context, image["Id"], image["Architecture"], deadline) do
       attributes = %{
@@ -89,7 +91,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         image_ref: Translate.image(prepared),
         shim: shim,
         translated: translated,
-        endpoints: endpoints
+        endpoints: endpoints,
+        dns: dns
       }
 
       Events.with_activity(context, deadline, fn ->
@@ -171,11 +174,13 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         autoremove: translated.autoremove
       })
 
+    config = translated.config |> Map.merge(keys) |> Map.merge(DNS.config(attributes.dns))
+
     body = %{
       "name" => instance,
       "type" => "container",
       "source" => %{"type" => "image", "fingerprint" => attributes.fingerprint},
-      "config" => Map.merge(translated.config, keys),
+      "config" => config,
       "devices" => translated.devices,
       "start" => false
     }
@@ -192,7 +197,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
     case result do
       :ok ->
-        push(native, instance, id, attributes.shim, spec, deadline, rollback)
+        push(native, instance, id, attributes, spec, deadline, rollback)
 
       {:error, :uncertain} ->
         cleanup_create(
@@ -225,9 +230,10 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   defp rollback_error(rollback, {:error, status, message}),
     do: {:error, status, VolumeMounts.rollback_message(rollback.(), message)}
 
-  defp push(native, instance, id, shim, spec, deadline, rollback) do
-    case Shim.push(native, instance, shim, spec, deadline) do
+  defp push(native, instance, id, attributes, spec, deadline, rollback) do
+    case DNS.install(native, instance, id, attributes.shim, spec, attributes.dns, deadline) do
       :ok ->
+        DNS.refresh(native, Enum.map(attributes.endpoints, & &1.network.id), deadline)
         {:ok, id}
 
       error ->
@@ -356,6 +362,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     native = context.target.native
 
     with {:ok, previous} <- record(native, container, deadline),
+         :ok <- DNS.before_start(native, container, deadline),
          {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
          {:ok, record} <- start_run(native, container, previous, deadline, bindings),
          {:ok, 204} = result <- start_result(record) do
@@ -634,10 +641,12 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         {:error, 400, "Renaming a container with the same name as its current name"}
 
       true ->
-        with {:ok, containers} <- Resolver.containers(context, deadline),
+        with :ok <- DNS.rename(native, container, bare),
+             {:ok, containers} <- Resolver.containers(context, deadline),
              :nested <- Names.check_native(containers, bare, :rename),
              :ok <- Names.check_nested(context, bare, api_version, deadline, :rename),
              :ok <- patch(native, container, %{Container.name_key() => bare}, deadline) do
+          DNS.refresh(native, DNS.networks(container), deadline)
           {:ok, 204}
         end
     end
@@ -676,7 +685,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     VolumeMounts.with_cleanup(native, container, volumes? or container.autoremove, deadline, fn ->
       with :ok <- delete_instance(native, container, deadline) do
         Ports.notify(host, context, container, [], deadline)
-        :ok
+        DNS.refresh(native, DNS.networks(container), deadline)
       end
     end)
   end
@@ -690,7 +699,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   @doc false
   def delete(native, container, deadline) do
     VolumeMounts.with_cleanup(native, container, container.autoremove, deadline, fn ->
-      delete_instance(native, container, deadline)
+      with :ok <- delete_instance(native, container, deadline),
+           do: DNS.refresh(native, DNS.networks(container), deadline)
     end)
   end
 
