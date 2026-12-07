@@ -4,6 +4,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.{Admission, EventsStream}
   alias Opsmaru.Containers.Docker.Plug, as: DockerPlug
+  alias Opsmaru.Containers.Native.Incus, as: NativeIncus
 
   alias Opsmaru.Containers.Native.{
     Container,
@@ -31,6 +32,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     def subscribe(client, deadline) do
       project = client.connection.project
       send(observer(client), {:subscribed, project, self(), deadline})
+      send(observer(client), {:event_socket_timeout, project, client.connection.stream_timeout})
 
       case get(client, :refused) do
         ^project ->
@@ -47,6 +49,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
       receive do
         {:event, event} -> {:ok, event}
         :source_closed -> {:error, :closed}
+        :source_expired -> {:error, %Incus.Error{kind: :deadline}}
       after
         timeout -> :timeout
       end
@@ -129,7 +132,10 @@ defmodule Opsmaru.Containers.Native.EventsTest do
       :ok
     end
 
-    def list_instances(client, _), do: {:ok, get(client, :instances) |> Map.values()}
+    def list_instances(client, _) do
+      send(observer(client), {:instance_list_timeout, client.connection.stream_timeout})
+      {:ok, get(client, :instances) |> Map.values()}
+    end
 
     def get_instance(client, name, _) do
       send(observer(client), {:instance_read, name})
@@ -199,6 +205,22 @@ defmodule Opsmaru.Containers.Native.EventsTest do
 
     defp get(client, key), do: Agent.get(client.context.private_state, &Map.fetch!(&1, key))
     defp observer(client), do: get(client, :observer)
+  end
+
+  defmodule IdleEventsSocket do
+    @behaviour :cowboy_websocket
+
+    @impl true
+    def init(%{path: "/1.0/events", qs: qs} = request, observer) do
+      send(observer, {:idle_event_socket, URI.decode_query(qs)})
+      {:cowboy_websocket, request, nil}
+    end
+
+    @impl true
+    def websocket_handle(_, state), do: {:ok, state}
+
+    @impl true
+    def websocket_info(_, state), do: {:ok, state}
   end
 
   setup do
@@ -292,7 +314,10 @@ defmodule Opsmaru.Containers.Native.EventsTest do
 
     assert_receive {:subscribed, @workload, reader, websocket_deadline}
     assert_receive {:subscribed, @registry, registry_reader, _}
-    assert websocket_deadline - System.monotonic_time(:millisecond) > 50_000
+    assert (websocket_deadline - System.monotonic_time(:millisecond)) in 890_000..900_000
+    assert_receive {:event_socket_timeout, @workload, 900_000}
+    assert_receive {:event_socket_timeout, @registry, 900_000}
+    assert_receive {:instance_list_timeout, 60_000}
     assert Process.alive?(reader)
     assert Process.alive?(registry_reader)
     refute_received {:subscribed, _, _, _}
@@ -437,6 +462,94 @@ defmodule Opsmaru.Containers.Native.EventsTest do
 
     assert {:ok, fresh, :live_only, []} = Events.follow(collector, nil, nil, @utc_ns, deadline())
     assert {:ok, []} = Events.next(collector, fresh, deadline())
+  end
+
+  test "socket receive timeout and subscription expiry are distinct" do
+    seconds = 1_000
+    socket = Path.join(System.tmp_dir!(), "es-#{System.unique_integer([:positive])}.sock")
+    ref = {__MODULE__, make_ref()}
+    dispatch = :cowboy_router.compile([{:_, [{:_, IdleEventsSocket, self()}]}])
+
+    {:ok, _} =
+      :cowboy.start_clear(
+        ref,
+        %{num_acceptors: 1, socket_opts: [ip: {:local, String.to_charlist(socket)}, port: 0]},
+        %{env: %{dispatch: dispatch}}
+      )
+
+    on_exit(fn ->
+      :cowboy.stop_listener(ref)
+      File.rm(socket)
+    end)
+
+    connection =
+      Incus.Connection.unix!(socket,
+        owner: :events_fixture,
+        project: @workload,
+        timeout: 2 * seconds,
+        stream_timeout: 2 * seconds
+      )
+
+    context = Incus.Context.new!(owner: :events_fixture, identity: :host, ready?: fn -> true end)
+    client = %Incus{connection: connection, context: context, server: nil}
+
+    assert {:ok, channel} =
+             NativeIncus.subscribe(client, System.monotonic_time(:millisecond) + seconds)
+
+    assert_receive {:idle_event_socket, %{"project" => @workload, "type" => "lifecycle"}}
+    assert :timeout = NativeIncus.next_event(channel, 10)
+    assert {:error, %Incus.Error{kind: :deadline}} = NativeIncus.next_event(channel, 2 * seconds)
+    assert :ok = NativeIncus.close_events(channel)
+  end
+
+  test "native mutations wait for expiry recovery without hiding the history gap", %{
+    context: context
+  } do
+    {collector, workload, registry} = open(context)
+    assert {:ok, cursor, :live_only, []} = Events.follow(collector, nil, nil, @utc_ns, deadline())
+    :sys.replace_state(collector, &%{&1 | recovery: [500 | &1.recovery]})
+
+    send(workload, :source_expired)
+    assert_receive {:closed, @workload, ^workload}, 500
+    assert_receive {:closed, @registry, ^registry}, 500
+    assert {:error, :event_gap} = Events.next(collector, cursor, deadline())
+    %{history: %{outage: lost_at, started: began}} = :sys.get_state(collector)
+
+    observer = self()
+
+    mutation = fn ->
+      send(observer, :mutation_dispatched)
+      :mutated
+    end
+
+    assert {:error, 503, _} =
+             Events.with_activity(context, System.monotonic_time(:millisecond) + 60, mutation)
+
+    refute_received :mutation_dispatched
+
+    retry = Task.async(fn -> Events.with_activity(context, deadline(), mutation) end)
+    assert_receive {:subscribed, @workload, new_workload, _}, 2_000
+    assert_receive {:subscribed, @registry, new_registry, _}, 2_000
+    assert new_workload != workload
+    assert new_registry != registry
+    assert :mutated = Task.await(retry)
+    assert_receive :mutation_dispatched
+    refute_received :mutation_dispatched
+
+    assert {:ok, ^collector} = Events.ensure(context, deadline())
+    appliance_now = @utc_ns + (System.monotonic_time(:millisecond) - began) * 1_000_000
+    middle_of_outage = @utc_ns + (lost_at - began + 1) * 1_000_000
+
+    assert {:error, :event_gap} = Events.next(collector, cursor, deadline())
+
+    assert {:error, :event_gap} =
+             Events.follow(
+               collector,
+               middle_of_outage,
+               middle_of_outage,
+               appliance_now,
+               deadline()
+             )
   end
 
   test "failed startup closes a partial subscription", fixture do

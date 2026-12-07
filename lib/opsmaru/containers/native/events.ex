@@ -7,6 +7,8 @@ defmodule Opsmaru.Containers.Native.Events do
   alias Opsmaru.Containers.Native.{EventHistory, EventOwnership, RunEvents, Target}
 
   @startup 5_000
+  @activity_poll 50
+  @reader_lease 15 * 60_000
   @lookup 500
   @poll 100
   @sample_budget 800
@@ -19,10 +21,7 @@ defmodule Opsmaru.Containers.Native.Events do
   # This is called only with an admitted host context. The collector owns the
   # Incus readers, so closing this request cannot close a shared subscription.
   def ensure(%Context{target: %{native: %Target{events?: true} = native}} = context, deadline) do
-    with :ok <- Context.validate(context),
-         {:ok, _} <- Context.range(context),
-         true <- remaining(deadline) > 0,
-         {:ok, server} <- open(native, deadline),
+    with {:ok, server} <- open_context(context, native, deadline),
          :ok <- call(server, :ready, deadline) do
       {:ok, server}
     else
@@ -35,11 +34,15 @@ defmodule Opsmaru.Containers.Native.Events do
   # Native operations hold the collector through their work, including an
   # image transfer before the instance is written. Passive targets just call
   # the selected operation without opening a process or a backend channel.
-  def with_activity(%Context{target: %{native: %Target{events?: true}}} = context, deadline, fun) do
+  def with_activity(
+        %Context{target: %{native: %Target{events?: true} = native}} = context,
+        deadline,
+        fun
+      ) do
     startup = min(deadline, now() + @startup)
 
-    with {:ok, collector} <- ensure(context, startup),
-         {:ok, cursor, :live_only, []} <- follow(collector, nil, nil, 0, startup) do
+    with {:ok, collector} <- open_context(context, native, startup),
+         {:ok, cursor, :live_only, []} <- follow_activity(collector, startup) do
       try do
         fun.()
       after
@@ -51,6 +54,35 @@ defmodule Opsmaru.Containers.Native.Events do
   end
 
   def with_activity(_, _, fun), do: fun.()
+
+  defp open_context(context, native, deadline) do
+    with :ok <- Context.validate(context),
+         {:ok, _} <- Context.range(context),
+         true <- remaining(deadline) > 0 do
+      open(native, deadline)
+    else
+      _ -> {:error, :native_events_unavailable}
+    end
+  end
+
+  # Recovery may have closed the old readers but not opened their replacements
+  # yet. Wait only to acquire a fresh cursor, before dispatching any mutation.
+  defp follow_activity(collector, deadline) do
+    case follow(collector, nil, nil, 0, deadline) do
+      {:error, :native_events_unavailable} = error ->
+        wait = min(remaining(deadline), @activity_poll)
+
+        if wait > 0 and Process.alive?(collector) do
+          Process.sleep(wait)
+          follow_activity(collector, deadline)
+        else
+          error
+        end
+
+      result ->
+        result
+    end
+  end
 
   def has_objects?(collector, deadline), do: call(collector, :has_objects, deadline)
 
@@ -291,11 +323,14 @@ defmodule Opsmaru.Containers.Native.Events do
 
   defp open_reader(backend, client) do
     collector = self()
+    # The collector outlives individual Docker requests. Use a separate,
+    # finite lease for its event socket and leave the host client unchanged.
+    client = %{client | connection: %{client.connection | stream_timeout: @reader_lease}}
 
     spawn_link(fn ->
       # Native.Incus.subscribe/2 installs a fresh request context owned by
       # this reader. The supplied client keeps its host binding and scope.
-      case backend.subscribe(client, now() + client.connection.stream_timeout) do
+      case backend.subscribe(client, now() + @reader_lease) do
         {:ok, channel} ->
           try do
             send(collector, {:reader_ready, self()})

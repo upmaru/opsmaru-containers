@@ -563,21 +563,38 @@ defmodule Opsmaru.Containers.Native.Incus do
   @impl true
   def subscribe(client, deadline) do
     with {:ok, client} <- scope(client, deadline),
-         do: Events.subscribe(client, types: ["lifecycle"])
+         {:ok, channel} <- Events.subscribe(client, types: ["lifecycle"]) do
+      {:ok, {channel, client.connection.request_context}}
+    end
   end
 
   @impl true
-  def next_event(channel, timeout) do
-    case Events.next(channel, timeout) do
+  def next_event({_channel, request}, 0), do: event_result(:timeout, request)
+
+  def next_event({channel, request}, timeout),
+    do: channel |> Events.next(timeout) |> event_result(request)
+
+  # The SDK uses :deadline for both a quiet receive and expiration of the
+  # subscription itself. Only a live subscription can keep polling.
+  defp event_result(result, request) do
+    case RequestContext.status(request) do
+      :active -> active_event_result(result)
+      kind -> {:error, %Error{kind: kind}}
+    end
+  end
+
+  defp active_event_result(result) do
+    case result do
       {:ok, %Model{data: event}} -> {:ok, event}
       {:error, %Error{kind: kind}} when kind in [:timeout, :deadline] -> :timeout
+      :timeout -> :timeout
       :eof -> {:error, :closed}
       {:error, _} = error -> error
     end
   end
 
   @impl true
-  def close_events(channel) do
+  def close_events({channel, _request}) do
     Events.close(channel)
     :ok
   end
