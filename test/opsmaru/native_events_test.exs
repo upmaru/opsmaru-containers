@@ -809,6 +809,123 @@ defmodule Opsmaru.Containers.Native.EventsTest do
              EventsStream.appliance_time(query, headers, {900_000_000, 800_000_000})
   end
 
+  test "a natural legacy exit waits for Incus to stop and emits one die across both hints",
+       fixture do
+    data = terminal_instance("short-child", "Stopping")
+    name = data["name"]
+    Agent.update(fixture.agent, &put_in(&1.instances[name], data))
+    {collector, workload, _} = open(fixture.context)
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    record = finished_run(1, stamp(0), "2027-01-15T08:00:01.012345678Z", 17, %{"version" => 1})
+    put_run_files(fixture.agent, name, %{@run_path => record})
+    terminal_hint(collector, workload, name, "instance-shutdown", stamp(2))
+
+    send(collector, :tick)
+
+    assert wait_for(collector, fn state ->
+             get_in(state.objects, [{:container, name}, :terminal, :retries]) == 1
+           end)
+
+    refute_received {:sample_file, ^name, @run_path, _}
+    assert {:ok, []} = Events.next(collector, live, deadline())
+
+    Agent.update(fixture.agent, &put_in(&1.instances[name]["status"], "Stopped"))
+    sample_terminal(collector, name)
+
+    assert [
+             %{
+               "Action" => "die",
+               "timeNano" => finished_at,
+               "Actor" => %{"Attributes" => %{"exitCode" => "17", "execDuration" => "1"} = attrs}
+             }
+           ] = next_event(collector, live)
+
+    assert finished_at == @utc_ns + 1_012_345_678
+    refute Map.has_key?(attrs, "restarting")
+    terminal_hint(collector, workload, name, "instance-stopped", stamp(3))
+    sample_terminal(collector, name)
+    assert {:ok, []} = Events.next(collector, live, deadline())
+  end
+
+  test "a stale previous run cannot become a die for a new Incus start cycle", fixture do
+    data = terminal_instance("stale-exit", "Stopped", stamp(2))
+    name = data["name"]
+    Agent.update(fixture.agent, &put_in(&1.instances[name], data))
+    {collector, workload, _} = open(fixture.context)
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+    put_run_files(fixture.agent, name, %{@run_path => finished_run(1, stamp(0), stamp(1), 9)})
+
+    terminal_hint(collector, workload, name, "instance-stopped", stamp(3))
+    sample_terminal(collector, name)
+    assert {:error, :event_gap} = Events.next(collector, live, deadline())
+  end
+
+  test "a terminal read rejects the record if Incus starts another cycle during the read",
+       fixture do
+    data = terminal_instance("raced-exit", "Stopped")
+    name = data["name"]
+    Agent.update(fixture.agent, &put_in(&1.instances[name], data))
+    {collector, workload, _} = open(fixture.context)
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+    put_run_files(fixture.agent, name, %{@run_path => finished_run(1, stamp(0), stamp(1), 9)})
+    Agent.update(fixture.agent, &%{&1 | run_file_delay: 150})
+
+    terminal_hint(collector, workload, name, "instance-shutdown", stamp(2))
+    send(collector, :tick)
+    assert_receive {:sample_file, ^name, @run_path, 65_536}, 1_000
+    Agent.update(fixture.agent, &put_in(&1.instances[name]["last_used_at"], stamp(3)))
+
+    assert wait_for(collector, fn state -> state.sampler == nil end)
+    assert {:error, :event_gap} = Events.next(collector, live, deadline())
+  end
+
+  test "deleting a queued terminal candidate marks a gap and retains the destroy", fixture do
+    data = terminal_instance("deleted-before-read", "Stopped")
+    name = data["name"]
+    key = {:container, name}
+    Agent.update(fixture.agent, &put_in(&1.instances[name], data))
+    {collector, workload, _} = open(fixture.context)
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    terminal_hint(collector, workload, name, "instance-shutdown", stamp(2))
+    Agent.update(fixture.agent, &update_in(&1.instances, fn rows -> Map.delete(rows, name) end))
+    deleted = event("instance-deleted", "/1.0/instances/#{name}?project=#{@workload}")
+    send(workload, {:event, %{deleted | "timestamp" => stamp(3)}})
+
+    assert wait_for(collector, fn state -> not Map.has_key?(state.objects, key) end)
+    assert {:error, :event_gap} = Events.next(collector, live, deadline())
+    refute_received {:sample_file, ^name, @run_path, _}
+
+    history = :sys.get_state(collector).history
+    now = System.monotonic_time(:millisecond)
+
+    assert {:ok, _, [%{"Action" => "destroy"}]} =
+             EventHistory.replay(
+               history,
+               @utc_ns + 2_500_000_000,
+               @utc_ns + 3_500_000_000,
+               @utc_ns + 4_000_000_000,
+               now
+             )
+  end
+
+  test "the terminal hint does not duplicate an exit already emitted by the sampler", fixture do
+    {collector, name} = watched(fixture, restart_config())
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+    stamp = "2027-01-15T08:00:01.000000789Z"
+    put_run_files(fixture.agent, name, %{@run_path => finished_run(1, stamp(0), stamp, 9)})
+    sample(collector, name, fn current -> current.died? end)
+    assert [%{"Action" => "die", "timeNano" => finished_at}] = next_event(collector, live)
+    assert finished_at == @utc_ns + 1_000_000_789
+
+    Agent.update(fixture.agent, &put_in(&1.instances[name]["status"], "Stopped"))
+    workload = Agent.get(fixture.agent, & &1.readers[@workload])
+    terminal_hint(collector, workload, name, "instance-shutdown", stamp(2))
+    sample_terminal(collector, name)
+    assert {:ok, []} = Events.next(collector, live, deadline())
+  end
+
   test "one sample retains every completed restart between reads and emits no duplicate starts",
        fixture do
     {collector, name} = watched(fixture, restart_config())
@@ -997,7 +1114,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
   end
 
   defp watched(fixture, config, extra \\ %{}) do
-    data = instance("watched", "Running")
+    data = terminal_instance("watched", "Running")
     name = data["name"]
     data = put_in(data["config"]["user.opsmaru.containers.config"], Jason.encode!(config))
     data = Map.put(data, "runtime", %{"pid" => 96, "started_at" => stamp(-1)})
@@ -1006,6 +1123,45 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     {collector, _, _} = open(fixture.context)
     sample(collector, name, fn sample -> sample.run == 1 end)
     {collector, name}
+  end
+
+  defp terminal_instance(name, status, epoch \\ stamp(-1)) do
+    name
+    |> instance(status)
+    |> Map.merge(%{"type" => "container", "last_used_at" => epoch})
+    |> put_in(["config", "oci.entrypoint"], "/.opsmaru/init")
+  end
+
+  defp terminal_hint(collector, reader, name, action, timestamp) do
+    event = event(action, "/1.0/instances/#{name}?project=#{@workload}")
+    send(reader, {:event, %{event | "timestamp" => timestamp}})
+
+    assert wait_for(collector, fn state ->
+             match?(%{terminal: %{}}, state.objects[{:container, name}])
+           end)
+  end
+
+  defp sample_terminal(collector, name) do
+    send(collector, :tick)
+    assert_receive {:sample_file, ^name, @run_path, 65_536}, 1_000
+
+    assert wait_for(collector, fn state ->
+             state.sampler == nil and
+               not Map.has_key?(state.objects[{:container, name}], :terminal)
+           end)
+  end
+
+  defp finished_run(run, started, finished, code, extra \\ %{}) do
+    %{
+      "version" => 2,
+      "run" => run,
+      "started_at" => started,
+      "finished_at" => finished,
+      "pid" => run + 10,
+      "exit_code" => code
+    }
+    |> Map.merge(extra)
+    |> Jason.encode!()
   end
 
   defp sample(collector, name, predicate) do

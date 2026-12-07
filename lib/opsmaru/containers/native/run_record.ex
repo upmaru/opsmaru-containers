@@ -5,6 +5,8 @@ defmodule Opsmaru.Containers.Native.RunRecord do
   # A record that does not parse, or is too large, is `:malformed`, and the
   # route that needs it answers an error naming the native engine.
 
+  alias Opsmaru.Containers.Native.EventTime
+
   @path "/.opsmaru/state/run.json"
   @limit 65_536
   @uint32_max 4_294_967_295
@@ -16,6 +18,8 @@ defmodule Opsmaru.Containers.Native.RunRecord do
     :pid,
     :started_at,
     :finished_at,
+    :started_ns,
+    :finished_ns,
     :exit_code,
     :signal,
     :error,
@@ -62,6 +66,8 @@ defmodule Opsmaru.Containers.Native.RunRecord do
         pid: record["pid"],
         started_at: started_at,
         finished_at: finished_at,
+        started_ns: nanos(record["started_at"], started_at),
+        finished_ns: nanos(record["finished_at"], finished_at),
         exit_code: record["exit_code"],
         signal: record["signal"],
         error: record["error"],
@@ -104,6 +110,15 @@ defmodule Opsmaru.Containers.Native.RunRecord do
 
   defp optional_time(nil), do: {:ok, nil}
   defp optional_time(value), do: time(value)
+
+  defp nanos(_, nil), do: nil
+
+  defp nanos(value, time) do
+    case EventTime.nanos(value) do
+      {:ok, exact} -> exact
+      _ -> DateTime.to_unix(time, :nanosecond)
+    end
+  end
 
   defp optional?(nil, _), do: true
   defp optional?(value, valid?), do: valid?.(value)

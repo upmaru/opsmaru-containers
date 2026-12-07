@@ -7,8 +7,25 @@ defmodule Opsmaru.Containers.Native.RunEvents do
     EventTime,
     ExitHistory,
     HealthRecord,
-    RunRecord
+    RunRecord,
+    Shim
   }
+
+  def read(native, %{terminal: %{time: time}, epoch: epoch} = actor, deadline) do
+    result =
+      with true <- is_integer(epoch) and epoch <= time,
+           {:ok, container} <- stopped_cycle(native, actor, deadline),
+           {:ok, %RunRecord{} = run} <- RunRecord.read(native, container, deadline),
+           {:ok, record} <- terminal_exit(run, epoch, time),
+           {:ok, _} <- stopped_cycle(native, actor, deadline) do
+        record
+      else
+        :pending -> :pending
+        _ -> :gap
+      end
+
+    {:terminal, result}
+  end
 
   def read(native, %{key: {:container, instance}, id: id, watch: watch}, deadline) do
     with {:ok, %{"name" => ^instance} = instance_data, _} <-
@@ -19,7 +36,7 @@ defmodule Opsmaru.Containers.Native.RunEvents do
          {:ok, runtime, state} <- runtime(native, instance, deadline),
          {:ok, %RunRecord{version: 2, pid: pid, error: nil} = run} when is_integer(pid) <-
            RunRecord.read(native, container, deadline),
-         started = DateTime.to_unix(run.started_at, :nanosecond),
+         started = run.started_ns,
          true <- started >= elem(runtime, 1),
          {:ok, exits} <- exit_history(native, instance, watch, deadline),
          health = health(native, container, run, state, watch, deadline),
@@ -37,6 +54,35 @@ defmodule Opsmaru.Containers.Native.RunEvents do
       _ -> :pending
     end
   end
+
+  defp stopped_cycle(native, %{key: {:container, instance}, id: id, epoch: epoch}, deadline) do
+    with {:ok, %{"name" => ^instance, "type" => "container", "config" => config} = row, _} <-
+           native.backend.get_instance(native.client, instance, deadline),
+         true <- config["oci.entrypoint"] == Shim.init_path(),
+         ^epoch <- EventOwnership.start_epoch(row),
+         {:ok, %Container{id: ^id} = container} <- Container.from_instance(row) do
+      if container.status == "Stopped", do: {:ok, container}, else: :pending
+    end
+  end
+
+  defp terminal_exit(
+         %RunRecord{
+           pid: pid,
+           error: nil,
+           restarting: false,
+           run: run,
+           started_ns: started,
+           finished_ns: finished,
+           exit_code: code
+         },
+         epoch,
+         event_time
+       )
+       when is_integer(pid) and is_integer(code) and is_integer(finished) and
+              epoch <= started and started <= finished and finished <= event_time,
+       do: {:ok, %{run: run, started: started, finished: finished, code: code}}
+
+  defp terminal_exit(_, _, _), do: :gap
 
   defp runtime(native, instance, deadline) do
     case native.backend.instance_state(native.client, instance, deadline) do
@@ -81,6 +127,29 @@ defmodule Opsmaru.Containers.Native.RunEvents do
 
   defp normalize_health(other, _), do: other
 
+  def reconcile(previous, {:terminal, %{run: run, started: started} = record}, actor, observed) do
+    case previous do
+      %{run: ^run, started: ^started, died?: true} ->
+        {previous, []}
+
+      _ ->
+        position = %{
+          runtime: nil,
+          run: run,
+          started: started,
+          died?: false,
+          time: started,
+          health: nil,
+          observed: observed
+        }
+
+        finish_run(position, record, actor, false)
+    end
+  end
+
+  def reconcile(previous, _, %{terminal: %{time: time}}, _),
+    do: {previous, [{:appliance_gap, time, time}]}
+
   def reconcile(previous, {:ok, sample}, actor, observed) do
     if previous && previous.runtime == sample.runtime do
       advance(previous, sample, actor, observed)
@@ -106,6 +175,7 @@ defmodule Opsmaru.Containers.Native.RunEvents do
     position = %{
       runtime: sample.runtime,
       run: sample.run.run,
+      started: sample.started,
       died?: sample.run.finished_at != nil,
       time: sample.started,
       health: status,
@@ -143,7 +213,7 @@ defmodule Opsmaru.Containers.Native.RunEvents do
     do: exits ++ [%{run: run, started: started, finished: nil}]
 
   defp with_current(exits, %{
-         run: %RunRecord{run: run, finished_at: time, exit_code: code},
+         run: %RunRecord{run: run, finished_ns: finished, exit_code: code},
          started: started
        })
        when is_integer(code) do
@@ -157,7 +227,7 @@ defmodule Opsmaru.Containers.Native.RunEvents do
             %{
               run: run,
               started: started,
-              finished: DateTime.to_unix(time, :nanosecond),
+              finished: finished,
               code: code
             }
           ]
@@ -189,7 +259,15 @@ defmodule Opsmaru.Containers.Native.RunEvents do
     gap = run_gap(cursor, record)
 
     start = EventOwnership.message(actor, "start", record.started)
-    cursor = %{cursor | run: record.run, died?: false, time: record.started}
+
+    cursor = %{
+      cursor
+      | run: record.run,
+        started: record.started,
+        died?: false,
+        time: record.started
+    }
+
     {cursor, finished} = finish_run(cursor, record, actor, restarting?)
     {cursor, gap ++ [start | finished]}
   end

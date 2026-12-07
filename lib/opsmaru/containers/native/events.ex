@@ -11,6 +11,7 @@ defmodule Opsmaru.Containers.Native.Events do
   @poll 100
   @sample_budget 800
   @sample_concurrency 4
+  @terminal_retries 2
   @idle 60_000
   @max_followers 128
   @recover_delays [250, 1_000, 2_000]
@@ -343,7 +344,7 @@ defmodule Opsmaru.Containers.Native.Events do
 
     case EventOwnership.observe(state.objects, state.native, source, event, time + @lookup) do
       {:ok, objects, events} ->
-        history = Enum.reduce(events, state.history, &EventHistory.append(&2, &1, time))
+        history = Enum.reduce(events, state.history, &append_event(&2, &1, time))
 
         active? = EventOwnership.running?(state.objects) or EventOwnership.running?(objects)
         idle_since = if active? or events != [], do: time, else: state.idle_since
@@ -424,6 +425,17 @@ defmodule Opsmaru.Containers.Native.Events do
     send(collector, {:run_samples, self(), results})
   end
 
+  # Incus can announce an instance-initiated shutdown from its stop hook
+  # before the operation finishes. Wait for the same generation to stop.
+  defp record_sample({%{terminal: %{retries: retries}} = actor, {:terminal, :pending}, _}, state)
+       when retries < @terminal_retries do
+    if state.objects[actor.key] == actor do
+      update_in(state.objects[actor.key].terminal.retries, &(&1 + 1))
+    else
+      state
+    end
+  end
+
   defp record_sample({actor, result, observed}, state) do
     if state.objects[actor.key] == actor do
       previous =
@@ -434,21 +446,22 @@ defmodule Opsmaru.Containers.Native.Events do
 
       {position, events} = RunEvents.reconcile(previous, result, actor, observed)
       received = now()
-      history = Enum.reduce(events, state.history, &append_sample(&2, &1, received))
+      history = Enum.reduce(events, state.history, &append_event(&2, &1, received))
       samples = Map.put(state.run_samples, actor.key, {actor.id, position})
-      %{state | history: history, run_samples: samples}
+      objects = Map.put(state.objects, actor.key, Map.delete(actor, :terminal))
+      %{state | history: history, run_samples: samples, objects: objects}
     else
       state
     end
   end
 
-  defp append_sample(history, {:monotonic_gap, first, last}, _),
+  defp append_event(history, {:monotonic_gap, first, last}, _),
     do: EventHistory.gap(history, first, last)
 
-  defp append_sample(history, {:appliance_gap, first, last}, _),
+  defp append_event(history, {:appliance_gap, first, last}, _),
     do: EventHistory.event_gap(history, first, last)
 
-  defp append_sample(history, event, observed), do: EventHistory.append(history, event, observed)
+  defp append_event(history, event, observed), do: EventHistory.append(history, event, observed)
 
   defp schedule_recovery(%{recovery: [delay | rest]} = state) do
     Process.send_after(self(), :recover, delay)
