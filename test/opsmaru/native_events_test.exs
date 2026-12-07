@@ -57,14 +57,33 @@ defmodule Opsmaru.Containers.Native.EventsTest do
       :ok
     end
 
-    def read_file(client, name, path, limit, _) do
+    def read_file(client, name, path, limit, deadline) do
       send(observer(client), {:sample_file, name, path, limit})
 
-      case Map.fetch(get(client, :run_files), {name, path}) do
-        {:ok, bytes} -> {:ok, bytes}
-        :error -> legacy_file(client, name, path)
+      with :ok <- delay_run_file(client, path, deadline) do
+        case Map.fetch(get(client, :run_files), {name, path}) do
+          {:ok, bytes} -> {:ok, bytes}
+          :error -> legacy_file(client, name, path)
+        end
       end
     end
+
+    defp delay_run_file(client, "/.opsmaru/state/run.json", deadline) do
+      case get(client, :run_file_delay) do
+        0 ->
+          :ok
+
+        delay ->
+          if System.monotonic_time(:millisecond) + delay < deadline do
+            Process.sleep(delay)
+            :ok
+          else
+            {:error, :deadline}
+          end
+      end
+    end
+
+    defp delay_run_file(_, _, _), do: :ok
 
     def instance_state(client, name, _) do
       case get(client, :instances)[name] do
@@ -196,6 +215,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
              readers: %{},
              instances: %{},
              run_files: %{},
+             run_file_delay: 0,
              networks: %{},
              volumes: %{},
              allowlist: ["incusbr0"],
@@ -927,6 +947,47 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     refute_received {:sample_file, _, _, _}
   end
 
+  test "two ticks give adjacent groups of slow workloads their own full sampling budget",
+       fixture do
+    names =
+      for letter <- ~w(1 2 a b c d e f) do
+        data = instance("slow-" <> letter, "Running", String.duplicate(letter, 64))
+        name = data["name"]
+
+        data =
+          put_in(
+            data["config"]["user.opsmaru.containers.config"],
+            Jason.encode!(restart_config())
+          )
+
+        data = Map.put(data, "runtime", %{"pid" => 96, "started_at" => stamp(-1)})
+        Agent.update(fixture.agent, &put_in(&1.instances[name], data))
+        put_run_files(fixture.agent, name, %{@run_path => active_run(1, 0)})
+        name
+      end
+
+    Agent.update(fixture.agent, &%{&1 | run_file_delay: 500})
+    {collector, _, _} = open(fixture.context)
+    keys = Enum.map(names, &{:container, &1})
+    {first, second} = Enum.split(keys, 4)
+
+    send(collector, :tick)
+    assert %{sampler: worker, sample_after: after_first} = :sys.get_state(collector)
+    assert is_pid(worker)
+    assert after_first == List.last(first)
+    assert wait_for(collector, &sampled_group?(&1, first), 170)
+
+    assert wait_for(collector, &sampled_group?(&1, first ++ second), 280)
+    assert :sys.get_state(collector).sample_after == List.last(second)
+  end
+
+  defp sampled_group?(%{sampler: nil, run_samples: samples}, keys) do
+    Enum.sort(Map.keys(samples)) == keys and
+      Enum.all?(samples, &match?({_, {_, %{run: 1}}}, &1))
+  end
+
+  defp sampled_group?(_, _), do: false
+
   test "exit records have strict byte, sequence and committed line boundaries" do
     committed = exit_line(1, 0, 1, 7)
     assert {:ok, [%{run: 1, code: 7}]} = ExitHistory.parse(committed <> ~s({"run":2))
@@ -1099,9 +1160,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     %{context | target: target, capabilities: %{context.capabilities | target: target}}
   end
 
-  defp instance(name, status) do
-    id = String.duplicate("a", 64)
-
+  defp instance(name, status, id \\ String.duplicate("a", 64)) do
     config =
       Container.keys(%{
         id: id,

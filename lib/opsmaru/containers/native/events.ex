@@ -10,7 +10,6 @@ defmodule Opsmaru.Containers.Native.Events do
   @lookup 500
   @poll 100
   @sample_budget 800
-  @sample_batch 8
   @sample_concurrency 4
   @idle 60_000
   @max_followers 128
@@ -222,7 +221,7 @@ defmodule Opsmaru.Containers.Native.Events do
     state =
       %{state | history: EventHistory.expire(state.history, time)}
       |> prune_run_samples()
-      |> sample_runs(time)
+      |> sample_runs()
 
     cond do
       map_size(state.followers) > 0 or EventOwnership.running?(state.objects) ->
@@ -380,7 +379,7 @@ defmodule Opsmaru.Containers.Native.Events do
 
   # File reads can take appreciable time. Keep them off the lifecycle ingest
   # process and rotate a small batch when many active workloads share a target.
-  defp sample_runs(%{sampler: nil, readers: readers} = state, time) when map_size(readers) > 0 do
+  defp sample_runs(%{sampler: nil, readers: readers} = state) when map_size(readers) > 0 do
     candidates =
       state.objects
       |> Map.values()
@@ -388,7 +387,8 @@ defmodule Opsmaru.Containers.Native.Events do
       |> Enum.sort_by(& &1.key)
 
     {prior, next} = Enum.split_while(candidates, &(&1.key <= state.sample_after))
-    batch = Enum.take(next ++ prior, @sample_batch)
+    # Advance the cursor only over workloads that have a slot in this batch.
+    batch = Enum.take(next ++ prior, @sample_concurrency)
 
     case List.last(batch) do
       nil ->
@@ -396,25 +396,19 @@ defmodule Opsmaru.Containers.Native.Events do
 
       last ->
         collector = self()
-        worker = spawn_link(fn -> run_samples(collector, state.native, batch, time) end)
+        worker = spawn_link(fn -> run_samples(collector, state.native, batch) end)
         %{state | sampler: worker, sample_after: last.key}
     end
   end
 
-  defp sample_runs(state, _), do: state
+  defp sample_runs(state), do: state
 
-  defp run_samples(collector, native, batch, time) do
+  defp run_samples(collector, native, batch) do
     results =
       batch
       |> Task.async_stream(
         fn actor ->
-          deadline = time + @sample_budget
-
-          result =
-            if remaining(deadline) > 0,
-              do: RunEvents.read(native, actor, deadline),
-              else: :deferred
-
+          result = RunEvents.read(native, actor, now() + @sample_budget)
           {actor, result, now()}
         end,
         max_concurrency: @sample_concurrency,
@@ -429,8 +423,6 @@ defmodule Opsmaru.Containers.Native.Events do
 
     send(collector, {:run_samples, self(), results})
   end
-
-  defp record_sample({_, :deferred, _}, state), do: state
 
   defp record_sample({actor, result, observed}, state) do
     if state.objects[actor.key] == actor do
