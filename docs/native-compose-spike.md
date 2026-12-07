@@ -164,6 +164,26 @@ The test bridges, ACLs and projects were removed. The inherited bridge
 configuration matched before and after, and the isolated VM jobs were
 unloaded.
 
+## Docker registry lifecycle on published exOS LTS
+
+Task 2.3's final registry check ran on 2026-12-07 on a fresh published
+`exos-26.05-lts-2` VM (Incus 7.0.2), using the corrected network code
+at `43ebf86` and pinned Docker Engine 29.10.0 in `native-accept`.
+The disposable Docker listener selected the native engine for registry
+requests. Its [registry workflow](../test/acceptance/compose/network_registry.sh)
+created an automatically addressed ordinary network and an explicitly
+addressed internal network for `macus-docker-spike`.
+
+Docker showed the expected names, IDs, labels, subnets and gateways.
+Direct Incus inspection found the two matching bridges and ACLs, verified
+their owner and Docker IDs, confirmed the ordinary and internal policy
+settings and the new workload allowlist entries, and verified that the
+other project's configuration and the original bridge were unchanged.
+After exact-ID Docker removal, both lookups returned 404 and Docker and
+Incus inventory matched the baseline. The scoped fixture resources were
+removed. Endpoint allocation and Docker live connect and disconnect
+remain task 5.2.
+
 ## Network options considered
 
 1. **Host-owned Incus bridges with isolated workload projects.** The revised design uses a trusted appliance control plane to provision each Compose network as an ordinary Linux bridge in Incus's `default` network project and grant its isolated workload project access to that bridge. The workload project still owns its instances, images and volumes. Both appliance versions provide `restricted.networks.access` for restricted projects that inherit networks with `features.networks=false`. Starting with one bridge per Compose network preserves the proposed separate L2 segments and the native bridge's IPAM and DNS features without requiring OVN. The live exOS probes verified host-scoped create/delete, project allowlists, scoped ACL behavior and the production shim’s static IPv4 hot-add. Dynamic addressing and the final isolation policy still need qualification. The trusted control plane needs an explicit resource ownership rule and must reject access to unrelated bridges. [Incus 7.0.2 project access](https://github.com/lxc/incus/blob/v7.0.2/internal/server/project/project.go#L247-L274), [Incus 7.7.0 project access](https://github.com/lxc/incus/blob/v7.7.0/internal/server/project/project.go#L303-L331), [Incus bridge ACLs](https://linuxcontainers.org/incus/docs/main/howto/network_acls/#differences-between-bridge-and-ovn-networks).
