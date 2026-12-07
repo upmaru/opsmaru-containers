@@ -361,13 +361,18 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   defp start_selected(context, container, deadline, host) do
     native = context.target.native
 
-    with {:ok, previous} <- record(native, container, deadline),
-         :ok <- DNS.before_start(native, container, deadline),
-         {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
-         {:ok, record} <- start_run(native, container, previous, deadline, bindings),
-         {:ok, 204} = result <- start_result(record) do
+    start = fn ->
+      with {:ok, previous} <- record(native, container, deadline),
+           {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
+           {:ok, record} <- start_run(native, container, previous, deadline, bindings),
+           {:ok, 204} <- start_result(record) do
+        {:started, bindings}
+      end
+    end
+
+    with {:started, bindings, dns} <- DNS.start(native, container, deadline, start) do
       Ports.notify_current(host, context, container, bindings, deadline)
-      result
+      with :ok <- dns, do: {:ok, 204}
     end
   end
 

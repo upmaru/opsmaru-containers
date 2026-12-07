@@ -169,21 +169,41 @@ defmodule Opsmaru.Containers.Native.DNS do
 
   defp installed(_, _, _, _), do: unavailable("DNS installation could not be confirmed")
 
-  def before_start(_native, %{dns: nil}, _deadline), do: :ok
+  def start(_native, %{dns: nil}, _deadline, start) do
+    with {:started, outcome} <- start.(), do: {:started, outcome, :ok}
+  end
 
-  def before_start(native, %{dns: "ready"} = container, deadline) do
+  def start(native, %{dns: "ready"} = container, deadline, start) do
     lock(native, container.id, deadline, fn ->
-      sync(native, container, "Stopped", deadline)
+      start_locked(native, container, deadline, start)
     end)
   end
 
-  def before_start(_, _, _), do: unavailable("the container's DNS installation is unconfirmed")
+  def start(_, _, _, _), do: unavailable("the container's DNS installation is unconfirmed")
+
+  defp start_locked(native, container, deadline, start) do
+    with {:ok, initial} <- sync(native, container, "Stopped", deadline),
+         {:ok, _} <- ready_recipient(native, container, "Stopped", deadline),
+         {:started, outcome} <- start.() do
+      # A peer may have committed a change while its refresher waited for
+      # this start. Check the current owned instance and peer inventory
+      # before releasing the lock, even if that refresher ran out of time.
+      refreshed = refresh_running(native, container, deadline, initial)
+
+      dns =
+        if refreshed == :ok,
+          do: :ok,
+          else: unavailable("the container started and its DNS refresh could not be confirmed")
+
+      {:started, outcome, dns}
+    end
+  end
 
   def unpause(_native, %{dns: nil}, _deadline, resume), do: resume.()
 
   def unpause(native, %{dns: "ready"} = container, deadline, resume) do
     lock(native, container.id, deadline, fn ->
-      with :ok <- sync(native, container, "Frozen", deadline),
+      with {:ok, _} <- sync(native, container, "Frozen", deadline),
            {:ok, _} <- ready_recipient(native, container, "Frozen", deadline) do
         resume.()
       end
@@ -218,14 +238,14 @@ defmodule Opsmaru.Containers.Native.DNS do
         |> Enum.each(&refresh_peer(native, &1, deadline))
 
       _ ->
-        Logger.warning("native engine: running DNS recipients could not be listed")
+        Logger.warning("native engine: DNS recipients could not be listed")
     end
   end
 
-  # A paused recipient may resume while a peer change is being published.
-  # Queue it on the same lock as unpause and decide from its fresh state.
+  # A stopped or paused recipient may become active while a peer change
+  # is being published. Queue on its lock and decide from its fresh state.
   defp affected_peer?(%{status: status, dns: "ready"} = container, affected)
-       when status in ["Running", "Frozen"],
+       when status in ["Running", "Starting", "Stopped", "Frozen"],
        do: not MapSet.disjoint?(MapSet.new(networks(container)), MapSet.new(affected))
 
   defp affected_peer?(_, _), do: false
@@ -239,11 +259,20 @@ defmodule Opsmaru.Containers.Native.DNS do
     end
   end
 
-  defp refresh_running(native, container, deadline) do
+  defp refresh_running(native, container, deadline, previous \\ nil) do
     case recipient(native, container.instance, container.id, "ready", deadline) do
-      {:ok, %{container: %{status: "Running"}} = owned} -> sync_recipient(native, owned, deadline)
-      {:ok, _} -> :ok
-      error -> error
+      {:ok, %{container: %{status: "Running"}} = owned} ->
+        with {:ok, _} <- sync_recipient(native, owned, deadline, previous), do: :ok
+
+      {:ok, %{container: %{status: status}}}
+      when is_nil(previous) or status in ["Stopped", "Stopping", "Frozen"] ->
+        :ok
+
+      {:ok, _} ->
+        unavailable("the current start's DNS recipient state could not be confirmed")
+
+      error ->
+        error
     end
   end
 
@@ -261,14 +290,18 @@ defmodule Opsmaru.Containers.Native.DNS do
     end
   end
 
-  defp sync_recipient(native, owned, deadline) do
+  defp sync_recipient(native, owned, deadline, previous \\ nil) do
     instance = owned.container.instance
 
     with :ok <- verify_spec(native, instance, deadline),
          {:ok, records, _} <- verified_endpoints(native, owned.row, deadline),
          {:ok, bytes} <- record_bytes(native, owned, records, deadline) do
       attempts = if owned.container.status == "Running", do: 2, else: 1
-      replace(native, instance, bytes, deadline, attempts)
+
+      result =
+        if bytes == previous, do: :ok, else: replace(native, instance, bytes, deadline, attempts)
+
+      with :ok <- result, do: {:ok, bytes}
     end
   end
 
