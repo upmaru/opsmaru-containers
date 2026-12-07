@@ -29,6 +29,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       BindPolicy,
       EngineRequest,
       EngineSelection,
+      EventsStream,
       Exchange,
       HTTP,
       Relays,
@@ -37,6 +38,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     }
 
     alias Opsmaru.Containers.Native.{
+      Events,
       Exec,
       Lifecycle,
       Listing,
@@ -53,6 +55,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Opsmaru.Containers.Transport.Stream
 
     @chunk_bytes 65_536
+    @event_poll 50
+    @event_setup_timeout 5_000
     @max_checked_body 1_048_576
     @guarded_paths ["/containers/create", "/exec/{name:.*}/start"]
     @exchange_key {__MODULE__, :exchange}
@@ -1142,7 +1146,23 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp consume(_, _), do: {:error, :invalid_request_length}
 
-    defp respond(conn, response, admission, monitor) do
+    # Dockerd sees the original request and supplies the HTTP status before
+    # native query restrictions are considered or a response is committed.
+    defp respond(
+           conn,
+           %{status: 200} = response,
+           %{route: %{"path" => "/events"}, context: %{target: %{native: %{events?: true}}}} =
+             admission,
+           monitor
+         ) do
+      Exchange.sent(current_exchange(), :sent)
+      respond_events(conn, response, admission, monitor)
+    end
+
+    defp respond(conn, response, admission, monitor),
+      do: respond_nested(conn, response, admission, monitor)
+
+    defp respond_nested(conn, response, admission, monitor) do
       Exchange.sent(current_exchange(), :sent)
       caps = admission.context.capabilities
       rewrite? = caps.maximum != admission.maximum or caps.minimum != admission.minimum
@@ -1167,6 +1187,140 @@ if Code.ensure_loaded?(Plug.Conn) do
           |> write_head()
           |> stream_response(response, monitor)
       end
+    end
+
+    defp respond_events(conn, response, admission, monitor) do
+      deadline = min(response.deadline, now() + @event_setup_timeout)
+
+      with {:ok, query} <- EventsStream.query(conn.query_string),
+           {:ok, collector} <- Events.ensure(admission.context, deadline),
+           :ok <- allowed_event_filters(query, collector, deadline),
+           {:ok, source} <- EventsStream.open(response, admission.version),
+           {:ok, clock} <- EventsStream.appliance_time(query, response.headers),
+           {:ok, cursor, _coverage, replay} <-
+             Events.follow(collector, query.since, query.until, clock, deadline) do
+        state = %{
+          collector: collector,
+          cursor: cursor,
+          query: query,
+          source: source,
+          deadline: response.deadline,
+          monitor: monitor
+        }
+
+        merge_events(conn, response, admission, state, replay)
+      else
+        :nested -> respond_nested(conn, response, admission, monitor)
+        {:error, status, message} -> refuse(conn, status, message)
+        {:error, :event_gap} -> refuse(conn, 503, "native engine: event history is incomplete")
+        {:error, _} -> refuse(conn, 503, "native engine: Incus events are not available")
+      end
+    end
+
+    defp allowed_event_filters(query, collector, deadline) do
+      case EventsStream.unsupported(query) do
+        [] ->
+          :ok
+
+        [key | _] ->
+          case Events.has_objects?(collector, deadline) do
+            {:ok, true} ->
+              {:error, 400, "native engine: unsupported event filter #{inspect(key)}"}
+
+            {:ok, false} ->
+              :nested
+
+            error ->
+              error
+          end
+      end
+    end
+
+    defp merge_events(conn, response, admission, state, replay) do
+      commit(200)
+      conn = response_headers(conn, response, admission, false)
+      conn = write_head(fn -> Plug.Conn.send_chunked(conn, 200) end)
+
+      case write_native_events(conn, state, replay) do
+        {:ok, conn} -> event_loop(conn, state)
+        {:closed, conn} -> conn
+      end
+    after
+      Events.leave(state.collector, state.cursor, now() + @event_poll)
+    end
+
+    # The upstream protocol gives no boundary between Docker history and
+    # live records. Emit the retained native prefix first, then interleave
+    # complete Docker records and fresh native events while the relay is open.
+    defp event_loop(conn, state) do
+      case with_task(fn -> EventsStream.next(state.source) end, fn reader ->
+             await_event(conn, state, reader.ref)
+           end) do
+        {:next, conn, source} -> event_loop(conn, %{state | source: source})
+        {:closed, conn} -> conn
+      end
+    end
+
+    defp await_event(conn, state, reader) do
+      case wait_for_io(reader, nil, state.monitor, min(@event_poll, remaining(state.deadline))) do
+        {:response, {:ok, frame, source}} ->
+          with {:ok, conn} <- write_event(conn, frame),
+               {:ok, conn} <- flush_native_events(conn, state) do
+            {:next, conn, source}
+          end
+
+        {:response, :eof} ->
+          with {:ok, conn} <- flush_native_events(conn, state), do: {:closed, conn}
+
+        {:response, {:error, _}} ->
+          event_stream_failed(:backend_closed)
+
+        :pending ->
+          if remaining(state.deadline) == 0, do: event_stream_failed(:deadline)
+
+          with {:ok, conn} <- flush_native_events(conn, state),
+               do: await_event(conn, state, reader)
+      end
+    end
+
+    defp flush_native_events(conn, state) do
+      case Events.next(
+             state.collector,
+             state.cursor,
+             min(state.deadline, now() + @event_setup_timeout)
+           ) do
+        {:ok, events} -> write_native_events(conn, state, events)
+        {:error, :deadline} -> event_stream_failed(:deadline)
+        {:error, _} -> event_stream_failed(:backend_closed)
+      end
+    end
+
+    defp write_native_events(conn, state, events) do
+      events
+      |> Elixir.Stream.filter(&EventsStream.matches?(&1, state.query))
+      |> Enum.reduce_while({:ok, conn}, fn event, {:ok, conn} ->
+        case write_event(conn, EventsStream.encode(state.source, event)) do
+          {:ok, _} = reply -> {:cont, reply}
+          closed -> {:halt, closed}
+        end
+      end)
+    end
+
+    defp write_event(conn, bytes) do
+      case chunk(conn, bytes) do
+        {:ok, conn} ->
+          Exchange.response_bytes(current_exchange(), IO.iodata_length(bytes))
+          {:ok, conn}
+
+        {:error, _} ->
+          Exchange.interrupt(current_exchange(), :caller_closed)
+          {:closed, conn}
+      end
+    end
+
+    defp event_stream_failed(reason) do
+      Exchange.interrupt(current_exchange(), reason)
+      raise "Docker event stream ended before completion"
     end
 
     defp respond_version(conn, response, admission, monitor) do
