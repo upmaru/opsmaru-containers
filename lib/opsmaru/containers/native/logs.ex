@@ -29,6 +29,7 @@ defmodule Opsmaru.Containers.Native.Logs do
          options = %{
            stdout: truthy?(query["stdout"]),
            stderr: truthy?(query["stderr"]),
+           tty?: get_in(container.config, ["Config", "Tty"]) == true,
            timestamps: truthy?(query["timestamps"]),
            follow: truthy?(query["follow"]),
            since: since,
@@ -300,12 +301,16 @@ defmodule Opsmaru.Containers.Native.Logs do
       (options.until == nil or record.time <= options.until)
   end
 
-  @doc "A record as a Docker multiplexed frame, with its timestamp when asked."
+  @doc "A record as Docker log bytes, with its timestamp when requested."
   def format(record, options) do
     data =
       if options[:timestamps], do: [timestamp(record.time), " ", record.data], else: record.data
 
-    Exec.frame(if(record.stream == :stdout, do: 1, else: 2), IO.iodata_to_binary(data))
+    if options[:tty?] do
+      data
+    else
+      Exec.frame(if(record.stream == :stdout, do: 1, else: 2), IO.iodata_to_binary(data))
+    end
   end
 
   @doc "RFC 3339 with nine fractional digits, as Docker's `RFC3339NanoFixed`."

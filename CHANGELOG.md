@@ -12,6 +12,8 @@
   volumes keep copy-up metadata outside the mounted data directory.
   Existing volume records retain their original layout. The nested engine
   remains the Docker image store and handles BuildKit.
+- Preserve raw terminal output in native Docker logs, including followed
+  streams, while ordinary logs keep Docker multiplex framing.
 - Add native health, restart and event reporting. Configured workloads
   report Docker's initial `starting` health before a confirmed probe.
   Native event readers use a separate bounded lease. Mutations can wait

@@ -34,7 +34,8 @@ if Code.ensure_loaded?(Plug.Conn) do
       HTTP,
       Relays,
       Route,
-      Routing
+      Routing,
+      Version
     }
 
     alias Opsmaru.Containers.Native.{
@@ -579,7 +580,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    # Logs are streamed as Docker's multiplexed stream. The status line is
+    # Logs use raw TTY output or Docker's multiplexed frames. The status line is
     # sent with the first record, or once the records already written are
     # read, so a malformed log before any output is still an error status.
     defp native_logs(conn, admission, container, query, deadline) do
@@ -594,21 +595,34 @@ if Code.ensure_loaded?(Plug.Conn) do
       Process.put(key, {:pending, conn})
       native = admission.context.target.native
 
+      headers = [
+        {"content-type", logs_content_type(options.tty?, admission.version)},
+        {"api-version", admission.maximum}
+      ]
+
       try do
         with_client_monitor(conn, fn monitor ->
-          emit = &logs_emit(&1, key, admission, monitor)
+          emit = &logs_emit(&1, key, headers, monitor)
 
           native
           |> Logs.stream(container, options, emit, deadline)
-          |> logs_result(key, admission, monitor)
+          |> logs_result(key, headers, monitor)
         end)
       after
         Process.delete(key)
       end
     end
 
-    defp logs_result(:ok, key, admission, monitor) do
-      logs_emit(:begin, key, admission, monitor)
+    defp logs_content_type(true, _), do: "application/vnd.docker.raw-stream"
+
+    defp logs_content_type(false, version) do
+      if Version.parse(version) >= {:ok, {1, 42}},
+        do: "application/vnd.docker.multiplexed-stream",
+        else: "application/vnd.docker.raw-stream"
+    end
+
+    defp logs_result(:ok, key, headers, monitor) do
+      logs_emit(:begin, key, headers, monitor)
       {_, conn} = Process.get(key)
       conn
     end
@@ -623,16 +637,13 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp logs_emit(:poll, _, _, monitor), do: if(client_gone?(monitor), do: :halt, else: :ok)
 
-    defp logs_emit(:begin, key, admission, _) do
+    defp logs_emit(:begin, key, headers, _) do
       case Process.get(key) do
         {:pending, conn} ->
           Exchange.sent(current_exchange(), :sent)
           commit(200)
 
-          conn =
-            conn
-            |> Plug.Conn.put_resp_content_type("application/vnd.docker.multiplexed-stream", nil)
-            |> Plug.Conn.put_resp_header("api-version", admission.maximum)
+          conn = Plug.Conn.merge_resp_headers(conn, headers)
 
           Process.put(key, {:open, write_head(fn -> Plug.Conn.send_chunked(conn, 200) end)})
           :ok
@@ -645,8 +656,8 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp logs_emit({:data, data}, key, admission, monitor) do
-      with :ok <- logs_emit(:begin, key, admission, monitor) do
+    defp logs_emit({:data, data}, key, headers, monitor) do
+      with :ok <- logs_emit(:begin, key, headers, monitor) do
         {:open, conn} = Process.get(key)
         bytes = IO.iodata_to_binary(data)
 
