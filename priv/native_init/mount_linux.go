@@ -20,6 +20,8 @@ const (
 	atFollow           = 0x400
 	renameNoReplace    = 1
 	maxXattrSize       = 64 << 10
+	// O_PATH works for metadata-only access even when the copied mode is 0000.
+	readCopyLink = 0x200000
 )
 
 type hostMounts struct{}
@@ -84,6 +86,22 @@ func (hostMounts) tmpfs(target string, size int64, mode uint32) error {
 
 func (hostMounts) unmount(target string) error {
 	return syscall.Unmount(target, syscall.MNT_DETACH)
+}
+
+func openCopyLeaf(parent *copyDirectory, name string, flags int, mode uint32) (*os.File, error) {
+	// The parent is already held, and the single final component must never
+	// be resolved by os.Root's in-root symlink traversal.
+	for {
+		fd, err := syscall.Openat(int(parent.file.Fd()), name, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, mode)
+		runtime.KeepAlive(parent)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return nil, &os.PathError{Op: "open copy-up entry", Path: name, Err: err}
+		}
+		return os.NewFile(uintptr(fd), name), nil
+	}
 }
 
 func renameIntoVolume(source, dest *copyDirectory, name string) error {

@@ -11,12 +11,27 @@ import (
 
 type hostMounts struct{}
 
+const readCopyLink = os.O_RDONLY | syscall.O_NONBLOCK
+
 var errMountPlatform = errors.New("native mounts require Linux")
 
 func (hostMounts) staged(string) error               { return errMountPlatform }
 func (hostMounts) bind(string, string, bool) error   { return errMountPlatform }
 func (hostMounts) tmpfs(string, int64, uint32) error { return errMountPlatform }
 func (hostMounts) unmount(string) error              { return errMountPlatform }
+
+func openCopyLeaf(parent *copyDirectory, name string, flags int, mode uint32) (*os.File, error) {
+	// Local fixture builds have no native guest mounts. Check the leaf
+	// explicitly so these builds exercise the same refusal for symlinks.
+	info, err := parent.root.Lstat(name)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, &os.PathError{Op: "open copy-up entry", Path: name, Err: syscall.ELOOP}
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return parent.root.OpenFile(name, flags|syscall.O_NOFOLLOW, os.FileMode(mode))
+}
 
 // Non-Linux builds are used only by local fixtures. Linux publication uses
 // the kernel's atomic no-replace rename for concurrent writers.

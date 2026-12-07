@@ -114,7 +114,7 @@ func populateVolume(volume, source string, spec mountSpec) error {
 }
 
 func lockVolume(volume *copyDirectory) (*os.File, error) {
-	marker, err := volume.root.OpenFile(copyMarker, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	marker, err := openCopyLeaf(volume, copyMarker, os.O_RDWR|os.O_CREATE|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open copy-up marker: %w", err)
 	}
@@ -287,9 +287,8 @@ func stageImageContents(source string, stage *copyDirectory) (os.FileInfo, error
 	if !info.IsDir() {
 		return nil, errors.New("image volume target is not a directory")
 	}
-	tree := imageCopy{links: make(map[fileIdentity]*os.File)}
-	defer tree.close()
-	if err := tree.children(source, stage); err != nil {
+	tree := imageCopy{stage: stage, links: make(map[fileIdentity]copiedLink)}
+	if err := tree.children(source, stage, "."); err != nil {
 		return nil, err
 	}
 	return info, stage.file.Sync()
@@ -336,31 +335,36 @@ func publishImageContents(volume *copyDirectory, marker *os.File, source, name s
 
 type fileIdentity struct{ device, inode uint64 }
 
+func identifyFile(info os.FileInfo) fileIdentity {
+	stat := info.Sys().(*syscall.Stat_t)
+	return fileIdentity{device: uint64(stat.Dev), inode: stat.Ino}
+}
+
+type copiedLink struct {
+	path     string
+	identity fileIdentity
+}
+
 type imageCopy struct {
-	links map[fileIdentity]*os.File
+	stage *copyDirectory
+	links map[fileIdentity]copiedLink
 }
 
-func (tree imageCopy) close() {
-	for _, file := range tree.links {
-		file.Close()
-	}
-}
-
-func (tree imageCopy) children(source string, dest *copyDirectory) error {
+func (tree imageCopy) children(source string, dest *copyDirectory, relative string) error {
 	children, err := os.ReadDir(source)
 	if err != nil {
 		return err
 	}
 	for _, child := range children {
 		name := child.Name()
-		if err := tree.entry(filepath.Join(source, name), dest, name); err != nil {
+		if err := tree.entry(filepath.Join(source, name), dest, relative, name); err != nil {
 			return fmt.Errorf("copy image entry %q: %w", name, err)
 		}
 	}
 	return nil
 }
 
-func (tree imageCopy) entry(source string, dest *copyDirectory, name string) error {
+func (tree imageCopy) entry(source string, dest *copyDirectory, relative, name string) error {
 	info, err := os.Lstat(source)
 	if err != nil {
 		return err
@@ -380,7 +384,7 @@ func (tree imageCopy) entry(source string, dest *copyDirectory, name string) err
 		}); err != nil {
 			return err
 		}
-		if err := tree.children(source, child); err != nil {
+		if err := tree.children(source, child, filepath.Join(relative, name)); err != nil {
 			return err
 		}
 		if err := dest.checkEntry(name, child.file, true); err != nil {
@@ -400,20 +404,30 @@ func (tree imageCopy) entry(source string, dest *copyDirectory, name string) err
 		}
 		return copyImageSymlinkMetadata(source, dest, name, info)
 	case info.Mode().IsRegular():
-		ids := info.Sys().(*syscall.Stat_t)
-		identity := fileIdentity{uint64(ids.Dev), ids.Ino}
-		if earlier, linked := tree.links[identity]; linked {
+		identity := identifyFile(info)
+		if previous, linked := tree.links[identity]; linked {
+			earlier, err := tree.stage.openHardLink(previous)
+			if err != nil {
+				return err
+			}
+			defer earlier.Close()
 			return linkImageFile(earlier, dest, name)
 		}
 		output, err := copyImageFile(source, dest, name, info)
 		if err != nil {
 			return err
 		}
-		if ids.Nlink > 1 {
-			tree.links[identity] = output
-			return nil
+		if info.Sys().(*syscall.Stat_t).Nlink == 1 {
+			return output.Close()
 		}
-		return output.Close()
+		// Save only the staged path and identity, so disjoint hard-link groups
+		// never accumulate open descriptors.
+		copied, statErr := output.Stat()
+		if err := errors.Join(statErr, output.Close()); err != nil {
+			return err
+		}
+		tree.links[identity] = copiedLink{path: filepath.Join(relative, name), identity: identifyFile(copied)}
+		return nil
 	default:
 		return fmt.Errorf("unsupported image volume entry type %s", info.Mode().Type())
 	}

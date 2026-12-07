@@ -57,3 +57,33 @@ func TestLinuxVolumeCopiesXattrsAndLinkTimestamps(t *testing.T) {
 		t.Fatalf("symlink times not preserved: atime %v, mtime %v", dates.Atim, dates.Mtim)
 	}
 }
+
+func TestLinuxHardLinkSourceCanReopenWithModeZero(t *testing.T) {
+	stage := t.TempDir()
+	name := filepath.Join(stage, "file")
+	mustWrite(t, name, "source")
+	if err := os.Chmod(name, 0); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := openCopyDirectory(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.close()
+	file, err := dir.openHardLink(copiedLink{path: "file", identity: identifyFile(info)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := linkImageFile(file, dir, "alias"); err != nil {
+		t.Fatal(err)
+	}
+	alias, err := os.Stat(filepath.Join(stage, "alias"))
+	if err != nil || !os.SameFile(info, alias) || alias.Mode().Perm() != 0 {
+		t.Fatalf("mode-zero hard link changed: %v, %v", alias, err)
+	}
+}

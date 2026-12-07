@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -90,6 +92,43 @@ func (d *copyDirectory) checkEntry(name string, file *os.File, directory bool) e
 		return fmt.Errorf("copy-up entry %s changed identity while open", name)
 	}
 	return nil
+}
+
+func (d *copyDirectory) openHardLink(link copiedLink) (*os.File, error) {
+	if !filepath.IsLocal(link.path) || filepath.Clean(link.path) != link.path || link.path == "." {
+		return nil, errors.New("invalid relative copy-up hard link path")
+	}
+	parts := strings.Split(link.path, "/")
+	parent := d
+	defer func() {
+		if parent != d {
+			parent.close()
+		}
+	}()
+	for _, component := range parts[:len(parts)-1] {
+		child, err := parent.open(component)
+		if err != nil {
+			return nil, err
+		}
+		if parent != d {
+			parent.close()
+		}
+		parent = child
+	}
+	file, err := openCopyLeaf(parent, parts[len(parts)-1], readCopyLink, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || identifyFile(info) != link.identity {
+		file.Close()
+		return nil, fmt.Errorf("copy-up hard link source %s changed identity", link.path)
+	}
+	return file, nil
 }
 
 func (d *copyDirectory) entries() ([]os.DirEntry, error) {

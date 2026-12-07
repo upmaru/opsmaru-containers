@@ -67,6 +67,8 @@ links and their metadata. An already populated volume keeps its existing
 files. The same image and target can retry interrupted private staging.
 The shim holds directory handles throughout copy-up and checks the
 staging directory and locked marker identities before advancing state.
+For a hard link it reopens the recorded staged inode just long enough
+to create the link, so large image trees need no handle per inode.
 Interrupted publication or an invalid marker prevents attachment and
 leaves the volume for inspection. `no_copy` skips copy-up without
 claiming the volume or bypassing an incomplete marker. Setup errors
@@ -224,8 +226,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `94c753e53b67a404de3766a3eca873a857f1fe3dca68234a7a24a29dafd28d6c` |
-| linux/arm64 | `b3caf2d0dd681286325c860ff45f2ff3153c528465c139e05a5233ae67076cd0` |
+| linux/amd64 | `0a1e8adcb16027ffcde67fe58c4c06b0accbe14a5a9466316b96ab8913f6bf2b` |
+| linux/arm64 | `2d74f62d82a418a66f4c66bab7325b41acdb15fe8ae73f60fd20bf8683056a22` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 

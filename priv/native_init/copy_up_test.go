@@ -3,9 +3,12 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -228,6 +231,19 @@ func TestVolumeCopyUpRefusesSymlinkAtStagingName(t *testing.T) {
 	}
 }
 
+func TestVolumeCopyUpRefusesSymbolicMarkerWithoutCreatingItsTarget(t *testing.T) {
+	image, volume := t.TempDir(), t.TempDir()
+	if err := os.Symlink("other", filepath.Join(volume, copyMarker)); err != nil {
+		t.Fatal(err)
+	}
+	if err := populateVolume(volume, image, mountSpec{noCopy: true}); err == nil {
+		t.Fatal("symbolic marker was accepted")
+	}
+	if _, err := os.Lstat(filepath.Join(volume, "other")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marker symlink caused another entry to be created: %v", err)
+	}
+}
+
 func TestCopyDirectoryChecksHeldStageAndMarkerIdentity(t *testing.T) {
 	path := t.TempDir()
 	root, err := openCopyDirectory(path)
@@ -273,6 +289,110 @@ func TestCopyDirectoryChecksHeldStageAndMarkerIdentity(t *testing.T) {
 	}
 	assertVolumeFile(t, path, copyMarker, "replacement")
 	assertVolumeFile(t, path, "retained-marker", "")
+}
+
+func TestVolumeCopyUpKeepsHardLinkFileHandlesBounded(t *testing.T) {
+	const fixture = "OPSMARU_INIT_COPY_LIMIT_FIXTURE"
+	if os.Getenv(fixture) == "" {
+		// Lower the limit only in this fixture's process so the other tests
+		// and the caller keep their existing limits.
+		child := exec.Command(os.Args[0], "-test.run=^TestVolumeCopyUpKeepsHardLinkFileHandlesBounded$", "-test.v")
+		child.Env = append(os.Environ(), fixture+"=1")
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("bounded hard-link copy: %v\n%s", err, output)
+		}
+		return
+	}
+
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	limit.Cur = min(limit.Cur, 64)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+
+	image, volume := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(image, "second"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const linkGroups int = 160
+	for i := range linkGroups {
+		name := fmt.Sprintf("data-%03d", i)
+		first := filepath.Join(image, "first", name)
+		mustWrite(t, first, name)
+		if err := os.Link(first, filepath.Join(image, "second", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := populateVolume(volume, image, mountSpec{owner: copyOwner("a")}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range linkGroups {
+		name := fmt.Sprintf("data-%03d", i)
+		first, err := os.Stat(filepath.Join(volume, "first", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := os.Stat(filepath.Join(volume, "second", name))
+		if err != nil || !os.SameFile(first, second) {
+			t.Fatalf("hard-link group %s lost its identity: %v", name, err)
+		}
+	}
+}
+
+func TestCopyHardLinkRefusesReplacedInodeAndSymlinkComponents(t *testing.T) {
+	volume := t.TempDir()
+	first := filepath.Join(volume, "first")
+	file := filepath.Join(first, "file")
+	saved := filepath.Join(first, "saved")
+	mustWrite(t, file, "fixture source")
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := openCopyDirectory(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.close()
+	link := copiedLink{path: "first/file", identity: identifyFile(info)}
+	opened, err := root.openHardLink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened.Close()
+	refuse := func() {
+		t.Helper()
+		if file, err := root.openHardLink(link); err == nil {
+			file.Close()
+			t.Fatal("changed hard-link path was accepted")
+		}
+	}
+	if err := os.Rename(file, saved); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, file, "different inode")
+	refuse()
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("saved", file); err != nil {
+		t.Fatal(err)
+	}
+	refuse()
+	if err := os.Rename(saved, file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(first, filepath.Join(volume, "renamed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("renamed", first); err != nil {
+		t.Fatal(err)
+	}
+	refuse()
+	assertVolumeFile(t, volume, "renamed/file", "fixture source")
 }
 
 func writeFixtureCopyState(t *testing.T, volume string, state copyState) {
