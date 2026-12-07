@@ -31,7 +31,7 @@ func TestSpecDefaultsAndValidation(t *testing.T) {
 		"version":                `{"version":3,"argv":["x"]}`,
 		"empty argv":             `{"version":1,"argv":[]}`,
 		"unknown field":          `{"version":1,"argv":["x"],"tty":true}`,
-		"unimplemented V2 field": `{"version":2,"argv":["x"],"tty":true}`,
+		"unimplemented V2 field": `{"version":2,"argv":["x"],"attach_stdin":true}`,
 		"relative cwd":           `{"version":1,"argv":["x"],"cwd":"tmp"}`,
 		"bad signal":             `{"version":1,"argv":["x"],"stop_signal":"SIGNOPE"}`,
 		"bad driver":             `{"version":1,"argv":["x"],"log":{"driver":"syslog"}}`,

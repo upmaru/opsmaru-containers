@@ -150,7 +150,9 @@ defmodule Opsmaru.Containers.Native.AttachTest do
              Translate.prepare(%{"Image" => "busybox", "Tty" => true, "OpenStdin" => true}, nil)
 
     assert {:ok, prepared} =
-             Translate.prepare(%{"Image" => "busybox", "Tty" => true}, nil, false, nil, true)
+             Translate.prepare(%{"Image" => "busybox", "Tty" => true}, nil, false, nil,
+               attach: true
+             )
 
     assert {:error, 400, "native engine cannot honour: Tty"} =
              Translate.finish(
