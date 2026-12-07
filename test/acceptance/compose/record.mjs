@@ -84,6 +84,10 @@ const server = createServer({ allowHalfOpen: true }, (client) => {
           const id = parseJSON(message.body.toString())?.[field];
           if (typeof id === "string" && id.length <= 255) record.created = id;
         }
+        if (record.method === "GET" && message.status === 200 && /^\/(?:v\d+\.\d+\/)?info$/.test(record.path)) {
+          const clock = parseJSON(message.body.toString())?.SystemTime;
+          if (typeof clock === "string" && clock.length <= 40) record.daemonTime = clock;
+        }
         recordStarts(record, message.body);
       }
       write(record);

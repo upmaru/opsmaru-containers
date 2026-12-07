@@ -15,7 +15,7 @@ const services = {
 const steps = [
   "engine-version", "fresh-project", "pull", "up-wait", "ps", "port-web",
   "port-worker-1", "port-worker-2", "port-worker-udp", "dns-worker", "dns-web",
-  "egress-control", "internal-egress", "http-web", "mounts-web", "mounts-db",
+  "replay-clock", "egress-control", "replay-since", "internal-egress", "http-web", "mounts-web", "mounts-db",
   "logs", "named-volume-seed", "exec-stdin", "run-oneoff", "run-tty", "oneoff-cleanup", "restart", "pause", "unpause",
   "stop", "start", "kill", "flaky-up", "flaky-settle", "flaky-inspect",
   "image-volumes-first", "down", "up-attached", "named-volume-persisted", "image-volumes-second",
@@ -155,32 +155,84 @@ function mount(text, path, sizeKiB) {
   }
 }
 
+function completedBefore(record, order) {
+  return Number.isSafeInteger(record.order) && Number.isSafeInteger(record.responseOrder) &&
+    record.responseOrder > record.order && record.responseOrder < order;
+}
+
+function selected(filters, field, value) {
+  const entries = filters?.[field];
+  return Array.isArray(entries) ? entries.length === 1 && entries[0] === value :
+    entries?.[value] === true && Object.keys(entries).length === 1;
+}
+
+function successfulStarts(trace, id) {
+  return trace.filter((record) => record.method === "POST" && record.status === 204 &&
+    pathOf(record) === `/containers/${id}/start`);
+}
+
+export function daemonSince(clock) {
+  const match = clock.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/);
+  assert.ok(match, "daemon clock is not an RFC3339 timestamp");
+  const [, whole, fraction = "", offset] = match;
+  const seconds = Date.parse(whole + offset) / 1000;
+  assert.ok(Number.isSafeInteger(seconds) && seconds > 0, "invalid daemon clock");
+  return `${seconds}.${fraction.padEnd(9, "0")}`;
+}
+
+export function validateReplay(trace, project, clock, id) {
+  assert.match(id, fullID, "replay requires an exact owned workload ID");
+  const subscriptions = trace.filter((row) => row.method === "GET" && row.status === 200 &&
+    pathOf(row) === "/events" && selected(row.query?.filters, "container", id));
+  assert.equal(subscriptions.length, 1, "expected one explicit scoped since subscription");
+  const [event] = subscriptions;
+  const filters = event.query.filters;
+  assert.ok(selected(filters, "type", "container") && selected(filters, "event", "start") &&
+    selected(filters, "label", `${label}project=${project}`), "wrong explicit replay filters");
+  assert.equal(event.query.since, daemonSince(clock), "replay used a clock other than the recorded daemon time");
+  assert.ok(!event.query.until && Number.isSafeInteger(event.order), "invalid bounded replay request");
+
+  const create = trace.find((row) => row.method === "POST" && row.status === 201 &&
+    pathOf(row) === "/containers/create" && row.created === id &&
+    row.body?.Labels?.[label + "project"] === project &&
+    row.body.Labels[label + "service"] === "egress-control");
+  assert.ok(create, "replay target was not created as the owned control");
+  const [start] = successfulStarts(trace, id);
+  assert.ok(start && completedBefore(create, start.order) && completedBefore(start, event.order),
+    "target start did not complete before the replay request");
+  assert.ok(trace.some((row) => row.method === "GET" && row.status === 200 && pathOf(row) === "/info" &&
+    row.daemonTime === clock && completedBefore(row, start.order)),
+  "replay did not use a witnessed pre-start daemon clock");
+  assert.ok(event.eventStarts?.length > 0 && event.eventStarts.every((seen) => seen === id),
+    "replay did not return the completed start of the exact scoped workload");
+}
+
 export function validateStreams(trace, project) {
-  const event = trace.find((record) => pathOf(record) === "/events" && record.status === 200);
-  assert.ok(event?.query?.since && Number.isSafeInteger(event.order), "attached up did not request event replay");
+  const event = trace.find((record) => pathOf(record) === "/events" && record.status === 200 &&
+    !record.query?.filters?.container);
+  assert.ok(event?.query?.since && Number.isSafeInteger(event.order), "attached up did not request events");
   const filters = event.query.filters?.label;
   const filter = `${label}project=${project}`;
   assert.ok(Array.isArray(filters) ? filters.includes(filter) : filters?.[filter] === true,
     "attached up events were not project-scoped");
-  assert.ok(trace.some((record) => pathOf(record) === "/info" && record.status === 200),
-    "no daemon clock read for attached up");
-  const candidates = trace.filter((record) => pathOf(record) === "/containers/create" &&
+  const candidates = trace.filter((record) => record.method === "POST" && record.status === 201 &&
+    pathOf(record) === "/containers/create" &&
     record.body?.Labels?.[label + "project"] === project &&
     record.body.Labels[label + "oneoff"] === "False");
-  const completedBefore = (record) => Number.isSafeInteger(record.responseOrder) &&
-    record.responseOrder > record.order && record.responseOrder < event.order;
   const removed = trace.filter((record) => record.method === "DELETE" && record.status === 204 &&
-    completedBefore(record) && /^\/networks\/[0-9a-f]{64}$/.test(pathOf(record)));
+    completedBefore(record, event.order) && /^\/networks\/[0-9a-f]{64}$/.test(pathOf(record)));
   assert.equal(removed.length, 2, "first down did not remove both networks before the attached up");
   const generation = Math.max(...removed.map((record) => record.responseOrder));
+  assert.ok(trace.some((record) => pathOf(record) === "/info" && record.status === 200 &&
+    record.order > generation && completedBefore(record, event.order)), "no daemon clock read for attached up");
   const created = new Set(candidates.filter((record) => record.order > generation).map((record) => record.created));
-  const earlier = new Set(trace.filter((record) => record.method === "POST" && record.status === 204 &&
-    record.order > generation && completedBefore(record))
-    .map((record) => pathOf(record).match(/^\/containers\/([0-9a-f]{64})\/start$/)?.[1]));
-  assert.ok(event.eventStarts?.some((id) => created.has(id) && earlier.has(id)),
-    "attached up did not replay a workload start completed before subscription");
-  assert.ok(trace.filter((record) => /^\/containers\/[^/]+\/attach$/.test(pathOf(record)) &&
-    record.status === 101 && record.raw?.down > 0).length >= 2, "missing successful attach output");
+  assert.ok(event.eventStarts?.some((id) => created.has(id) && successfulStarts(trace, id).length > 0),
+    "attached up did not deliver a start from its own workloads");
+  const output = new Set(trace.filter((record) => record.order > generation &&
+    record.status === 101 && record.raw?.down > 0)
+    .map((record) => pathOf(record).match(/^\/containers\/([0-9a-f]{64})\/attach$/)?.[1])
+    .filter((id) => created.has(id)));
+  assert.ok(output.size >= 2, "missing attach output from the attached workloads");
 }
 
 function validateLane(directory, project) {
@@ -233,6 +285,7 @@ function validateLane(directory, project) {
   }
   const names = Object.values(imageVolumes).flat();
   assert.equal(new Set(names).size, names.length, "anonymous volumes shared across separate workloads");
+  validateReplay(trace, project, read("replay-clock").trim(), read("replay-since").trim());
   validateStreams(trace, project);
   return { trace, ps, imageVolumes };
 }
@@ -315,9 +368,10 @@ function verify(out, manifest, ownership, nestedProject, nativeProject) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, ...args] = process.argv.slice(2);
   if (command === "preflight" && [1, 3].includes(args.length)) preflight(...args);
+  else if (command === "daemon-since" && args.length === 1) console.log(daemonSince(args[0]));
   else if (command === "egress-endpoint" && args.length === 2) {
     proveExternalEndpoint(args[0], JSON.parse(readFileSync(0, "utf8")), args[1]);
   }
   else if (command === "verify" && args.length === 5) verify(...args);
-  else throw new Error("Usage: compare.mjs preflight DIR [NESTED_PROJECT NATIVE_PROJECT] | egress-endpoint IPV4 PROJECT | verify OUT MANIFEST OWNERSHIP NESTED_PROJECT NATIVE_PROJECT");
+  else throw new Error("Usage: compare.mjs preflight DIR [NESTED_PROJECT NATIVE_PROJECT] | daemon-since TIMESTAMP | egress-endpoint IPV4 PROJECT | verify OUT MANIFEST OWNERSHIP NESTED_PROJECT NATIVE_PROJECT");
 }
