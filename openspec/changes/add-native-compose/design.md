@@ -181,7 +181,7 @@ Each binding in `HostConfig.PortBindings`, and each `ExposedPorts` entry under `
 
 The shim runs each probe as `exec` mode does (N9): as the container's user, in its working directory, with its environment, `CMD-SHELL` through `/bin/sh -c`. It keeps Docker's state machine (`starting`, `healthy`, `unhealthy`, the failing streak, and probes during the start period that do not count), kills a probe at its timeout, and writes `/.opsmaru/state/health.json` atomically with the last five results (start, end, exit code, the first 4,096 bytes of output). Probes stop while the instance is frozen, and the state resets at each run.
 
-- Inspect reports `State.Health` and `Config.Healthcheck`. Listing shows `Up 2 minutes (healthy)`, and the `health` filter is supported.
+- Inspect reports `State.Health` and `Config.Healthcheck`. Inspection and listing report the initial `starting` health while a configured active workload has no verified probe state, or when a verified child has already exited before its first health sample. A never-started or unconfigured container has no health object in inspect. Listing shows `Up 2 minutes (healthy)` for a proven healthy probe, and the `health` filter uses verified evidence.
 - Events report `health_status: healthy` and `health_status: unhealthy` (decision 12).
 - This removes the native change's recorded difference for image health checks.
 

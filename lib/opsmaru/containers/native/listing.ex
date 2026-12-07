@@ -81,9 +81,15 @@ defmodule Opsmaru.Containers.Native.Listing do
         else: :none
 
     case health_match(health, filter) do
-      {:ok, true} -> {:ok, summary(container, state, health, query.health_summary?)}
-      {:ok, false} -> {:ok, nil}
-      error -> error
+      {:ok, true} ->
+        projected = HealthRecord.project(container, record, health)
+        {:ok, summary(container, state, projected, query.health_summary?)}
+
+      {:ok, false} ->
+        {:ok, nil}
+
+      error ->
+        error
     end
   end
 

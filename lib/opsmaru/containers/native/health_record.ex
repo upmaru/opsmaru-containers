@@ -26,6 +26,32 @@ defmodule Opsmaru.Containers.Native.HealthRecord do
 
   def configured?(_), do: false
 
+  # Docker initializes health at a successful launch, even if the child
+  # exits before a probe. This is an API projection of pending evidence.
+  # Filters and event collection still consume the unprojected record.
+  @starting %{"Status" => "starting", "FailingStreak" => 0, "Log" => []}
+
+  def project(_, :malformed, health), do: health
+
+  def project(%{status: status}, _, :pending) when status in @running, do: @starting
+
+  def project(
+        _,
+        %RunRecord{
+          version: 2,
+          pid: pid,
+          error: nil,
+          started_ns: started,
+          finished_ns: finished,
+          exit_code: code
+        },
+        :pending
+      )
+      when is_integer(pid) and is_integer(code) and is_integer(finished) and finished >= started,
+      do: @starting
+
+  def project(_, _, health), do: health
+
   defp read_current(_, %{status: status}, %RunRecord{version: 2, pid: nil}, _, _)
        when status not in @running,
        do: :none
