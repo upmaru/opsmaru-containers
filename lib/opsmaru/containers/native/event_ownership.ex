@@ -1,7 +1,15 @@
 defmodule Opsmaru.Containers.Native.EventOwnership do
   @moduledoc false
 
-  alias Opsmaru.Containers.Native.{Container, NetworkRegistry, Networks, Volume, Volumes}
+  alias Opsmaru.Containers.Native.{
+    Container,
+    EventTime,
+    HealthRecord,
+    NetworkRegistry,
+    Networks,
+    Volume,
+    Volumes
+  }
 
   @max_objects 1_024
   @max_actor_bytes 16_384
@@ -17,7 +25,6 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
                      ~w(instance-stopped instance-shutdown instance-updated)
   @network_events ~w(network-created network-updated network-deleted)
   @volume_events ~w(storage-volume-created storage-volume-deleted)
-  @timestamp ~r/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.([0-9]{1,9}))?(?:Z|[+-]\d\d:\d\d)\z/
 
   def snapshot(native, deadline) do
     context = %{target: %{native: native}}
@@ -73,7 +80,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
          true <- event["project"] in [nil, "", project],
          true <- query_project in [nil, project],
          key when is_tuple(key) <- key(native, source, action, segments),
-         {:ok, time} <- nanos(timestamp) do
+         {:ok, time} <- EventTime.nanos(timestamp) do
       {:ok, action, key, time}
     else
       :invalid_time -> :invalid
@@ -134,18 +141,6 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
        do: {:registry, project}
 
   defp key(_, _, _, _), do: nil
-
-  defp nanos(timestamp) when is_binary(timestamp) and byte_size(timestamp) <= 35 do
-    with [_, fraction] <- Regex.run(@timestamp, timestamp, capture: [0, 1], return: :binary),
-         {:ok, datetime, _} <- DateTime.from_iso8601(timestamp) do
-      fraction = fraction |> String.pad_trailing(9, "0") |> String.to_integer()
-      {:ok, DateTime.to_unix(datetime) * 1_000_000_000 + fraction}
-    else
-      _ -> :invalid_time
-    end
-  end
-
-  defp nanos(_), do: :invalid_time
 
   defp observed(_, _, action, _)
        when action in ~w(instance-deleted network-deleted storage-volume-deleted),
@@ -279,7 +274,22 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
       container.status,
       attributes
     )
+    |> Map.put(:watch, watched(container))
   end
+
+  def watched(container) do
+    restart = get_in(container.config, ["HostConfig", "RestartPolicy", "Name"])
+
+    %{
+      restart?: restart in ["always", "unless-stopped", "on-failure"],
+      health?: HealthRecord.configured?(container)
+    }
+  end
+
+  def pollable?(%{status: "Running", watch: %{restart?: restart?, health?: health?}}),
+    do: restart? or health?
+
+  def pollable?(_), do: false
 
   defp network(network) do
     attributes = %{"name" => network.name, "type" => "bridge"}
@@ -297,7 +307,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
   defp bounded?(object),
     do: object.attrs |> Jason.encode_to_iodata!() |> IO.iodata_length() <= @max_actor_bytes
 
-  defp message(%{key: {type, _}} = object, action, time, additional \\ %{}) do
+  def message(%{key: {type, _}} = object, action, time, additional \\ %{}) do
     %{
       "Type" => Atom.to_string(type),
       "Action" => action,

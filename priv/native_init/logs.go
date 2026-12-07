@@ -320,18 +320,22 @@ type copier struct {
 	stream  byte
 	run     uint32
 	logger  *Logger
+	attach  *attachHub
 	drainBy atomic.Int64
 	done    chan struct{}
 }
 
-func startCopier(reader *os.File, stream byte, run uint32, logger *Logger) *copier {
-	c := &copier{reader: reader, stream: stream, run: run, logger: logger, done: make(chan struct{})}
+func startCopier(reader *os.File, stream byte, run uint32, logger *Logger, attach *attachHub) *copier {
+	c := &copier{reader: reader, stream: stream, run: run, logger: logger, attach: attach, done: make(chan struct{})}
 	go c.loop()
 	return c
 }
 
 // drain ends the copier at the deadline even if a descendant keeps the pipe open.
 func (c *copier) drain(deadline time.Time) {
+	if c == nil {
+		return
+	}
 	c.drainBy.Store(deadline.UnixNano())
 	_ = c.reader.SetReadDeadline(deadline)
 	<-c.done
@@ -358,6 +362,7 @@ func (c *copier) loop() {
 		size, err := c.reader.Read(buffer)
 		now := time.Now()
 		if size > 0 {
+			c.attach.publish(c.stream, buffer[:size])
 			if len(pending) == 0 {
 				pendingAt = now
 			}

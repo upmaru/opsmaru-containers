@@ -160,9 +160,30 @@ The scratch listener explicitly admitted that digest for mounts.
   the shim's ZFS bind. The anonymous volume contained only its copy marker.
 
 Both disposable projects were removed, the default registry matched its
-baseline, and normal shutdown unloaded both scoped Macus jobs. The image
-handoff changes still need a follow-up run for xattrs and image-declared
-volume contents. Production tasks 4.2 and 6.2 remain open.
+baseline, and normal shutdown unloaded both scoped Macus jobs.
+
+The targeted retest used combined candidate `e09e24f` with the repaired
+image handoff, the same arm64 init digest, and a fresh appliance of the same
+release. The binary user xattr `61ff00` survived the nested image handoff
+into the unmounted native root and the named shifted ZFS volume. Copy-up
+preserved the native source file's mode, UID, GID, and modification time.
+The image-declared `/srv/anon/data` was present in the stopped native root
+and in the anonymous shifted volume after start. Mount inspection showed
+one ZFS mount at the target. Docker returned 409 for deleting the attached
+volume and 404 for inspecting it after container removal with volumes.
+
+The zero-length user xattr remained absent in the unmounted native root.
+The nested image contained it. Go 1.24.4 retains its empty value in
+`Header.PAXRecords` but leaves it out of `Header.Xattrs`, the field the
+pinned umoci uses to restore attributes. This limits image import. The
+shim's Linux fixture preserves an empty xattr supplied by its source
+filesystem. [Go reader](https://github.com/golang/go/blob/go1.24.4/src/archive/tar/reader.go#L241-L284),
+[umoci metadata restore](https://github.com/opencontainers/umoci/blob/v0.4.7/oci/layer/tar_extract.go#L149-L170).
+
+The retest removed both scoped projects and restored the default registry
+inventory. Normal shutdown unloaded both scoped jobs. Both hardware runs
+cover the `2d74f62d…a22` shim. Mount admission requires qualification of
+the newer shim digest. Production tasks 4.2 and 6.2 remain open.
 
 ## Ordinary bridge isolation on published exOS LTS
 

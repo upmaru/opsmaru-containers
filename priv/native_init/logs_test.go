@@ -49,7 +49,7 @@ func TestCopierSplitsAndFlushesPartials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := startCopier(reader, streamStdout, 1, logger)
+	c := startCopier(reader, streamStdout, 1, logger, nil)
 
 	long := strings.Repeat("a", recordMax+10) + "\n"
 	write(t, writer, "one\ntwo\n"+long+"tail")
@@ -87,7 +87,7 @@ func TestDrainEndsWhileADescendantHoldsThePipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	c := startCopier(reader, streamStderr, 1, logger)
+	c := startCopier(reader, streamStderr, 1, logger, nil)
 	write(t, writer, "held")
 	start := time.Now()
 	c.drain(time.Now().Add(300 * time.Millisecond))

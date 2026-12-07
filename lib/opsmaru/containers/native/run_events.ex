@@ -1,0 +1,241 @@
+defmodule Opsmaru.Containers.Native.RunEvents do
+  @moduledoc false
+
+  alias Opsmaru.Containers.Native.{
+    Container,
+    EventOwnership,
+    EventTime,
+    ExitHistory,
+    HealthRecord,
+    RunRecord
+  }
+
+  def read(native, %{key: {:container, instance}, id: id, watch: watch}, deadline) do
+    with {:ok, %{"name" => ^instance} = instance_data, _} <-
+           native.backend.get_instance(native.client, instance, deadline),
+         {:ok, %Container{id: ^id, status: "Running"} = container} <-
+           Container.from_instance(instance_data),
+         ^watch <- EventOwnership.watched(container),
+         {:ok, runtime, state} <- runtime(native, instance, deadline),
+         {:ok, %RunRecord{version: 2, pid: pid, error: nil} = run} when is_integer(pid) <-
+           RunRecord.read(native, container, deadline),
+         started = DateTime.to_unix(run.started_at, :nanosecond),
+         true <- started >= elem(runtime, 1),
+         {:ok, exits} <- exit_history(native, instance, watch, deadline),
+         health = health(native, container, run, state, watch, deadline),
+         health = normalize_health(health, started),
+         {:ok, ^runtime, _} <- runtime(native, instance, deadline) do
+      {:ok,
+       %{runtime: runtime, run: run, started: started, exits: exits, health: health, watch: watch}}
+    else
+      {:ok, :malformed} -> :gap
+      {:ok, %Container{id: ^id, status: status}} when status != "Running" -> :inactive
+      {:ok, %Container{}} -> :gap
+      {:error, :not_found} -> :inactive
+      {:error, _} -> :gap
+      :inactive -> :inactive
+      _ -> :pending
+    end
+  end
+
+  defp runtime(native, instance, deadline) do
+    case native.backend.instance_state(native.client, instance, deadline) do
+      {:ok, %{"status" => "Running", "pid" => pid, "started_at" => stamp} = state}
+      when is_integer(pid) and pid > 0 ->
+        case EventTime.nanos(stamp) do
+          {:ok, time} when time > 0 -> {:ok, {pid, time}, state}
+          _ -> :pending
+        end
+
+      {:ok, %{"status" => status}} when status != "Running" ->
+        :inactive
+
+      {:error, _} ->
+        {:error, :runtime}
+
+      _ ->
+        :pending
+    end
+  end
+
+  defp exit_history(native, instance, %{restart?: true}, deadline),
+    do: ExitHistory.read(native, instance, deadline)
+
+  defp exit_history(_, _, _, _), do: {:ok, []}
+
+  defp health(native, container, run, state, %{health?: true}, deadline),
+    do: HealthRecord.read(native, container, run, deadline, state)
+
+  defp health(_, _, _, _, _, _), do: :none
+
+  defp normalize_health(%{"Status" => "starting"}, _), do: "starting"
+
+  defp normalize_health(%{"Status" => status, "Log" => entries}, started) do
+    with %{"End" => finish} <- List.last(entries),
+         {:ok, time} when time >= started <- EventTime.nanos(finish) do
+      {status, time}
+    else
+      _ -> :malformed
+    end
+  end
+
+  defp normalize_health(other, _), do: other
+
+  def reconcile(previous, {:ok, sample}, actor, observed) do
+    if previous && previous.runtime == sample.runtime do
+      advance(previous, sample, actor, observed)
+    else
+      baseline(sample, observed)
+    end
+  end
+
+  def reconcile(nil, :pending, _, _), do: {nil, []}
+  def reconcile(previous, :inactive, _, _), do: {previous, []}
+
+  def reconcile(previous, status, _, observed) when status in [:gap, :pending] do
+    from = if previous, do: previous.observed, else: observed
+    previous = if previous, do: %{previous | observed: observed}
+    {previous, [{:monotonic_gap, from, observed}]}
+  end
+
+  # The first stable observation establishes a baseline. Incus already
+  # supplies the outer start, and records predating collection are not replayed.
+  defp baseline(sample, observed) do
+    status = health_status(sample.health)
+
+    position = %{
+      runtime: sample.runtime,
+      run: sample.run.run,
+      died?: sample.run.finished_at != nil,
+      time: sample.started,
+      health: status,
+      observed: observed
+    }
+
+    {position, health_gap(sample.health, observed, observed)}
+  end
+
+  defp advance(previous, sample, actor, observed) when sample.run.run >= previous.run do
+    {current, events} =
+      if sample.watch.restart? do
+        exits = visible_exits(sample, previous.run)
+        runs = with_current(exits, sample)
+        apply_runs(runs, previous, sample, actor)
+      else
+        {%{previous | run: sample.run.run}, []}
+      end
+
+    {status, health} = health_events(previous, sample, actor)
+    gaps = health_gap(sample.health, previous.observed, observed)
+    {%{current | health: status, observed: observed}, events ++ health ++ gaps}
+  end
+
+  defp advance(previous, _, _, observed),
+    do: {%{previous | observed: observed}, [{:monotonic_gap, previous.observed, observed}]}
+
+  defp visible_exits(sample, since) do
+    {_, epoch} = sample.runtime
+    last = sample.run.run - if(sample.run.finished_at == nil, do: 1, else: 0)
+    Enum.filter(sample.exits, &(&1.run >= since and &1.run <= last and &1.started >= epoch))
+  end
+
+  defp with_current(exits, %{run: %RunRecord{finished_at: nil, run: run}, started: started}),
+    do: exits ++ [%{run: run, started: started, finished: nil}]
+
+  defp with_current(exits, %{
+         run: %RunRecord{run: run, finished_at: time, exit_code: code},
+         started: started
+       })
+       when is_integer(code) do
+    case List.last(exits) do
+      %{run: ^run} ->
+        exits
+
+      _ ->
+        exits ++
+          [
+            %{
+              run: run,
+              started: started,
+              finished: DateTime.to_unix(time, :nanosecond),
+              code: code
+            }
+          ]
+    end
+  end
+
+  defp with_current(exits, _), do: exits
+
+  defp apply_runs(runs, previous, sample, actor) do
+    runs
+    |> Enum.zip(Enum.drop(runs, 1) ++ [nil])
+    |> Enum.reduce({previous, []}, fn {record, next}, {cursor, events} ->
+      restarting? = (next && next.run == record.run + 1) || restart_delay?(sample.run, record)
+      {cursor, added} = apply_run(cursor, record, actor, restarting?)
+      {cursor, [added | events]}
+    end)
+    |> then(fn {cursor, events} -> {cursor, events |> Enum.reverse() |> List.flatten()} end)
+  end
+
+  defp restart_delay?(%RunRecord{run: number, restarting: true}, %{run: number}), do: true
+  defp restart_delay?(_, _), do: false
+
+  defp apply_run(cursor, %{run: number}, _, _) when number < cursor.run, do: {cursor, []}
+
+  defp apply_run(cursor, %{run: number} = record, actor, restarting?) when number == cursor.run,
+    do: finish_run(cursor, record, actor, restarting?)
+
+  defp apply_run(cursor, record, actor, restarting?) do
+    gap = run_gap(cursor, record)
+
+    start = EventOwnership.message(actor, "start", record.started)
+    cursor = %{cursor | run: record.run, died?: false, time: record.started}
+    {cursor, finished} = finish_run(cursor, record, actor, restarting?)
+    {cursor, gap ++ [start | finished]}
+  end
+
+  defp run_gap(cursor, record) when record.started < cursor.time,
+    do: [{:appliance_gap, record.started, cursor.time}]
+
+  defp run_gap(cursor, record) when record.run != cursor.run + 1 or not cursor.died? do
+    first = min(cursor.time + 1, record.started)
+    [{:appliance_gap, first, max(first, record.started - 1)}]
+  end
+
+  defp run_gap(_, _), do: []
+
+  defp finish_run(%{died?: true} = cursor, _, _, _), do: {cursor, []}
+  defp finish_run(cursor, %{finished: nil}, _, _), do: {cursor, []}
+
+  defp finish_run(cursor, %{started: start, finished: finish}, _, _) when finish < start,
+    do: {cursor, [{:appliance_gap, finish, start}]}
+
+  defp finish_run(cursor, record, actor, restarting?) do
+    duration = div(record.finished - record.started, 1_000_000_000)
+    attributes = %{"exitCode" => to_string(record.code), "execDuration" => to_string(duration)}
+    attributes = if restarting?, do: Map.put(attributes, "restarting", "true"), else: attributes
+    event = EventOwnership.message(actor, "die", record.finished, attributes)
+    {%{cursor | died?: true, time: record.finished}, [event]}
+  end
+
+  defp health_events(previous, sample, actor) do
+    last = if previous.run == sample.run.run, do: previous.health
+
+    case sample.health do
+      {status, time} when last != status ->
+        {status, [EventOwnership.message(actor, "health_status: " <> status, time)]}
+
+      value ->
+        {health_status(value) || last, []}
+    end
+  end
+
+  defp health_status("starting"), do: "starting"
+  defp health_status({status, _}), do: status
+  defp health_status(_), do: nil
+
+  defp health_gap(health, first, last) when health in [:unavailable, :malformed],
+    do: [{:monotonic_gap, first, last}]
+
+  defp health_gap(_, _, _), do: []
+end

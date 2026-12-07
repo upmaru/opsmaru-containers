@@ -16,6 +16,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     HealthRequest,
     Images,
     Listing,
+    MountRequest,
     Names,
     Networks,
     Ports,
@@ -24,7 +25,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     Shim,
     Signal,
     Target,
-    Translate
+    Translate,
+    VolumeMounts
   }
 
   @poll 100
@@ -64,18 +66,22 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
              mapper(host, context, deadline),
              Networks.configured?(context),
              health_version,
-             Target.attach_configured?(native)
+             mounts: Target.mounts_supported?(native),
+             attach: Target.attach_configured?(native)
            ),
          :ok <- Ports.authorize(native, prepared.ports, deadline),
          {:ok, endpoints} <- Endpoints.prepare(prepared, context, body, api_version, deadline),
          {:ok, containers} <- Resolver.containers(context, deadline),
          :nested <- Names.check_native(containers, name, :create),
          :ok <- nested_name(context, name, api_version, deadline),
-         {:ok, %{fingerprint: fingerprint, image: image}} <-
-           Images.ensure(context, Translate.image(prepared), api_version, deadline),
+         {:ok, image} <-
+           Images.inspect_image(context, Translate.image(prepared), api_version, deadline),
          {:ok, shim} <- shim(native, image["Architecture"]),
+         {:ok, prepared} <- mount_shim(prepared, shim),
          {:ok, translated} <- Translate.finish(prepared, image, native.log, shim.sha256),
-         {:ok, translated} <- HealthRequest.apply(translated, prepared.health, image, shim) do
+         {:ok, translated} <- HealthRequest.apply(translated, prepared.health, image, shim),
+         {:ok, fingerprint} <-
+           Images.ensure_image(context, image["Id"], image["Architecture"], deadline) do
       attributes = %{
         name: name,
         fingerprint: fingerprint,
@@ -87,17 +93,65 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
       }
 
       Events.with_activity(context, deadline, fn ->
-        Container.create(deadline, &create_instance(native, attributes, &1, &2, deadline))
+        create_with_mounts(context, attributes, api_version, deadline)
         |> created()
       end)
     end
+  end
+
+  defp mount_shim(%{mount_plan: nil} = prepared, _), do: {:ok, prepared}
+
+  defp mount_shim(prepared, shim) do
+    cond do
+      Target.mounts_supported?(shim) ->
+        {:ok, prepared}
+
+      MountRequest.requested?(prepared.mount_plan) ->
+        {:error, 400, "native engine: the image architecture has no qualified mount shim"}
+
+      true ->
+        {:ok, %{prepared | mount_plan: nil}}
+    end
+  end
+
+  defp create_with_mounts(context, attributes, api_version, deadline) do
+    native = context.target.native
+
+    VolumeMounts.with_mounts(
+      context,
+      attributes.translated,
+      attributes.image["Id"],
+      api_version,
+      deadline,
+      fn translated, rollback ->
+        create = fn id, instance ->
+          create_instance(
+            native,
+            %{attributes | translated: translated},
+            id,
+            instance,
+            deadline,
+            rollback
+          )
+        end
+
+        case Container.create(deadline, create) do
+          {:error, :deadline} ->
+            error = {:error, 503, "native engine: Incus is not available"}
+            rollback_error(rollback, error)
+
+          result ->
+            result
+        end
+      end
+    )
   end
 
   defp created({:ok, id}), do: {:ok, 201, %{"Id" => id, "Warnings" => []}}
   defp created({:error, :deadline}), do: {:error, 503, "native engine: Incus is not available"}
   defp created(error), do: error
 
-  defp create_instance(native, attributes, id, instance, deadline) do
+  defp create_instance(native, attributes, id, instance, deadline, rollback) do
     %{translated: translated, image: image} = attributes
     short = binary_part(id, 0, 12)
     hostname = translated.hostname || short
@@ -138,10 +192,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
     case result do
       :ok ->
-        push(native, instance, id, attributes.shim, spec, deadline)
-
-      {:error, :conflict} ->
-        {:error, :conflict}
+        push(native, instance, id, attributes.shim, spec, deadline, rollback)
 
       {:error, :uncertain} ->
         cleanup_create(
@@ -149,30 +200,44 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
           instance,
           id,
           {:error, 500,
-           "native engine: the instance create outcome is unknown; it was not retried"}
+           "native engine: the instance create outcome is unknown; it was not retried"},
+          rollback
         )
 
-      {:error, _, _} = error ->
-        error
-
-      {:error, _} ->
-        {:error, 500, "native engine: Incus refused the instance"}
+      failure ->
+        create_rejected(failure, rollback)
     end
   end
 
-  defp push(native, instance, id, shim, spec, deadline) do
+  defp create_rejected({:error, :conflict} = error, _), do: error
+  defp create_rejected({:error, _, _} = error, rollback), do: rollback_error(rollback, error)
+
+  defp create_rejected({:error, reason}, rollback)
+       when reason in [:rejected, :not_found, :deadline],
+       do: rollback_error(rollback, {:error, 500, "native engine: Incus refused the instance"})
+
+  defp create_rejected({:error, %Opsmaru.Incus.Error{kind: :operation_failed}}, rollback),
+    do: rollback_error(rollback, {:error, 500, "native engine: Incus refused the instance"})
+
+  defp create_rejected({:error, _}, _),
+    do: {:error, 500, "native engine: Incus refused the instance"}
+
+  defp rollback_error(rollback, {:error, status, message}),
+    do: {:error, status, VolumeMounts.rollback_message(rollback.(), message)}
+
+  defp push(native, instance, id, shim, spec, deadline, rollback) do
     case Shim.push(native, instance, shim, spec, deadline) do
       :ok ->
         {:ok, id}
 
       error ->
-        cleanup_create(native, instance, :created, error)
+        cleanup_create(native, instance, :created, error, rollback)
     end
   end
 
   # Cleanup has its own bound after the request. Leave time to observe a
   # delete whose reply was lost, without sending another mutation.
-  defp cleanup_create(native, instance, create, {:error, status, message} = error) do
+  defp cleanup_create(native, instance, create, {:error, status, message} = error, rollback) do
     started = now()
     observe_until = started + @create_cleanup_step
     delete_until = observe_until + @create_cleanup_step
@@ -180,7 +245,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
     if created_here?(native, instance, create, observe_until) and
          removed?(native, instance, delete_until, finish_by) do
-      error
+      rollback_error(rollback, error)
     else
       {:error, status,
        "#{message}. Incus cleanup could not be confirmed for instance #{instance}"}
@@ -595,11 +660,25 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
       true ->
         with :ok <- remove_running(native, container, deadline),
-             :ok <- delete(native, container, deadline) do
-          Ports.notify(host, context, container, [], deadline)
+             :ok <- remove_container(context, container, truthy?(query["v"]), host, deadline) do
           {:ok, 204}
         end
     end
+  end
+
+  defp remove_container(
+         %{target: %{native: native}} = context,
+         container,
+         volumes?,
+         host,
+         deadline
+       ) do
+    VolumeMounts.with_cleanup(native, container, volumes? or container.autoremove, deadline, fn ->
+      with :ok <- delete_instance(native, container, deadline) do
+        Ports.notify(host, context, container, [], deadline)
+        :ok
+      end
+    end)
   end
 
   defp remove_running(native, container, deadline) do
@@ -609,29 +688,41 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   end
 
   @doc false
+  def delete(native, container, deadline) do
+    VolumeMounts.with_cleanup(native, container, container.autoremove, deadline, fn ->
+      delete_instance(native, container, deadline)
+    end)
+  end
+
   # Incus can report an OCI instance as stopped a moment before it accepts
   # the delete, and refuses it as running until then. That refusal alone is
   # retried, within the deadline.
-  def delete(native, container, deadline) do
+  defp delete_instance(native, container, deadline) do
     case native.backend.delete_instance(native.client, container.instance, deadline) do
-      :ok ->
-        :ok
-
-      {:error, :not_found} ->
+      result when result in [:ok, {:error, :not_found}] ->
         :ok
 
       {:error, :running} ->
         if System.monotonic_time(:millisecond) + @poll < deadline do
           Process.sleep(@poll)
-          delete(native, container, deadline)
+          delete_instance(native, container, deadline)
         else
-          {:error, 500, "native engine: Incus could not delete container #{container.id}"}
+          delete_error(container)
+        end
+
+      {:error, :uncertain} ->
+        case native.backend.get_instance(native.client, container.instance, deadline) do
+          {:error, :not_found} -> :ok
+          _ -> delete_error(container)
         end
 
       _ ->
-        {:error, 500, "native engine: Incus could not delete container #{container.id}"}
+        delete_error(container)
     end
   end
+
+  defp delete_error(container),
+    do: {:error, 500, "native engine: Incus could not delete container #{container.id}"}
 
   # -- Inspect ---------------------------------------------------------------------
 

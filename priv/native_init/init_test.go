@@ -18,6 +18,23 @@ import (
 // TestMain lets exec-mode tests run runExec in a child copy of the test
 // binary, because runExec replaces its process.
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("NATIVE_INIT_TEST_ATTACH"); mode != "" {
+		paths := testPaths(os.Getenv("NATIVE_INIT_TEST_ROOT"))
+		var args []string
+		switch mode {
+		case "init":
+			os.Exit(runInit(paths, hostSystem{}))
+		case "attach":
+		case "attach-stdin":
+			args = append(args, "--stdin")
+		default:
+			os.Exit(99)
+		}
+		if run := os.Getenv("NATIVE_INIT_TEST_ATTACH_RUN"); run != "" {
+			args = append(args, "--run", run)
+		}
+		os.Exit(runAttach(paths, args))
+	}
 	if args := os.Getenv("NATIVE_INIT_TEST_EXEC"); args != "" {
 		var argv []string
 		if err := json.Unmarshal([]byte(args), &argv); err != nil {

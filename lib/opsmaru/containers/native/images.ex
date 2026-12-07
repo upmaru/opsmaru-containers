@@ -61,12 +61,19 @@ defmodule Opsmaru.Containers.Native.Images do
   does not have gets dockerd's own status and message.
   """
   def ensure(context, reference, api_version, deadline) do
+    with {:ok, image} <- inspect_image(context, reference, api_version, deadline),
+         {:ok, fingerprint} <- ensure_image(context, image["Id"], image["Architecture"], deadline) do
+      {:ok, %{fingerprint: fingerprint, image: image}}
+    end
+  end
+
+  @doc false
+  def inspect_image(context, reference, api_version, deadline) do
     target = "/v#{api_version}/images/#{URI.encode(reference, &URI.char_unreserved?/1)}/json"
 
     case EngineRequest.json(context, "GET", target, nil, deadline) do
-      {:ok, 200, %{"Id" => id} = image} ->
-        with {:ok, fingerprint} <- ensure_image(context, id, image["Architecture"], deadline),
-             do: {:ok, %{fingerprint: fingerprint, image: image}}
+      {:ok, 200, %{"Id" => id} = image} when is_binary(id) ->
+        {:ok, image}
 
       {:ok, status, %{"message" => message}} when status in 400..499 ->
         {:error, status, message}
