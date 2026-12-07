@@ -25,16 +25,17 @@ var dnsListen = netip.MustParseAddrPort("127.0.0.11:53")
 
 // Spec is the validated configuration from /.opsmaru/spec.json.
 type Spec struct {
-	Version    int      `json:"version"`
-	Argv       []string `json:"argv"`
-	Env        []string `json:"env"`
-	Cwd        string   `json:"cwd"`
-	User       string   `json:"user"`
-	GroupAdd   []string `json:"group_add"`
-	Hostname   string   `json:"hostname"`
-	StopSignal string   `json:"stop_signal"`
-	Log        LogSpec  `json:"log"`
-	DNS        *DNSSpec `json:"-"`
+	Version     int         `json:"version"`
+	Argv        []string    `json:"argv"`
+	Env         []string    `json:"env"`
+	Cwd         string      `json:"cwd"`
+	User        string      `json:"user"`
+	GroupAdd    []string    `json:"group_add"`
+	Hostname    string      `json:"hostname"`
+	StopSignal  string      `json:"stop_signal"`
+	Log         LogSpec     `json:"log"`
+	DNS         *DNSSpec    `json:"-"`
+	Healthcheck *HealthSpec `json:"-"`
 }
 
 // DNSSpec contains the V2 resolver's ordered upstream endpoints.
@@ -60,7 +61,8 @@ func loadSpec(path string) (Spec, error) {
 func parseSpec(data []byte) (Spec, error) {
 	var wire struct {
 		Spec
-		DNS json.RawMessage `json:"dns"`
+		DNS         json.RawMessage `json:"dns"`
+		Healthcheck json.RawMessage `json:"healthcheck"`
 	}
 	if err := decodeStrict(data, &wire); err != nil {
 		return wire.Spec, fmt.Errorf("parse spec: %w", err)
@@ -69,16 +71,24 @@ func parseSpec(data []byte) (Spec, error) {
 	if err := spec.validate(); err != nil {
 		return spec, err
 	}
-	if wire.DNS == nil {
-		return spec, nil
-	}
-	if spec.Version != formatV2 {
-		return spec, errors.New("spec dns requires version 2")
-	}
 	var err error
-	spec.DNS, err = parseDNSSpec(wire.DNS)
-	if err != nil {
-		return spec, fmt.Errorf("spec dns: %w", err)
+	if wire.DNS != nil {
+		if spec.Version != formatV2 {
+			return spec, errors.New("spec dns requires version 2")
+		}
+		spec.DNS, err = parseDNSSpec(wire.DNS)
+		if err != nil {
+			return spec, fmt.Errorf("spec dns: %w", err)
+		}
+	}
+	if wire.Healthcheck != nil {
+		if spec.Version != formatV2 {
+			return spec, errors.New("spec healthcheck requires version 2")
+		}
+		spec.Healthcheck, err = parseHealthSpec(wire.Healthcheck)
+		if err != nil {
+			return spec, fmt.Errorf("spec healthcheck: %w", err)
+		}
 	}
 	return spec, nil
 }
