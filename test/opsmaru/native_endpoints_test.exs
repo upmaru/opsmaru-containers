@@ -490,6 +490,79 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
       assert Jason.decode!(updated)["records"]["renamed"] == ["10.81.0.6"]
     end
 
+    test "unpause publishes peer changes while frozen and leaves a failed recipient paused",
+         %{context: context, engine: engine, native: native} do
+      viewer = membership_container(context, engine, native, body("{}"), "Stopped")
+      peer = membership_container(context, engine, native)
+      instance = Container.instance_name(viewer)
+      peer_instance = Container.instance_name(peer)
+      stage_dns(native, instance, "viewer")
+      assert {:ok, plan} = DNS.inputs("viewer", %{}, prepare(context))
+
+      assert :ok =
+               DNS.install(
+                 native,
+                 instance,
+                 viewer,
+                 native.init["aarch64"],
+                 %{"version" => 1},
+                 plan,
+                 deadline()
+               )
+
+      assert_received {:incus, {:replace_dns_records, ^instance, initial}}
+      assert Jason.decode!(initial)["records"][peer_instance]
+
+      ScriptedIncus.update(native, fn state ->
+        state
+        |> ScriptedIncus.put_status(instance, "Frozen")
+        |> ScriptedIncus.put_instance(peer_instance, fn row ->
+          put_in(row["config"][Container.name_key()], "renamed-while-paused")
+        end)
+      end)
+
+      assert :ok = DNS.refresh_peers(native, [@primary_id], deadline())
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+      assert {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
+      assert {:ok, %{status: "Frozen"} = selected} = Container.from_instance(row)
+      path = "/containers/#{viewer}/unpause"
+
+      ScriptedIncus.update(native, &%{&1 | dns_results: [:lost]})
+      assert {503, %{"message" => message}} = request(context, "POST", path, "")
+      assert message =~ "DNS record write outcome is unknown"
+      assert_received {:incus, {:replace_dns_records, ^instance, updated}}
+      assert Jason.decode!(updated)["records"]["renamed-while-paused"] == ["10.81.0.6"]
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+      refute_received {:incus, {:update_state, ^instance, "unfreeze", _}}
+
+      ScriptedIncus.update(native, fn state ->
+        %{
+          state
+          | dns_results: [:lost_after_write],
+            on_state: fn ^instance, "unfreeze", state ->
+              send(
+                state.observer,
+                {:resumed_with, state.files[{instance, "/.opsmaru/state/dns.json"}]}
+              )
+
+              state
+            end
+        }
+      end)
+
+      assert {204, ""} = request(context, "POST", path, "")
+      assert_received {:incus, {:replace_dns_records, ^instance, ^updated}}
+      assert_received {:resumed_with, ^updated}
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+      assert_received {:incus, {:update_state, ^instance, "unfreeze", false}}
+
+      assert {:error, 503, "native engine: the state of the DNS recipient could not be confirmed"} =
+               Lifecycle.unpause(context, selected, deadline())
+
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+      refute_received {:incus, {:update_state, ^instance, _, _}}
+    end
+
     test "a verified peer cannot produce a records file the shim would reject",
          %{context: context, engine: engine, native: native} do
       id = membership_container(context, engine, native, body("{}"), "Stopped")
