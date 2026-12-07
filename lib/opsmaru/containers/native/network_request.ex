@@ -3,10 +3,14 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
 
   import Bitwise
 
-  @mtu "com.docker.network.driver.mtu"
+  alias Opsmaru.Containers.Docker.BindPolicy
 
-  def decode(body) do
-    with {:ok, %{} = object} <- Jason.decode(body),
+  @mtu "com.docker.network.driver.mtu"
+  @fields ~w(Name Driver Scope EnableIPv4 EnableIPv6 Internal Attachable Ingress ConfigOnly ConfigFrom Options Labels IPAM)
+  @canonical Map.new(@fields, &{String.downcase(&1), &1})
+
+  def decode(body, placement? \\ false) do
+    with {:ok, %{} = object} <- fields(body, placement?),
          {:ok, name} <- name(object["Name"]),
          :ok <- flags(object),
          {:ok, options} <- strings(object["Options"], "Options"),
@@ -25,6 +29,28 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
     else
       {:error, _, _} = error -> error
       _ -> invalid("Invalid Docker JSON request")
+    end
+  end
+
+  @doc false
+  def fields(body, false), do: Jason.decode(body)
+
+  def fields(body, true) do
+    with {:ok, object} <- BindPolicy.decode_object(body),
+         {:ok, %{} = values} <- Jason.decode(body) do
+      case BindPolicy.compose_project(object) do
+        {:ok, _project} ->
+          {:ok,
+           Map.new(values, fn {key, value} ->
+             {Map.get(@canonical, String.downcase(key), key), value}
+           end)}
+
+        :unplaced ->
+          {:ok, values}
+
+        :invalid ->
+          invalid("Invalid Compose create labels")
+      end
     end
   end
 

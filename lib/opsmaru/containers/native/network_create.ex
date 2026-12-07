@@ -1,6 +1,7 @@
 defmodule Opsmaru.Containers.Native.NetworkCreate do
   @moduledoc false
 
+  alias Opsmaru.Containers.Context
   alias Opsmaru.Containers.Docker.EngineRequest
 
   alias Opsmaru.Containers.Native.{
@@ -18,7 +19,7 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
 
   def create(context, body, maximum, deadline) do
     with {:ok, registry} <- registry(context),
-         {:ok, request} <- NetworkRequest.decode(body) do
+         {:ok, request} <- NetworkRequest.decode(body, Context.compose_placement?(context)) do
       operation = fn -> provision(registry, context, request, maximum, deadline) end
 
       Events.with_activity(context, deadline, fn ->
@@ -29,7 +30,8 @@ defmodule Opsmaru.Containers.Native.NetworkCreate do
 
   def check_nested(context, body, fun, deadline) do
     with {:ok, registry} <- registry(context),
-         {:ok, %{"Name" => name}} when is_binary(name) and name != "" <- Jason.decode(body) do
+         {:ok, %{"Name" => name}} when is_binary(name) and name != "" <-
+           NetworkRequest.fields(body, Context.compose_placement?(context)) do
       NetworkRegistry.serialize(registry, deadline, fn ->
         nested_create(registry, name, deadline, fun)
       end)
