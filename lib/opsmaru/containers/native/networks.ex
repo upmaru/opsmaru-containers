@@ -2,7 +2,7 @@ defmodule Opsmaru.Containers.Native.Networks do
   @moduledoc false
 
   alias Opsmaru.Containers.Docker.EngineRequest
-  alias Opsmaru.Containers.Native.NetworkRegistry
+  alias Opsmaru.Containers.Native.{NetworkCreate, NetworkRegistry, NetworkRemove}
 
   @key "user.opsmaru.containers."
   @filters ~w(driver id label name scope type)
@@ -11,24 +11,53 @@ defmodule Opsmaru.Containers.Native.Networks do
   def configured?(_), do: false
 
   def list(%{target: %{native: %{network_registry: %NetworkRegistry{} = registry}}}, deadline) do
+    with {:ok, project, networks} <- snapshot(registry, deadline) do
+      {:ok, visible(networks, registry.project, NetworkRegistry.access(project))}
+    end
+  end
+
+  def list(_, _), do: {:ok, []}
+
+  def reference_inventory(
+        %{target: %{native: %{network_registry: %NetworkRegistry{} = registry}}},
+        deadline
+      ) do
+    with {:ok, project, networks} <- snapshot(registry, deadline),
+         {:ok, creates} <- NetworkCreate.reference_claims(project),
+         {:ok, removals} <- NetworkRemove.reference_claims(project) do
+      ready = visible(networks, registry.project, NetworkRegistry.access(project))
+      visible_ids = MapSet.new(ready, & &1.id)
+      unready = unready_bridges(networks, registry.project, visible_ids)
+      {:ok, %{ready: ready, pending: creates ++ removals ++ unready}}
+    end
+  end
+
+  def reference_inventory(_, _), do: {:ok, %{ready: [], pending: []}}
+
+  defp snapshot(registry, deadline) do
     with {:ok, project} <- NetworkRegistry.workload(registry, deadline),
          {:ok, networks} <- registry.backend.list_networks(registry.client, deadline) do
-      access = NetworkRegistry.access(project)
-
-      {:ok,
-       for(
-         network <- networks,
-         parsed = owned(network, registry.project),
-         parsed.bridge in access,
-         do: parsed
-       )}
+      {:ok, project, networks}
     else
       {:error, status, message} -> {:error, status, message}
       _ -> {:error, 503, "native engine: Incus networks are not available"}
     end
   end
 
-  def list(_, _), do: {:ok, []}
+  defp visible(networks, owner, access) do
+    for network <- networks,
+        parsed = owned(network, owner),
+        parsed.bridge in access,
+        do: parsed
+  end
+
+  defp unready_bridges(networks, owner, visible_ids) do
+    for %{"config" => %{(@key <> "name") => name, (@key <> "id") => id}} = network <- networks,
+        is_binary(name),
+        not MapSet.member?(visible_ids, id),
+        claim?(network, owner, name),
+        do: %{id: id, name: name}
+  end
 
   def claimed?(%NetworkRegistry{} = registry, name, deadline) do
     case registry.backend.list_networks(registry.client, deadline) do

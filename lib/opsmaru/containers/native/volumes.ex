@@ -24,7 +24,7 @@ defmodule Opsmaru.Containers.Native.Volumes do
   def check_nested(context, name, fun, deadline) when is_binary(name) and name != "" do
     if configured?(context) and Volume.name?(name) do
       serialize(context, name, deadline, fn ->
-        check_native_name(context, name, fun, deadline)
+        check_native_name(context, name, fun, deadline, 409)
       end)
     else
       fun.()
@@ -32,6 +32,21 @@ defmodule Opsmaru.Containers.Native.Volumes do
   end
 
   def check_nested(_, _, fun, _), do: fun.()
+
+  # Dockerd can create named volumes as part of container create. Take those
+  # same volume locks in stable order and keep them through the buffered POST.
+  def check_nested_container(context, names, fun, deadline) do
+    check_nested_names(context, names |> Enum.uniq() |> Enum.sort(), fun, deadline)
+  end
+
+  defp check_nested_names(_, [], fun, _), do: fun.()
+
+  defp check_nested_names(context, [name | names], fun, deadline) do
+    serialize(context, name, deadline, fn ->
+      dispatch = fn -> check_nested_names(context, names, fun, deadline) end
+      check_native_name(context, name, dispatch, deadline, 400)
+    end)
+  end
 
   def list(%{target: %{native: target}}, deadline) do
     case target.backend.list_volumes(target.client, target.storage_pool, deadline) do
@@ -113,11 +128,20 @@ defmodule Opsmaru.Containers.Native.Volumes do
 
   def force?(query), do: URI.decode_query(query)["force"] in @true_values
 
-  defp check_native_name(context, name, fun, deadline) do
+  defp check_native_name(context, name, fun, deadline, status) do
     case lookup(context, name, deadline) do
-      {:ok, nil} -> fun.()
-      {:ok, _} -> conflict(name, "belongs to the native engine")
-      error -> error
+      {:ok, nil} ->
+        fun.()
+
+      {:ok, _} when status == 409 ->
+        conflict(name, "belongs to the native engine")
+
+      {:ok, _} ->
+        {:error, status,
+         "volume #{inspect(name, printable_limit: 256)} belongs to the native engine"}
+
+      error ->
+        error
     end
   end
 

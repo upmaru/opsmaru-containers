@@ -28,7 +28,7 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 
 ## 3. Host contract and route table
 
-- [ ] 3.1 Call `select_engine/2` for network and volume create, with the same defaults. Add `:references` for container create, resolved only when the host implements the callback. Verify hosts without the callback are unchanged (the full existing suite).
+- [x] 3.1 Call `select_engine/2` for network and volume create, with the same defaults. Add `:references` for container create, resolved only when the host implements the callback. Verify hosts without the callback are unchanged (the full existing suite).
 - [x] 3.2 Add `storage_pool`, `ports` and explicit network registry access to `Native.Target.new/3`, with restricted-project prerequisite checks. Add the optional `ports_changed/3` callback.
 - [x] 3.3 Add the `native` field to the network and volume routes and `/events` in `priv/docker/routes.json`, and extend the reference check.
 - [ ] 3.4 Update `priv/docker/native-create.json` for decision 14, with the new recorded differences.

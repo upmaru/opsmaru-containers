@@ -294,6 +294,9 @@ if Code.ensure_loaded?(Plug.Conn) do
         {:nested_volume_create, conn, bytes, name} ->
           nested_volume_create(conn, admission, bytes, name, now() + options.stream)
 
+        {:nested_container_create, conn, bytes, names} ->
+          nested_container_create(conn, admission, bytes, names, now() + options.stream)
+
         {:native_create, conn, body} ->
           query = URI.decode_query(conn.query_string)
           deadline = now() + options.stream
@@ -333,6 +336,17 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
 
       case Volumes.check_nested(admission.context, name, relay_request, deadline) do
+        {:error, _, _} = error -> reply(conn, admission, error)
+        conn -> conn
+      end
+    end
+
+    defp nested_container_create(conn, admission, bytes, names, deadline) do
+      relay_request = fn ->
+        relay(conn, admission, bytes, {:length, byte_size(bytes)}, deadline)
+      end
+
+      case Volumes.check_nested_container(admission.context, names, relay_request, deadline) do
         {:error, _, _} = error -> reply(conn, admission, error)
         conn -> conn
       end
@@ -819,6 +833,13 @@ if Code.ensure_loaded?(Plug.Conn) do
         :nested ->
           with {:ok, bytes} <- BindPolicy.apply(host, admission, bytes, deadline),
                do: {:ok, conn, bytes, {:length, byte_size(bytes)}}
+
+        {:nested, names} ->
+          with {:ok, bytes} <- BindPolicy.apply(host, admission, bytes, deadline),
+               do: {:nested_container_create, conn, bytes, names}
+
+        {:error, _, _} = error ->
+          error
       end
     end
 

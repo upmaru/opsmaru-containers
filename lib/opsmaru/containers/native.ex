@@ -58,4 +58,38 @@ defmodule Opsmaru.Containers.Native do
   """
   @spec eligibility(map()) :: :ok | {:error, [String.t()]}
   def eligibility(body), do: Translate.eligibility(body)
+
+  @typedoc "A workload resource named in a Docker container create."
+  @type create_reference :: %{
+          kind: :network | :volume,
+          reference: String.t(),
+          engine: :native | :nested | :missing,
+          name: String.t() | nil,
+          id: String.t() | nil
+        }
+
+  @doc """
+  Returns the engine required by the resolved references. A missing resource
+  imposes no engine affinity. A mix of native and nested references is a
+  Docker-shaped refusal.
+  """
+  @spec affinity([create_reference()]) ::
+          {:ok, :native | :nested | nil} | {:error, 400, String.t()}
+  def affinity(references) do
+    native = Enum.find(references, &(&1.engine == :native))
+    nested = Enum.find(references, &(&1.engine == :nested))
+
+    case {native, nested} do
+      {nil, nil} -> {:ok, nil}
+      {_, nil} -> {:ok, :native}
+      {nil, _} -> {:ok, :nested}
+      {native, nested} -> mixed_engines(native, nested)
+    end
+  end
+
+  defp mixed_engines(native, nested) do
+    {:error, 400,
+     "#{native.kind} #{inspect(native.reference, printable_limit: 256)} belongs to the native engine and " <>
+       "#{nested.kind} #{inspect(nested.reference, printable_limit: 256)} belongs to the nested engine"}
+  end
 end
