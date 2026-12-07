@@ -134,12 +134,19 @@ the fixed port, distinct ephemeral TCP allocations and the UDP allocation,
 DNS names, mount paths and sizes, SQL data across `down` and a second
 `up`, attach output, one-off removal, and the retry limit. Generated IDs,
 hostnames, addresses, timestamps, output order, ephemeral port numbers and
-the attached interrupt's 0/130 status can vary. The recorded Compose
-subscription must replay a start whose successful response completed before
-the event request. The recorder orders these observations across all connections.
-Mixed replay chronology, explicit
-TTY resize, UDP datagram delivery and macOS forwarding require independent
-tests.
+the attached interrupt's 0/130 status can vary. The attached Compose run must
+receive a start event and attach output from its own workloads. Compose may
+subscribe while a start request is still running.
+
+The separate replay probe reads the guest's Docker daemon clock before
+starting the ordinary-only control. Once that start succeeds, it uses a
+bounded curl request on the same private recording socket with the daemon
+timestamp as `since`, the full control ID and the exact Compose project
+label. It must receive the control's start event. The recorder verifies the
+clock reply, successful start response and later subscription in that order
+across all connections. The probe creates no extra workload or bridge.
+Mixed-source replay chronology, explicit TTY resize, UDP datagram delivery
+and macOS forwarding require independent tests.
 
 After the workflow, `down -v` must remove the second-cycle anonymous
 volumes and the labelled objects. The script removes a first-cycle cache

@@ -41,6 +41,7 @@ fi
 : "${OPSMARU_COMPOSE_EGRESS_HOST:?Supply the disposable egress fixture IP}"
 : "${OPSMARU_COMPOSE_EGRESS_PORT:?Supply the disposable egress fixture port}"
 : "${OPSMARU_COMPOSE_EGRESS_TOKEN:?Supply the disposable egress fixture token}"
+command -v curl >/dev/null || die "curl is required for the bounded replay probe"
 [ -x "$cli" ] && [ -x "$plugins/docker-compose" ] || die "Missing pinned Docker or Compose executable"
 node "$here/compare.mjs" preflight "$directory" "$nested_project" "$native_project"
 mkdir -m 700 "$out" || die "The differential requires a fresh output directory"

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { parseJSONL, proveExternalEndpoint, proveNativeCreates, validateStreams } from "./compare.mjs";
+import { daemonSince, parseJSONL, proveExternalEndpoint, proveNativeCreates, validateReplay, validateStreams } from "./compare.mjs";
 
 const project = "ocref-i-01234567";
 const incusProject = "native-accept";
@@ -104,6 +104,41 @@ test("rejects an egress fixture in either Compose subnet", () => {
   assert.throws(() => proveExternalEndpoint("172.21.0.200", networks, project), /inside a Compose bridge/);
 });
 
+test("preserves the daemon clock's offset and submillisecond precision", () => {
+  const daemonClock = "2026-12-07T08:12:11.123456789Z";
+  const seconds = Date.parse("2026-12-07T08:12:11Z") / 1000;
+  assert.equal(daemonSince(daemonClock), `${seconds}.123456789`);
+  assert.equal(daemonSince("2026-12-07T15:12:11.12+07:00"), `${seconds}.120000000`);
+  assert.throws(() => daemonSince("2026-12-07T15:12:11"), /not an RFC3339 timestamp/);
+});
+
+test("natural attached up accepts overlapping starts but needs its own delivery and attach output", () => {
+  const [earlier, db, web] = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+  const create = (id, order) => ({ method: "POST", status: 201, path: "/containers/create",
+    order, created: id, body: { Labels: { [label + "project"]: project, [label + "oneoff"]: "False" } } });
+  const event = { path: "/events", order: 23, status: 200, eventStarts: [db],
+    query: { since: "1", filters: { label: [label + "project=" + project] } } };
+  const trace = [
+    create(earlier, 1),
+    { method: "DELETE", path: "/networks/" + "a".repeat(64), status: 204, order: 2, responseOrder: 3 },
+    { method: "DELETE", path: "/networks/" + "b".repeat(64), status: 204, order: 4, responseOrder: 5 },
+    create(db, 6), create(web, 7),
+    { method: "POST", path: "/containers/" + earlier + "/attach", order: 8, status: 101, raw: { down: 10 } },
+    { method: "POST", path: "/containers/" + db + "/attach", order: 9, status: 101, raw: { down: 11 } },
+    { method: "POST", path: "/containers/" + web + "/attach", order: 10, status: 101, raw: { down: 12 } },
+    { method: "GET", path: "/info", status: 200, order: 16, responseOrder: 17 },
+    { method: "POST", path: "/containers/" + db + "/start", status: 204, order: 22, responseOrder: 24 },
+    event,
+  ];
+  validateStreams(trace, project);
+  event.eventStarts = [earlier];
+  assert.throws(() => validateStreams(trace, project), /own workloads/);
+  event.eventStarts = [db];
+  const webAttach = trace.find((row) => row.path === "/containers/" + web + "/attach");
+  webAttach.raw.down = 0;
+  assert.throws(() => validateStreams(trace, project), /attach output from the attached workloads/);
+});
+
 test("dry run prints two private lanes without touching a socket or executing Docker", () => {
   const scratch = mkdtempSync(join(tmpdir(), "compose-dry-"));
   try {
@@ -173,12 +208,17 @@ test("overlapping start is excluded from replay even when its event reaches the 
   const downstream = join(scratch, "record.sock");
   const output = join(scratch, "records.jsonl");
   const id = "1".repeat(64);
+  const daemonClock = "2026-12-07T08:12:11.123456789Z";
   const startReached = Promise.withResolvers();
   const fixture = createServer((socket) => {
     socket.once("data", (request) => {
       if (request.toString().includes("/start ")) {
         startReached.resolve(socket);
         return;
+      }
+      if (request.toString().includes("/info ")) {
+        const body = JSON.stringify({ SystemTime: daemonClock, private: "info fixture" });
+        return socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
       }
       if (request.toString().startsWith("POST ")) {
         const body = JSON.stringify({ Id: id, Warnings: ["should not be recorded"] });
@@ -207,6 +247,7 @@ test("overlapping start is excluded from replay even when its event reaches the 
       socket.write(`${line} HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\n\r\n`);
       return once(socket, "close");
     };
+    await request("GET /v1.57/info");
     await request("POST /v1.57/containers/create");
     const startResponse = request(`POST /v1.57/containers/${id}/start`);
     await startReached.promise;
@@ -215,32 +256,34 @@ test("overlapping start is excluded from replay even when its event reaches the 
     for (let attempts = 0; attempts < 100; attempts++) {
       raw = readFileSync(output, "utf8");
       records = parseJSONL(raw);
-      if (records.length >= 3) break;
+      if (records.length >= 4) break;
       await setTimeout(5);
     }
-    assert.equal(records.length, 3);
+    assert.equal(records.length, 4);
+    const info = records.find((row) => row.path.endsWith("/info"));
     const create = records.find((row) => row.path.endsWith("/create"));
     const start = records.find((row) => row.path.endsWith("/start"));
     const events = records.find((row) => row.path.endsWith("/events"));
     assert.equal(create.created, id);
+    assert.equal(info.daemonTime, daemonClock);
     assert.deepEqual(events.eventStarts, [id]);
     assert.ok(events.order > create.order);
     assert.ok(start.order < events.order && events.order < start.responseOrder);
     assert.equal(events.note, "response unfinished at close");
-    assert.doesNotMatch(raw, /should not be recorded|Attributes/);
+    assert.doesNotMatch(raw, /should not be recorded|Attributes|info fixture/);
 
-    const earlier = [
-      { method: "DELETE", path: "/networks/" + "a".repeat(64), status: 204, order: -5, responseOrder: -4 },
-      { method: "DELETE", path: "/networks/" + "b".repeat(64), status: 204, order: -3, responseOrder: -2 },
-      { method: "GET", path: "/info", status: 200 },
-      { method: "POST", path: "/containers/" + id + "/attach", status: 101, raw: { down: 7 } },
-      { method: "POST", path: "/containers/" + id + "/attach", status: 101, raw: { down: 8 } },
-      { ...create, body: { Labels: { [label + "project"]: project, [label + "oneoff"]: "False" } } },
-    ];
-    events.query = { since: "1", filters: { label: [label + "project=" + project] } };
-    assert.throws(() => validateStreams([...earlier, start, events], project), /completed before subscription/);
-    const completed = { ...start, order: create.responseOrder, responseOrder: start.order };
-    validateStreams([...earlier, completed, events], project);
+    create.body = { Labels: { [label + "project"]: project, [label + "service"]: "egress-control" } };
+    events.query = { since: daemonSince(daemonClock),
+      filters: { type: ["container"], event: ["start"], container: [id], label: [label + "project=" + project] } };
+    assert.throws(() => validateReplay(records, project, daemonClock, id), /complete before the replay request/);
+    events.order = start.responseOrder + 1;
+    validateReplay(records, project, daemonClock, id);
+    const guestSince = events.query.since;
+    events.query.since = daemonSince("2026-12-07T15:12:11.123456789Z");
+    assert.throws(() => validateReplay(records, project, daemonClock, id), /clock other than/);
+    events.query.since = guestSince;
+    events.eventStarts = ["2".repeat(64)];
+    assert.throws(() => validateReplay(records, project, daemonClock, id), /exact scoped workload/);
   } finally {
     if (recorder) {
       const closed = once(recorder, "close");

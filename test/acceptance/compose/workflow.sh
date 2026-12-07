@@ -176,6 +176,39 @@ db_marker() {
   compose exec -T db psql -U postgres -d app -At -v ON_ERROR_STOP=1 -c "$1"
 }
 
+replay_clock() {
+  clock=$("$docker_bin" info --format '{{.SystemTime}}') || return 1
+  node "$here/compare.mjs" daemon-since "$clock" > "$out/replay-since.param" || return 1
+  printf '%s\n' "$clock"
+}
+
+replay_after_start() {
+  since=$(cat "$out/replay-since.param") || return 1
+  [ -n "$since" ] || return 1
+  control=$(compose --profile differential ps -q egress-control) || return 1
+  [ -n "$control" ] || return 1
+  ident=$("$docker_bin" inspect "$control" | jq -er --arg project "$project" '
+    .[0] | select(.State.Running == true and
+                  .Config.Labels["com.docker.compose.project"] == $project and
+                  .Config.Labels["com.docker.compose.service"] == "egress-control")
+    | .Id | select(test("^[0-9a-f]{64}$"))') || return 1
+  filters=$(jq -nc --arg id "$ident" --arg project "com.docker.compose.project=$project" '
+    {type:{container:true}, event:{start:true}, container:{($id):true}, label:{($project):true}}
+  ') || return 1
+  status=0
+  curl -q --unix-socket "$socket" --noproxy '*' --fail --silent --no-buffer --max-time 8 \
+    --get --data-urlencode "since=$since" --data-urlencode "filters=$filters" \
+    http://docker/v1.57/events > "$out/replay-events.jsonl" || status=$?
+  case "$status" in
+    0|28) ;;
+    *) printf 'Replay subscription failed with curl exit %s\n' "$status"; return 1 ;;
+  esac
+  jq -es --arg id "$ident" '
+    length > 0 and all(.[]; .Type == "container" and .Action == "start" and .Actor.ID == $id)
+  ' "$out/replay-events.jsonl" >/dev/null || return 1
+  printf '%s\n' "$ident"
+}
+
 # Probe the same owned endpoint outside both Compose subnets from the
 # front-only control and the internal-only cache.
 internal_egress() {
@@ -323,7 +356,9 @@ printed
 run dns-web 0 -- compose exec -T web sh -c 'getent hosts db upstream.reference.test host.docker.internal; cat /etc/resolv.conf'
 printed
 if [ "$differential" = isolated ]; then
+  run replay-clock 0 -- replay_clock
   run egress-control 0 -- compose --profile differential up -d --no-deps egress-control
+  run replay-since 0 -- replay_after_start
   run internal-egress 0 -- internal_egress
 else
   run internal-egress any -- compose exec -T cache sh -c 'wget -q -T 3 -O /dev/null http://192.0.2.1/ && echo reachable || echo unreachable'
