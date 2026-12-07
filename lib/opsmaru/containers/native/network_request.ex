@@ -8,9 +8,14 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
   @mtu "com.docker.network.driver.mtu"
   @fields ~w(Name Driver Scope EnableIPv4 EnableIPv6 Internal Attachable Ingress ConfigOnly ConfigFrom Options Labels IPAM)
   @canonical Map.new(@fields, &{String.downcase(&1), &1})
+  @ipam_fields Map.new(~w(Driver Options Config), &{String.downcase(&1), &1})
+  @subnet_fields Map.new(
+                   ~w(Subnet Gateway IPRange AuxiliaryAddresses),
+                   &{String.downcase(&1), &1}
+                 )
 
   def decode(body, placement? \\ false) do
-    with {:ok, %{} = object} <- fields(body, placement?),
+    with {:ok, %{} = object} <- fields(body, placement?, :native),
          {:ok, name} <- name(object["Name"]),
          :ok <- flags(object),
          {:ok, options} <- strings(object["Options"], "Options"),
@@ -33,17 +38,16 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
   end
 
   @doc false
-  def fields(body, false), do: Jason.decode(body)
+  def fields(body, placement?), do: fields(body, placement?, :collision)
 
-  def fields(body, true) do
+  defp fields(body, false, _), do: Jason.decode(body)
+
+  defp fields(body, true, purpose) do
     with {:ok, object} <- BindPolicy.decode_object(body),
          {:ok, %{} = values} <- Jason.decode(body) do
       case BindPolicy.compose_project(object) do
         {:ok, _project} ->
-          {:ok,
-           Map.new(values, fn {key, value} ->
-             {Map.get(@canonical, String.downcase(key), key), value}
-           end)}
+          placed_fields(canonicalize(values, @canonical), object, purpose)
 
         :unplaced ->
           {:ok, values}
@@ -52,6 +56,40 @@ defmodule Opsmaru.Containers.Native.NetworkRequest do
           invalid("Invalid Compose create labels")
       end
     end
+  end
+
+  defp placed_fields(%{"IPAM" => %{} = ipam} = values, object, :native) do
+    with {:ok, ordered_ipam} <- BindPolicy.object(BindPolicy.field(object, "ipam")),
+         :ok <- validate_subnet_keys(BindPolicy.field(ordered_ipam, "config")) do
+      ipam = canonicalize(ipam, @ipam_fields)
+
+      ipam =
+        case ipam do
+          %{"Config" => subnets} when is_list(subnets) ->
+            %{ipam | "Config" => Enum.map(subnets, &canonicalize(&1, @subnet_fields))}
+
+          _ ->
+            ipam
+        end
+
+      {:ok, %{values | "IPAM" => ipam}}
+    end
+  end
+
+  defp placed_fields(values, _, _), do: {:ok, values}
+
+  defp validate_subnet_keys(subnets) when is_list(subnets) do
+    if Enum.all?(subnets, &match?({:ok, _}, BindPolicy.object(&1))),
+      do: :ok,
+      else: invalid("Invalid network IPAM configuration")
+  end
+
+  defp validate_subnet_keys(_), do: :ok
+
+  defp canonicalize(values, fields) do
+    Map.new(values, fn {key, value} ->
+      {Map.get(fields, String.downcase(key), key), value}
+    end)
   end
 
   def digest(request) do

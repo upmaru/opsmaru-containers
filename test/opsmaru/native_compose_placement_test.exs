@@ -199,6 +199,24 @@ defmodule Opsmaru.Containers.Native.ComposePlacementTest do
     assert {:ok, %{labels: %{}}} = NetworkRequest.decode(document)
   end
 
+  test "native network placement honors nested IPAM casing and refuses ambiguous settings" do
+    document =
+      ~s({"name":"shop_default","labels":{"#{@label}":"shop"},"ipam":{"driver":"default","config":[{"subnet":"10.120.0.0/24","gateway":"10.120.0.5","iprange":"10.120.0.64/26","auxiliaryaddresses":{"router-A":"10.120.0.7"}}]}})
+
+    assert {:ok, %{bridge: bridge, ipam: [subnet]}} = NetworkRequest.decode(document, true)
+    assert bridge["ipv4.address"] == "10.120.0.5/24"
+    assert bridge["ipv4.dhcp.ranges"] == "10.120.0.64-10.120.0.127"
+    assert subnet["AuxiliaryAddresses"] == %{"router-A" => "10.120.0.7"}
+
+    for {field, replacement} <- [
+          {~s("config":), ~s("Config":[],"config":)},
+          {~s("subnet":), ~s("Subnet":"10.121.0.0/24","subnet":)}
+        ] do
+      ambiguous = String.replace(document, field, replacement)
+      assert {:error, 400, _} = NetworkRequest.decode(ambiguous, true)
+    end
+  end
+
   test "nested and unlisted Compose projects keep bind rewriting and nested creates", %{
     base: base,
     engine: engine
