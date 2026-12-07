@@ -613,11 +613,13 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     end
   end
 
-  def unpause(context, container, deadline) do
-    if container.status == "Frozen",
-      do: changed(context, container, "unfreeze", deadline),
-      else: {:error, 500, "Container #{container.id} is not paused"}
+  def unpause(context, %{status: "Frozen"} = container, deadline) do
+    DNS.unpause(context.target.native, container, deadline, fn ->
+      changed(context, container, "unfreeze", deadline)
+    end)
   end
+
+  def unpause(_, container, _), do: {:error, 500, "Container #{container.id} is not paused"}
 
   defp changed(context, container, action, deadline) do
     with :ok <- change(context.target.native, container, action, false, deadline), do: {:ok, 204}
