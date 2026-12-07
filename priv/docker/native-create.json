@@ -61,7 +61,7 @@
     {"field": "HostConfig.LogConfig", "class": "translated", "to": "spec log: local, json-file or empty as the shim's records, none as none, with max-size and max-file. Other drivers and options refused"},
     {"field": "HostConfig.NetworkMode", "class": "translated", "to": "default or bridge: the native project's default network. none: an eth0 device of type none. Others refused (follow-up 3)"},
     {"field": "HostConfig.PortBindings", "class": "refused", "reason": "published ports are not served (follow-up 3)"},
-    {"field": "HostConfig.RestartPolicy", "class": "translated", "to": "no only. Other policies refused"},
+    {"field": "HostConfig.RestartPolicy", "class": "translated", "to": "no in passive eligibility; verified native targets also support always, unless-stopped and on-failure"},
     {"field": "HostConfig.AutoRemove", "class": "translated", "to": "user.opsmaru.containers.autoremove, honoured by wait and reap (decision 13)"},
     {"field": "HostConfig.VolumeDriver", "class": "refused", "reason": "volumes are not served for native containers (follow-up 3)"},
     {"field": "HostConfig.VolumesFrom", "class": "refused", "reason": "volumes are not served for native containers (follow-up 3)"},
