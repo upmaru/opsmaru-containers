@@ -18,7 +18,7 @@ The shim SHALL run a native container's health check, from the create body merge
 
 ### Requirement: Native restart policies
 
-The shim SHALL apply `always`, `unless-stopped` and `on-failure` with an optional maximum retry count when the child exits, with dockerd's backoff, and SHALL NOT restart after a Docker stop. Each restart SHALL start a new run, and inspect SHALL report `RestartCount` and `Restarting`. The shim SHALL keep a bounded history of exit records so that wait and events see every run's exit even when several runs end between two reads. For restarts of the Incus host, `always` SHALL start the instance, `unless-stopped` SHALL restore its last state, and `no` and `on-failure` SHALL NOT start it.
+The shim SHALL apply `always`, `unless-stopped` and `on-failure` with an optional maximum retry count when the child exits, with dockerd's backoff, and SHALL NOT restart after a Docker stop. Each restart SHALL start a new run, and inspect SHALL report `RestartCount` and `Restarting`. The shim SHALL keep a bounded history of exit records so that wait and events see every run's exit even when several runs end between two reads. For restarts of the Incus host, `always` SHALL start the instance after its first successful Docker start, `unless-stopped` SHALL restore its last state, and `no` and `on-failure` SHALL NOT start it.
 
 #### Scenario: On-failure limit
 
@@ -35,9 +35,14 @@ The shim SHALL apply `always`, `unless-stopped` and `on-failure` with an optiona
 - **WHEN** a client stops a native container with restart policy `always`
 - **THEN** the container stays stopped until it is started or the Incus host restarts
 
+#### Scenario: Always policy before first start
+
+- **WHEN** a native container with restart policy `always` has been created and the Incus host restarts before its first successful Docker start
+- **THEN** the container stays created and its workload does not start
+
 ### Requirement: Native published ports
 
-Port bindings and publish-all on a native container SHALL become Incus proxy devices listening on the Incus host. An empty host port SHALL be chosen at start from the host-configured range, skipping ports the native project's proxy devices use. Concurrent starts SHALL NOT be given the same ephemeral port. A start whose listen address is taken SHALL produce dockerd's port-allocated error and leave the container created. Inspect and listing SHALL report the bound ports, and an optional host callback SHALL be told the bound ports after start, stop, kill and remove without changing the response.
+Port bindings and publish-all on a native container SHALL become Incus proxy devices listening on the Incus host. IPv4 proxy devices SHALL claim the host socket in non-NAT mode. An empty host port SHALL be chosen at start from the host-configured range, skipping ports the native project's proxy devices use. Concurrent starts SHALL NOT be given the same ephemeral port. A start whose listen address is taken SHALL produce dockerd's port-allocated error and leave the container created. Inspect and listing SHALL report the bound ports, and an optional host callback SHALL be told the bound ports after start, stop, kill and remove without changing the response.
 
 #### Scenario: Fixed port
 

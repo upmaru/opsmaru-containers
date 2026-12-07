@@ -170,7 +170,7 @@ Each binding in `HostConfig.PortBindings`, and each `ExposedPorts` entry under `
 - **Port lock:** starts run concurrently (Compose starts a scaled service's replicas at once), so the choice and its claim are made under a `:global` lock per target, held from reading the project's proxy devices until the chosen port is written to the device, and released before the Incus start. The next start then sees the port as used. A lock not acquired within the request's deadline answers 503.
 - **Conflicts:** a start that fails because a listen address is in use gets dockerd's 500 `Bind for <ip>:<port> failed: port is already allocated`, and the container stays created.
 - **Reporting:** inspect's `NetworkSettings.Ports` and `HostConfig.PortBindings`, listing's `Ports`, and `GET /containers/{id}/json` after start show the bound ports. The optional host callback `ports_changed(context, container_id, ports)` is called after a native start, stop, kill or remove, with the bound ports or `[]`. Its result does not change the response; a failure or a late answer is reported through telemetry. Macus forwards from macOS with it.
-- **Source addresses:** a proxy without NAT shows connections as coming from `127.0.0.1`. With static addresses (decision 3), `nat=true` keeps the client address, as Docker's DNAT does. Task 2.5 decides which one is used; if `nat` cannot listen on a wildcard address, the non-NAT proxy is used and the source address is a recorded difference.
+- **IPv4 proxy mode:** use non-NAT so Incus claims the host socket and rejects an occupied listener. The [exOS LTS port probe](../../../docs/native-compose-spike.md#published-ipv4-ports) verified TCP, UDP, a pre-start listener update and a duplicate TCP bind. Concrete and wildcard NAT preserved the peer address but allowed redirection over a port already bound by a host proxy. The receiver behind a non-NAT proxy sees the proxy's loopback address. Record the source-address difference from Docker.
 
 ### 9. Health checks run in the shim
 
@@ -194,7 +194,7 @@ During the delay, `run.json` (version 2) shows `restarting: true`. Each restart 
 
 **Exit history.** `run.json` holds only the current run, and a short-lived child can exit and restart several times between two reads (the delays start at 100 ms). So the shim also appends each finished run's exit record (run number, start and finish times, exit code, signal, `oom_killed`) to `/.opsmaru/state/exits.log`, one bounded record per line, and keeps the newest 256 by rewriting the file atomically when it passes 512. A reader keeps the last run number it has handled and reads every record after it. A wait answers from the awaited run's record whether or not later runs replaced `run.json`; the event stream emits `die` and `start` for each run it has not seen, in order. If the oldest kept record is newer than the reader's position, runs were lost to the bound. Docker has no such case, so the event stream emits the runs it has and reports the gap through telemetry. With a 100 ms first delay doubling, fewer than ten runs fit in a second, far under the bound. `RestartCount` is the number of restarts since the last Docker start. When the shim does not restart, it exits and Incus stops the instance, as today.
 
-For restarts of the Incus host, `always` sets `boot.autostart=true`, `unless-stopped` leaves it unset (Incus restores the last state), and `no` and `on-failure` set it to `false`. Task 2.6 checks this against dockerd's behaviour when the daemon restarts.
+For restarts of the Incus host, a created `always` container starts with `boot.autostart=false` and switches to `true` after its first successful Docker start. A later Docker stop preserves that setting. Incus would otherwise start a never-started instance during host recovery, which Docker does not. `unless-stopped` leaves `boot.autostart` unset so Incus restores the last running state. `no` and `on-failure` set it to `false`. The [daemon restart probe](../../../docs/native-compose-spike.md#daemon-restart-policies) observed Docker 29.10.0 restoring the previously running and manually stopped `on-failure:2` fixtures. Docker uses a persisted exit status and retry count when making that decision. The native host restart stays stopped in these cases. This is a recorded difference for host restarts; the shim still applies `on-failure` on child exit.
 
 - **Wait and attach** answer at the awaited run's exit record, from the exit history, whether or not the shim restarts. A wait on a container with a restart policy polls the exit history through the files API every second, because the instance stays running.
 - **Rejected: Incus `boot.autorestart`.** Its fixed limit is not Docker's backoff or retry count, and an OCI entrypoint's exit may not count as unexpected.
@@ -267,7 +267,7 @@ Filters `type`, `container`, `event`, `label`, `network`, `volume` and `image` a
 
 `HostConfig.VolumesFrom`, `Links`, `Privileged`, `CapAdd`, `Devices` and the other refusals stay refused. `Mounts` of type `volume` with `VolumeOptions.Subpath` or a non-`local` `DriverConfig` are refused.
 
-The recorded differences lose `hostname files`, `image health checks`, `image volumes` and `/dev/shm`, and gain: stopped containers still resolve (decision 4), volume marker files (decision 7), proxied source addresses if `nat` is not used (decision 8), and event history and polling (decision 12).
+The recorded differences lose `hostname files`, `image health checks`, `image volumes` and `/dev/shm`, and gain: stopped containers still resolve (decision 4), volume marker files (decision 7), non-NAT proxied source addresses (decision 8), `on-failure` restoration after a host restart (decision 10), and event history and polling (decision 12).
 
 ### 15. Routes and evidence
 
@@ -291,10 +291,6 @@ Evidence follows N15:
 - **[Polling for in-instance changes]** → Restarts and health changes inside a running instance are visible only by reading the shim's records, once a second per container and only while an event stream or a wait needs them. File reads emit `instance-file-retrieved` events (the native change's risks), which the event stream filters out.
 - **[Cross-engine projects]** → Engine affinity refuses a Compose project that mixes engines. A host whose policy can send one service nested and another native gets a clear refusal, not a broken project.
 - **[More Incus objects]** → Each Compose network is a Linux bridge and each volume a dataset in the guest. `docker network prune` and `volume prune` clean them as on Docker.
-
-## Open Questions
-
-- Whether `nat=true` proxies can listen on a wildcard address (task 2.5).
 
 ## Planning history
 
