@@ -463,6 +463,31 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
       refute Map.has_key?(body["NetworkSettings"]["Networks"], "side")
     end
 
+    test "a correct secondary address is insufficient if the primary link changed",
+         %{context: context, engine: engine, native: native} do
+      id = membership_container(context, engine, native)
+      instance = Container.instance_name(id)
+      set_primary_host_name(native, instance, "veth-original")
+
+      ScriptedIncus.update(native, fn state ->
+        %{
+          state
+          | exec: fn ^instance, ["/.opsmaru/init", "network-activate", "eth1", "10.82.0.2/24"] ->
+              set_active(native, instance, "eth1", "10.82.0.2")
+              set_primary_host_name(native, instance, "veth-replaced")
+              {:ok, %{status: 0, stderr: "", stdout: ""}}
+            end
+        }
+      end)
+
+      assert {503, _} = membership(context, "side", "connect", id)
+      assert_received {:incus, {:change_endpoint, ^instance, :patch, _}}
+      refute_received {:incus, {:change_endpoint, ^instance, _, _}}
+
+      assert {200, body} = request(context, "/containers/#{id}/json")
+      refute Map.has_key?(body["NetworkSettings"]["Networks"], "side")
+    end
+
     test "stopped secondary edits omit live activation and support sparse membership",
          %{context: context, engine: engine, native: native} do
       initial = body(~s({"primary":{},"side":{},"third":{}}))
@@ -628,6 +653,14 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
         %{"family" => "inet", "scope" => "global", "netmask" => "24", "address" => ip}
       ]
     }
+  end
+
+  defp set_primary_host_name(native, instance, host_name) do
+    ScriptedIncus.update(native, fn state ->
+      ScriptedIncus.put_instance(state, instance, fn row ->
+        put_in(row["state"]["network"]["eth0"]["host_name"], host_name)
+      end)
+    end)
   end
 
   defp set_active(native, instance, interface, ip) do

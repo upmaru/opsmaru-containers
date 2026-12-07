@@ -163,7 +163,7 @@ defmodule Opsmaru.Containers.Native.NetworkMembership do
 
   defp primary_state(%{"pid" => pid} = state, record) do
     if active_address?(state, record) do
-      {:ok, {:running, pid, primary_signature(state)}}
+      {:ok, {:running, pid, primary_link(state)}}
     else
       unavailable("the active primary IPv4 endpoint cannot be verified")
     end
@@ -470,11 +470,11 @@ defmodule Opsmaru.Containers.Native.NetworkMembership do
   defp consistent?(:stopped, {:ok, %{"status" => "Stopped"}}, _), do: true
 
   defp consistent?(
-         {:running, pid, primary},
+         {:running, pid, primary_link},
          {:ok, %{"status" => "Running", "pid" => pid} = state},
          check
        ),
-       do: primary_signature(state) == primary and check.(state)
+       do: primary_link(state) == primary_link and check.(state)
 
   defp consistent?(_, _, _), do: false
 
@@ -504,7 +504,10 @@ defmodule Opsmaru.Containers.Native.NetworkMembership do
   defp ipv4?(%{"family" => "inet"}), do: true
   defp ipv4?(_), do: false
 
-  defp primary_signature(state) do
+  # Incus reports interface identity and addresses without the guest routing
+  # table. The qualified shim request takes only a secondary interface and CIDR,
+  # and the managed secondary device is written without a gateway.
+  defp primary_link(state) do
     case nic_state(state, "eth0") do
       %{} = interface -> Map.take(interface, ~w(addresses host_name hwaddr mtu state type))
       _ -> nil
