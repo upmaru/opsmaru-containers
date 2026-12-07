@@ -21,10 +21,10 @@ defmodule Opsmaru.Containers.Native.HealthRecord do
     end
   end
 
-  defp configured?(%{config: %{"Config" => %{"Healthcheck" => %{"Test" => [mode, _ | _]}}}}),
+  def configured?(%{config: %{"Config" => %{"Healthcheck" => %{"Test" => [mode, _ | _]}}}}),
     do: mode in ["CMD", "CMD-SHELL"]
 
-  defp configured?(_), do: false
+  def configured?(_), do: false
 
   defp read_current(_, %{status: status}, %RunRecord{version: 2, pid: nil}, _, _)
        when status not in @running,

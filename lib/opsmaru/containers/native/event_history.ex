@@ -48,8 +48,10 @@ defmodule Opsmaru.Containers.Native.EventHistory do
   def gap(history, from, through),
     do: history |> lose() |> remember_gap({:monotonic, from, through})
 
-  def event_gap(history, time),
-    do: history |> lose() |> remember_gap({:appliance, time, time})
+  def event_gap(history, time), do: event_gap(history, time, time)
+
+  def event_gap(history, from, through),
+    do: history |> lose() |> remember_gap({:appliance, from, through})
 
   def open_outage(history, now), do: %{lose(history) | outage: now}
 

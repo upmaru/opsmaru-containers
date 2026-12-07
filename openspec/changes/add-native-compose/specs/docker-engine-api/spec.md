@@ -4,7 +4,7 @@
 
 ### Requirement: Engine selection for networks and volumes
 
-The optional engine-selection callback SHALL also be called for network create and volume create, with the decoded body, under the same deadline and defaults: a missing callback, a non-object body, or a failing or late answer SHALL select `nested`. For container create, the request given to the callback SHALL include the engine of each network and volume the body references.
+For requests without a trusted Compose placement, the optional engine-selection callback SHALL also be called for network create and volume create, with the decoded body, under the same deadline and defaults: a missing callback, a non-object body, or a failing or late answer SHALL select `nested`. For container create, the request given to the callback SHALL include the engine of each network and volume the body references.
 
 #### Scenario: Compose project routed by label
 
@@ -15,6 +15,20 @@ The optional engine-selection callback SHALL also be called for network create a
 
 - **WHEN** a host does not implement the callback and a client runs `docker network create n`
 - **THEN** the network is created in the nested engine exactly as before this change
+
+### Requirement: Trusted Compose project placement
+
+A host MAY supply a trusted per-request map of Compose projects to their engines. When present, it SHALL constrain container, network and volume creates carrying the exact `com.docker.compose.project` label, using the request's case-insensitive `Labels` field. A project absent from the map SHALL use the nested engine. Nested requests SHALL retain the existing bind and reference checks. A project retained on the native engine SHALL be refused before either engine receives a mutation if native selection fails, is late or selects nested, if the route is unavailable, or if the create otherwise cannot use the native engine. A request without a Compose project label SHALL retain the existing selection behavior.
+
+#### Scenario: Retained native project with unavailable selection
+
+- **WHEN** a labelled create belongs to a retained native project and the native path is unavailable or its selector does not answer within the deadline
+- **THEN** the request receives a Docker-shaped refusal and neither engine receives the create
+
+#### Scenario: Existing nested project creates a new volume
+
+- **WHEN** a labelled volume create belongs to a project placed on the nested engine
+- **THEN** it uses the existing nested volume creation path
 
 ### Requirement: Engine affinity
 
