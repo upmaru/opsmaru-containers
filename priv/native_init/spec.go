@@ -36,6 +36,7 @@ type Spec struct {
 	Log         LogSpec         `json:"log"`
 	DNS         *DNSSpec        `json:"-"`
 	Healthcheck *HealthSpec     `json:"-"`
+	Restart     restartPolicy   `json:"-"`
 	Files       []generatedFile `json:"-"`
 	Mounts      []mountSpec     `json:"-"`
 }
@@ -65,6 +66,7 @@ func parseSpec(data []byte) (Spec, error) {
 		Spec
 		DNS         json.RawMessage `json:"dns"`
 		Healthcheck json.RawMessage `json:"healthcheck"`
+		Restart     json.RawMessage `json:"restart"`
 		Files       json.RawMessage `json:"files"`
 		Mounts      json.RawMessage `json:"mounts"`
 	}
@@ -92,6 +94,15 @@ func parseSpec(data []byte) (Spec, error) {
 		spec.Healthcheck, err = parseHealthSpec(wire.Healthcheck)
 		if err != nil {
 			return spec, fmt.Errorf("spec healthcheck: %w", err)
+		}
+	}
+	if wire.Restart != nil {
+		if spec.Version != formatV2 {
+			return spec, errors.New("spec restart requires version 2")
+		}
+		spec.Restart, err = parseRestart(wire.Restart)
+		if err != nil {
+			return spec, fmt.Errorf("spec restart: %w", err)
 		}
 	}
 	if wire.Files != nil || wire.Mounts != nil {

@@ -22,10 +22,14 @@ type System interface {
 }
 
 type child struct {
-	pid      int
-	exited   bool
-	status   syscall.WaitStatus
-	killTime *time.Timer
+	pid                  int
+	exited               bool
+	status               syscall.WaitStatus
+	killTime             *time.Timer
+	manuallyStopped      bool
+	cancelRestart        bool
+	ownsGroup            bool
+	groupSignalAttempted bool
 }
 
 func runInit(paths Paths, system System) int {
@@ -66,28 +70,36 @@ func runInitWithSetup(paths Paths, system System, startDNS func(string, []netip.
 		return 128
 	}
 
-	run := uint32(1)
+	defer func() {
+		if err := logger.Close(); err != nil {
+			warn("close logs: %v", err)
+		}
+	}()
+
+	var history *exitHistory
+	if specErr == nil && recordVersion == formatV2 {
+		history, err = openExitHistory(filepath.Join(paths.State, "exits.log"))
+		if err != nil {
+			warn("read exit history: %v", err)
+			return 128
+		}
+	}
+	lastRun := logger.lastRun
 	if previous, err := readRun(paths.Run); err == nil {
-		run = previous.Run + 1
+		lastRun = max(lastRun, previous.Run)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		warn("previous run record unreadable: %v", err)
 	}
-	if logger.lastRun >= run {
-		run = logger.lastRun + 1
+	if history != nil {
+		lastRun = max(lastRun, history.lastRun)
 	}
+	if lastRun == ^uint32(0) {
+		warn("run number exhausted")
+		return 128
+	}
+	record := RunRecord{Version: recordVersion, Run: lastRun + 1, StartedAt: timestamp(time.Now())}
+	fail := func(failure *startError) int { return writeStartFailure(paths.Run, record, failure) }
 
-	started := time.Now()
-	fail := func(failure *startError) int {
-		warn("%s", failure.message)
-		_ = logger.Close()
-		finished := timestamp(time.Now())
-		record := RunRecord{Version: recordVersion, Run: run, StartedAt: timestamp(started), FinishedAt: &finished,
-			ExitCode: ptr(failure.code), Error: ptr(failure.message)}
-		if err := writeRun(paths.Run, record); err != nil {
-			warn("write run record: %v", err)
-		}
-		return failure.code
-	}
 	if specErr != nil {
 		return fail(&startError{128, specErr.Error()})
 	}
@@ -132,129 +144,19 @@ func runInitWithSetup(paths Paths, system System, startDNS func(string, []netip.
 		defer resolver.Close()
 	}
 
-	devNull, err := os.Open(os.DevNull)
-	if err != nil {
-		return fail(&startError{128, err.Error()})
-	}
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		return fail(&startError{128, err.Error()})
-	}
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		return fail(&startError{128, err.Error()})
-	}
+	workload := workload{paths: paths, spec: spec, logger: logger, path: path, env: env, credential: credential}
+	return workload.supervise(record, signals, history)
+}
 
-	oomBefore, oomKnown := readOOMKills(paths.CgroupEvents)
-	started = time.Now()
-	process, err := os.StartProcess(path, spec.Argv, &os.ProcAttr{
-		Dir:   spec.Cwd,
-		Env:   env,
-		Files: []*os.File{devNull, stdoutW, stderrW},
-		Sys:   &syscall.SysProcAttr{Credential: credential},
-	})
-	// The probe grace period begins when the workload has started, after
-	// the exec acknowledgement rather than before process setup.
-	var healthStarted time.Time
-	if spec.Healthcheck != nil && err == nil {
-		healthStarted = time.Now()
-	}
-	devNull.Close()
-	stdoutW.Close()
-	stderrW.Close()
-	if err != nil {
-		stdoutR.Close()
-		stderrR.Close()
-		return fail(startFailure(cwdError(spec.Cwd, err)))
-	}
-
-	copiers := []*copier{
-		startCopier(stdoutR, streamStdout, run, logger),
-		startCopier(stderrR, streamStderr, run, logger),
-	}
-	record := RunRecord{Version: recordVersion, Run: run, Pid: process.Pid, StartedAt: timestamp(started)}
-	if err := writeRun(paths.Run, record); err != nil {
+func writeStartFailure(path string, record RunRecord, failure *startError) int {
+	warn("%s", failure.message)
+	record.FinishedAt = ptr(timestamp(time.Now()))
+	record.ExitCode = ptr(failure.code)
+	record.Error = ptr(failure.message)
+	if err := writeRun(path, record); err != nil {
 		warn("write run record: %v", err)
 	}
-	var health *healthMonitor
-	if spec.Healthcheck != nil {
-		health = startHealth(*spec.Healthcheck, filepath.Join(paths.State, "health.json"), run, healthStarted,
-			spec.Cwd, env, credential)
-	}
-
-	calls := make(chan controlCall)
-	if listener, err := serveControl(paths.Control, calls); err != nil {
-		warn("control socket: %v", err)
-	} else {
-		defer listener.Close()
-		defer os.Remove(paths.Control)
-	}
-
-	current := &child{pid: process.Pid}
-	killNow := make(chan struct{}, 1)
-	reapChildren := func() {
-		var auxiliary *child
-		if probe := health.activeProbe(); probe != nil {
-			auxiliary = &probe.child
-		}
-		reap(current, auxiliary)
-		if !current.exited {
-			health.collect()
-		}
-	}
-	reapChildren()
-	for !current.exited {
-		select {
-		case received := <-signals:
-			switch received {
-			case syscall.SIGCHLD:
-				reapChildren()
-			case syscall.SIGTERM:
-				stopSignal, _ := parseSignal(spec.StopSignal)
-				_ = syscall.Kill(current.pid, stopSignal)
-			default:
-				_ = syscall.Kill(current.pid, received.(syscall.Signal))
-			}
-		case call := <-calls:
-			call.reply <- control(current, spec, call.request, killNow)
-		case <-killNow:
-			_ = syscall.Kill(current.pid, syscall.SIGKILL)
-		case <-health.events():
-			probe := health.activeProbe()
-			reapChildren()
-			// The fired timer may belong to a probe that has just exited.
-			if !current.exited && probe == health.activeProbe() {
-				health.tick()
-			}
-		}
-	}
-	if current.killTime != nil {
-		current.killTime.Stop()
-	}
-	finished := time.Now()
-	health.close(signals)
-
-	deadline := time.Now().Add(drainTimeout)
-	for _, c := range copiers {
-		c.drain(deadline)
-	}
-	if err := logger.Close(); err != nil {
-		warn("close logs: %v", err)
-	}
-
-	code, signalled := exitCode(current.status)
-	record.FinishedAt = ptr(timestamp(finished))
-	record.ExitCode = ptr(code)
-	if signalled != 0 {
-		record.Signal = ptr(signalName(signalled))
-	}
-	if oomAfter, ok := readOOMKills(paths.CgroupEvents); ok && oomKnown && oomAfter > oomBefore {
-		record.OOMKilled = true
-	}
-	if err := writeRun(paths.Run, record); err != nil {
-		warn("write run record: %v", err)
-	}
-	return code
+	return failure.code
 }
 
 // makeCwd creates a missing working directory for the main process, as
@@ -287,8 +189,15 @@ func cwdError(cwd string, err error) error {
 // reap collects every exited descendant; the shim is their subreaper.
 func reap(current, auxiliary *child) {
 	for {
+		target, err := waitTarget(current, syscall.Kill)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil || target == 0 {
+			return
+		}
 		var status syscall.WaitStatus
-		pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
+		pid, err := syscall.Wait4(target, &status, syscall.WNOHANG, nil)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -318,6 +227,10 @@ func control(current *child, spec Spec, request controlRequest, killNow chan<- s
 		if err := syscall.Kill(current.pid, sig); err != nil {
 			return controlResponse{Error: err.Error()}
 		}
+		current.manuallyStopped = true
+		if killCancelsRestart(spec, sig) {
+			current.cancelRestart = true
+		}
 		return controlResponse{OK: true}
 	case "stop":
 		name := request.Signal
@@ -329,8 +242,12 @@ func control(current *child, spec Spec, request controlRequest, killNow chan<- s
 			return controlResponse{Error: err.Error()}
 		}
 		if err := syscall.Kill(current.pid, sig); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				current.cancelRestart = true
+			}
 			return controlResponse{Error: err.Error()}
 		}
+		current.cancelRestart = true
 		timeout := 10
 		if request.Timeout != nil {
 			timeout = *request.Timeout
