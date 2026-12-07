@@ -35,6 +35,10 @@ func runInit(paths Paths, system System) int {
 }
 
 func runInitWithDNS(paths Paths, system System, startDNS func(string, []netip.AddrPort) (*dns.Server, error)) int {
+	return runInitWithSetup(paths, system, startDNS, hostMounts{})
+}
+
+func runInitWithSetup(paths Paths, system System, startDNS func(string, []netip.AddrPort) (*dns.Server, error), mountSystem mountSystem) int {
 	signals := make(chan os.Signal, 16)
 	signal.Notify(signals, syscall.SIGCHLD, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP,
 		syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH)
@@ -95,6 +99,13 @@ func runInitWithDNS(paths Paths, system System, startDNS func(string, []netip.Ad
 	}
 	if err := system.SetSubreaper(); err != nil {
 		warn("set child subreaper: %v", err)
+	}
+	if len(spec.Files) != 0 || len(spec.Mounts) != 0 {
+		cleanup, err := prepareMounts(paths, spec, mountSystem)
+		if err != nil {
+			return fail(&startError{128, fmt.Sprintf("prepare mounts: %v", err)})
+		}
+		defer cleanup()
 	}
 
 	identity, err := resolveIdentity(paths.Root, spec.User, spec.GroupAdd)
