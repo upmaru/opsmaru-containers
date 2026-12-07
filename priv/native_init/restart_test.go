@@ -235,6 +235,112 @@ func TestInitStopCancelsAlwaysWhileRunning(t *testing.T) {
 	}
 }
 
+func TestRestartRecreatesRemovedWorkingDirectoryAndPreservesFiles(t *testing.T) {
+	for _, replacement := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replacement), func(t *testing.T) {
+			root := shortRoot(t)
+			paths := testPaths(root)
+			cwd := filepath.Join(root, "work")
+			script := `
+if [ -f "$1/started" ]; then
+	printf 'new run\n' > restarted
+	exit 0
+fi
+touch "$1/started"
+cd /
+rmdir "$1/work" || exit 71
+if [ "$2" = file ]; then
+	printf 'owned bytes\n' > "$1/work"
+fi
+exit 17
+`
+			mode := "missing"
+			if replacement {
+				mode = "file"
+			}
+			writeSpec(t, root, map[string]any{
+				"version": formatV2, "cwd": cwd,
+				"argv":    []string{"/bin/sh", "-c", script, "fixture", root, mode},
+				"restart": map[string]any{"name": "on-failure", "maximum_retry_count": 1},
+			})
+			code := runInit(paths, hostSystem{})
+			if replacement {
+				data, err := os.ReadFile(cwd)
+				record, recordErr := readRun(paths.Run)
+				if code != 128 || err != nil || string(data) != "owned bytes\n" || recordErr != nil ||
+					record.Pid != 0 || record.Error == nil || !strings.Contains(*record.Error, "is not a directory") {
+					t.Fatalf("replacement: code=%d data=%q err=%v record=%+v record err=%v", code, data, err, record, recordErr)
+				}
+			} else {
+				data, err := os.ReadFile(filepath.Join(cwd, "restarted"))
+				if code != 0 || err != nil || string(data) != "new run\n" {
+					t.Fatalf("recreated cwd: code=%d data=%q err=%v", code, data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRestartSignalsOnlyUnreapedOwnedGroupLeader(t *testing.T) {
+	startFixture := func(args ...string) *os.Process {
+		t.Helper()
+		process, err := os.StartProcess("/bin/sh", append([]string{"sh", "-c"}, args...), &os.ProcAttr{
+			Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
+			Sys:   &syscall.SysProcAttr{Setpgid: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = process.Kill()
+			_, _ = process.Wait()
+		})
+		return process
+	}
+	sentinel := startFixture("exec /bin/sleep 10")
+	leader := startFixture("exit 17")
+	waitFor(t, func() bool {
+		pid, err := peekExitedChild()
+		return err == nil && pid == leader.Pid
+	})
+
+	current := child{pid: leader.Pid, ownsGroup: true}
+	signaled := false
+	target, err := waitTarget(&current, func(group int, signal syscall.Signal) error {
+		pid, err := peekExitedChild()
+		if pid != leader.Pid || err != nil || group != -leader.Pid || signal != syscall.SIGKILL {
+			t.Fatalf("signal without an owned waitable leader: pid=%d err=%v group=%d signal=%v", pid, err, group, signal)
+		}
+		signaled = true
+		return nil
+	})
+	if err != nil || target != leader.Pid || !signaled || !current.groupSignalAttempted {
+		t.Fatalf("target=%d err=%v signaled=%t state=%+v", target, err, signaled, current)
+	}
+	var status syscall.WaitStatus
+	if pid, err := syscall.Wait4(target, &status, syscall.WNOHANG, nil); err != nil || pid != leader.Pid || status.ExitStatus() != 17 {
+		t.Fatalf("did not reap owned leader: pid=%d err=%v status=%d", pid, err, status)
+	}
+	_ = leader.Release()
+	if pid, err := peekExitedChild(); err != nil || pid != 0 {
+		t.Fatalf("leader still waitable: pid=%d err=%v", pid, err)
+	}
+
+	// A numeric ID can now point at another process group. Model that
+	// reuse while an actual unrelated group is still running.
+	current = child{pid: sentinel.Pid, exited: true, ownsGroup: true}
+	target, err = waitTarget(&current, func(group int, signal syscall.Signal) error {
+		t.Fatalf("attempted stale signal %v to group %d", signal, group)
+		return nil
+	})
+	if err != nil || target != -1 {
+		t.Fatalf("ordinary next wait: target=%d err=%v", target, err)
+	}
+	if err := syscall.Kill(sentinel.Pid, 0); err != nil {
+		t.Fatalf("sentinel group changed: %v", err)
+	}
+}
+
 func TestInitFailedRelaunchIsTerminal(t *testing.T) {
 	root := shortRoot(t)
 	paths := testPaths(root)

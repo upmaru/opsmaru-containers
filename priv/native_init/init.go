@@ -22,12 +22,14 @@ type System interface {
 }
 
 type child struct {
-	pid             int
-	exited          bool
-	status          syscall.WaitStatus
-	killTime        *time.Timer
-	manuallyStopped bool
-	cancelRestart   bool
+	pid                  int
+	exited               bool
+	status               syscall.WaitStatus
+	killTime             *time.Timer
+	manuallyStopped      bool
+	cancelRestart        bool
+	ownsGroup            bool
+	groupSignalAttempted bool
 }
 
 func runInit(paths Paths, system System) int {
@@ -187,8 +189,15 @@ func cwdError(cwd string, err error) error {
 // reap collects every exited descendant; the shim is their subreaper.
 func reap(current, auxiliary *child) {
 	for {
+		target, err := waitTarget(current, syscall.Kill)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil || target == 0 {
+			return
+		}
 		var status syscall.WaitStatus
-		pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
+		pid, err := syscall.Wait4(target, &status, syscall.WNOHANG, nil)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}

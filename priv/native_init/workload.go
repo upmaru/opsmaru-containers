@@ -36,6 +36,9 @@ func (work workload) supervise(record RunRecord, signals <-chan os.Signal, histo
 			Version: record.Version, Run: record.Run, RestartCount: manager.count, StartedAt: timestamp(time.Now()),
 		}
 		if manager.count != 0 {
+			if failure := makeCwd(work.spec.Cwd); failure != nil {
+				return writeStartFailure(work.paths.Run, record, failure)
+			}
 			path, err := lookPath(work.spec.Argv[0], work.env, work.spec.Cwd)
 			if err != nil {
 				return writeStartFailure(work.paths.Run, record, startFailure(err))
@@ -111,7 +114,7 @@ func (work workload) launch(run uint32) (*workloadRun, *startError) {
 	}
 
 	current := &workloadRun{
-		child: child{pid: process.Pid}, process: process, started: started, healthStarted: healthStarted,
+		child: child{pid: process.Pid, ownsGroup: work.spec.Restart.enabled()}, process: process, started: started, healthStarted: healthStarted,
 		oomBefore: oomBefore, oomKnown: oomKnown,
 		copiers: [2]*copier{startCopier(stdoutR, streamStdout, run, work.logger), startCopier(stderrR, streamStderr, run, work.logger)},
 	}
@@ -178,7 +181,7 @@ func (work workload) finish(current *workloadRun, record *RunRecord, finished ti
 		}
 	})
 
-	if work.spec.Restart.enabled() && !current.cleanProcessGroup() {
+	if work.spec.Restart.enabled() && !current.waitForGroupExit() {
 		warn("the previous workload process group did not exit; suppressing restart")
 		current.cancelRestart = true
 	}
@@ -204,17 +207,23 @@ func (work workload) finish(current *workloadRun, record *RunRecord, finished ti
 	}
 }
 
-func (current *workloadRun) cleanProcessGroup() bool {
-	group := -current.pid
-	if err := syscall.Kill(group, syscall.SIGKILL); err != nil {
-		return errors.Is(err, syscall.ESRCH)
+func (current *workloadRun) waitForGroupExit() bool {
+	if !current.groupSignalAttempted {
+		return false
 	}
+	// After reaping the leader we cannot assume that a numeric group is
+	// still ours. Signal 0 only observes existence, and a recycled group
+	// can at worst conservatively suppress a restart.
+	group := -current.pid
 	deadline := time.Now().Add(drainTimeout)
 	for {
 		reap(&current.child, nil)
 		err := syscall.Kill(group, 0)
-		if err != nil || !time.Now().Before(deadline) {
-			return errors.Is(err, syscall.ESRCH)
+		if errors.Is(err, syscall.ESRCH) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

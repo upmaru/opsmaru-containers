@@ -97,9 +97,11 @@ durable run numbers.
 
 The shim reuses its mounts, resolver and control socket during backoff.
 Every successful child launch has its own health monitor and log run.
-The next attempt starts only after the previous workload process group
-has exited. A workload can deliberately leave its group with a new
-session, which is outside this containment guarantee.
+The next attempt recreates a missing working directory, then starts only
+after the previous workload process group has exited. Init signals that group
+only while it still owns the unreaped group leader. If it cannot prove
+ownership or confirm exit, it suppresses the next attempt. A workload that
+leaves the group with a new session is outside this containment guarantee.
 
 ```json
 {
@@ -257,8 +259,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `0465211964f782400901d2a824a529823ea440e04cae3398e4adaf64f29cdcee` |
-| linux/arm64 | `ff4fb1343593a774f6f5a1b0da1e8d7c7e53482b394e8ec9bc8cf47cd7db689b` |
+| linux/amd64 | `b7c0e4f3a769016e408e93b1f45451686906ec92ce7471236833498dc57decc0` |
+| linux/arm64 | `317982924b0b819d5a7585cf7760fe1c2d4095d24747d55f5f6fcf9e0206cd62` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 
