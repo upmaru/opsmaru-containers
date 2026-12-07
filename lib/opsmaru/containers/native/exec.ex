@@ -495,8 +495,7 @@ defmodule Opsmaru.Containers.Native.Exec do
 
   @doc "Docker exec resize: the running exec's Incus control channel."
   def resize(exec_id, record, query) do
-    with {:ok, height} <- dimension(query["h"], "h"),
-         {:ok, width} <- dimension(query["w"], "w") do
+    with {:ok, width, height} <- resize_dimensions(query) do
       case :global.whereis_name(name(exec_id)) do
         pid when is_pid(pid) -> resized(Pipe.control(pid, {:resize, width, height}), exec_id)
         :undefined -> not_running(exec_id, record)
@@ -515,6 +514,13 @@ defmodule Opsmaru.Containers.Native.Exec do
     do: {:error, 404, "NotFound: process does not exist #{id}: not found"}
 
   defp not_running(id, _), do: {:error, 409, "exec #{id} has not started"}
+
+  @doc false
+  def resize_dimensions(query) do
+    with {:ok, height} <- dimension(query["h"], "h"),
+         {:ok, width} <- dimension(query["w"], "w"),
+         do: {:ok, width, height}
+  end
 
   defp dimension(value, key) do
     case Integer.parse(value || "") do

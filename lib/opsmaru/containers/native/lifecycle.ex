@@ -8,6 +8,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   alias Opsmaru.Containers.Host
 
   alias Opsmaru.Containers.Native.{
+    Attach,
     Container,
     Endpoints,
     Events,
@@ -62,7 +63,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
              decoded,
              mapper(host, context, deadline),
              Networks.configured?(context),
-             health_version
+             health_version,
+             Target.attach_configured?(native)
            ),
          :ok <- Ports.authorize(native, prepared.ports, deadline),
          {:ok, endpoints} <- Endpoints.prepare(prepared, context, body, api_version, deadline),
@@ -72,7 +74,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, %{fingerprint: fingerprint, image: image}} <-
            Images.ensure(context, Translate.image(prepared), api_version, deadline),
          {:ok, shim} <- shim(native, image["Architecture"]),
-         {:ok, translated} <- Translate.finish(prepared, image, native.log),
+         {:ok, translated} <- Translate.finish(prepared, image, native.log, shim.sha256),
          {:ok, translated} <- HealthRequest.apply(translated, prepared.health, image, shim) do
       attributes = %{
         name: name,
@@ -290,7 +292,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
     with {:ok, previous} <- record(native, container, deadline),
          {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
-         {:ok, record} <- start_run(native, container, run(previous), deadline, bindings),
+         {:ok, record} <- start_run(native, container, previous, deadline, bindings),
          {:ok, 204} = result <- start_result(record) do
       Ports.notify_current(host, context, container, bindings, deadline)
       result
@@ -307,9 +309,13 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
   # Incus may report a failed start when the entrypoint exits at once. The
   # shim's record, when it wrote one, still says why.
-  defp start_run(native, container, previous, deadline, bindings) do
+  defp start_run(native, container, previous_record, deadline, bindings) do
+    previous = run(previous_record)
+
     outcome =
-      native.backend.update_state(native.client, container.instance, "start", false, deadline)
+      Attach.start(native, container, previous_record, deadline, fn ->
+        native.backend.update_state(native.client, container.instance, "start", false, deadline)
+      end)
 
     case start_outcome(outcome, container, bindings) do
       :ok ->
@@ -321,6 +327,9 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
           :timeout -> change_result(outcome, container, "start")
         end
 
+      {:refused, error} ->
+        error
+
       error ->
         case new_run(native, container, previous, deadline) do
           {:ok, %RunRecord{} = record} -> {:ok, record}
@@ -328,6 +337,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
         end
     end
   end
+
+  defp start_outcome({:error, _, _} = error, _, _), do: {:refused, error}
 
   defp start_outcome({:error, reason} = outcome, container, bindings) do
     case Ports.allocated_error(reason, bindings) do

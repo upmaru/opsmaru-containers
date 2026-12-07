@@ -11,6 +11,7 @@ defmodule Opsmaru.Containers.Docker.Routing do
     NetworkRemove,
     Networks,
     Resolver,
+    Target,
     Volumes
   }
 
@@ -212,6 +213,15 @@ defmodule Opsmaru.Containers.Docker.Routing do
       {:error, _, _} = error ->
         error
     end
+  end
+
+  defp native(
+         %{"path" => "/containers/{name:.*}/resize", "native" => %{"reason" => reason}},
+         container
+       ) do
+    if Target.attach_supported?(container.init),
+      do: {:native, container},
+      else: {:error, 501, "native engine: #{reason}"}
   end
 
   defp native(%{"native" => %{"class" => "refused", "reason" => reason}}, _),

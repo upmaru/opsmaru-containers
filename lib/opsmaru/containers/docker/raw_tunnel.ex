@@ -50,7 +50,8 @@ defmodule Opsmaru.Containers.Docker.RawTunnel do
       )
 
     try do
-      wait(%{upload.ref => upload, download.ref => download}, deadline)
+      terminal = if Keyword.get(opts, :finish_on_download_eof), do: download.ref
+      wait(%{upload.ref => upload, download.ref => download}, terminal, deadline)
     after
       Task.shutdown(upload, :brutal_kill)
       Task.shutdown(download, :brutal_kill)
@@ -73,10 +74,13 @@ defmodule Opsmaru.Containers.Docker.RawTunnel do
         if prefix == "" do
           copy(source, destination, deadline, {recv_reason, send_reason}, {count, upload?})
         else
-          case guarded(fn -> Stream.send(destination, prefix, deadline) end) do
+          case write_prefix(destination, prefix, deadline, upload?) do
             :ok ->
               if not upload?, do: count.(byte_size(prefix), :tail)
               copy(source, destination, deadline, {recv_reason, send_reason}, {count, upload?})
+
+            :eof ->
+              :ok
 
             error ->
               failure(error, send_reason, deadline)
@@ -90,9 +94,42 @@ defmodule Opsmaru.Containers.Docker.RawTunnel do
     end)
   end
 
-  defp copy(source, destination, deadline, {recv_reason, _} = reasons, counter) do
-    case guarded(fn -> Stream.recv(source, @chunk_bytes, deadline) end) do
-      {:ok, data} when is_binary(data) and byte_size(data) in 1..@chunk_bytes ->
+  defp write_prefix(_, "", _, true), do: :ok
+
+  defp write_prefix(destination, bytes, deadline, true) do
+    with {:ok, count} <- credit(destination, byte_size(bytes), deadline),
+         <<chunk::binary-size(count), rest::binary>> = bytes,
+         :ok <- guarded(fn -> Stream.send(destination, chunk, deadline) end) do
+      write_prefix(destination, rest, deadline, true)
+    end
+  end
+
+  defp write_prefix(destination, bytes, deadline, false),
+    do: guarded(fn -> Stream.send(destination, bytes, deadline) end)
+
+  defp copy(source, destination, deadline, {_, send_reason} = reasons, {_, upload?} = counter) do
+    available =
+      if upload?, do: credit(destination, @chunk_bytes, deadline), else: {:ok, @chunk_bytes}
+
+    case available do
+      {:ok, limit} -> read(source, destination, limit, deadline, reasons, counter)
+      :eof -> :ok
+      error -> failure(error, send_reason, deadline)
+    end
+  end
+
+  defp credit(destination, limit, deadline) do
+    case guarded(fn -> Stream.write_credit(destination, limit, deadline) end) do
+      {:ok, value} when value in 1..limit//1 -> {:ok, value}
+      :eof -> :eof
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_credit}
+    end
+  end
+
+  defp read(source, destination, limit, deadline, {recv_reason, _} = reasons, counter) do
+    case guarded(fn -> Stream.recv(source, limit, deadline) end) do
+      {:ok, data} when is_binary(data) and byte_size(data) in 1..limit//1 ->
         forward(data, source, destination, deadline, reasons, counter)
 
       :eof ->
@@ -144,13 +181,14 @@ defmodule Opsmaru.Containers.Docker.RawTunnel do
       else: {:error, side}
   end
 
-  defp wait(tasks, _) when map_size(tasks) == 0, do: :ok
-
-  defp wait(tasks, deadline) do
+  defp wait(tasks, terminal, deadline) do
     receive do
       {ref, :ok} when is_map_key(tasks, ref) ->
         Process.demonitor(ref, [:flush])
-        wait(Map.delete(tasks, ref), deadline)
+
+        if ref == terminal or map_size(tasks) == 1,
+          do: :ok,
+          else: wait(Map.delete(tasks, ref), terminal, deadline)
 
       {ref, {:error, reason}} when is_map_key(tasks, ref) ->
         {:error, reason}
