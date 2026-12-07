@@ -7,7 +7,7 @@ defmodule Opsmaru.Containers.Native do
   schedule, serialized per target as it serializes engine lifecycle work.
   """
 
-  alias Opsmaru.Containers.Native.{Container, Images, Translate, Wait}
+  alias Opsmaru.Containers.Native.{Container, Images, Translate, VolumeMounts, Wait}
   alias Opsmaru.Containers.Nested.Target
 
   @doc """
@@ -30,7 +30,8 @@ defmodule Opsmaru.Containers.Native do
   @doc """
   Deletes stopped `AutoRemove` containers that no `wait` removed, for
   example after the client disconnected. A container that was never started
-  is kept for its first start.
+  is kept for its first start. Also finishes recorded anonymous volume
+  cleanup after the owning instance is confirmed absent.
 
   Options: `:timeout` in milliseconds (default 60 000). Returns
   `{:ok, deleted_container_ids}`.
@@ -42,12 +43,17 @@ defmodule Opsmaru.Containers.Native do
     with true <- Target.valid?(target) and is_integer(timeout) and timeout in 1..3_600_000,
          deadline = System.monotonic_time(:millisecond) + timeout,
          {:ok, instances} <- native.backend.list_instances(native.client, deadline) do
-      Wait.reap(native, Container.from_instances(instances), deadline)
+      volumes = VolumeMounts.reap(native, deadline)
+      containers = Wait.reap(native, Container.from_instances(instances), deadline)
+      reap_result(volumes, containers)
     else
       false -> {:error, :invalid_native_target}
       {:error, reason} -> {:error, reason}
     end
   end
+
+  defp reap_result(:ok, containers), do: containers
+  defp reap_result({:error, _, message}, _), do: {:error, message}
 
   @doc """
   Whether a decoded container create body could run natively, judged from

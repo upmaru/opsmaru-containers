@@ -279,6 +279,31 @@ defmodule Opsmaru.Containers.Native.Incus do
     end
   end
 
+  # Persist the exact cleanup owner on the volume before its instance may
+  # disappear. Carry forward the complete writable config under the ETag.
+  def change_volume_cleanup(client, pool, %Volume{} = volume, owner, deadline) do
+    with {:ok, client} <- volume_client(client, pool, deadline),
+         {:ok, observed, data, etag} <- volume_snapshot(client, pool, volume.incus_name),
+         true <- is_binary(etag) and etag != "",
+         true <- Volume.cleanup_change?(volume, observed, owner, client.connection.project),
+         {:ok, client} <- scope(client, deadline) do
+      body = %{
+        "config" => Volume.cleanup_config(data["config"], owner),
+        "description" => data["description"] || ""
+      }
+
+      client
+      |> Incus.call("UpdateStoragePoolVolume", volume_args(pool, volume.incus_name),
+        body: body,
+        etag: etag
+      )
+      |> volume_mutation(client)
+    else
+      false -> {:error, :invalid_volume_identity}
+      {:error, _} = error -> error
+    end
+  end
+
   @impl true
   def import_image(client, properties, metadata, rootfs, deadline) do
     image = %{"properties" => properties, "public" => false}
@@ -711,11 +736,15 @@ defmodule Opsmaru.Containers.Native.Incus do
   end
 
   defp read_volume(client, pool, name) do
+    with {:ok, volume, _, _} <- volume_snapshot(client, pool, name), do: {:ok, volume}
+  end
+
+  defp volume_snapshot(client, pool, name) do
     with true <- Volume.incus_name?(name),
-         {:ok, %Response{metadata: %Model{data: %{"name" => ^name} = data}}} <-
+         {:ok, %Response{metadata: %Model{data: %{"name" => ^name} = data}, etag: etag}} <-
            Incus.call(client, "GetStoragePoolVolume", volume_args(pool, name)),
          {:ok, volume} <- Volume.observe(data, client.connection.project) do
-      {:ok, volume}
+      {:ok, volume, data, etag}
     else
       {:error, %Error{kind: :native, http_status: 404}} -> {:error, :not_found}
       :foreign -> {:error, :unowned_volume}

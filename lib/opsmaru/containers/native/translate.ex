@@ -26,6 +26,7 @@ defmodule Opsmaru.Containers.Native.Translate do
   alias Opsmaru.Containers.Native.{
     EndpointRequest,
     HealthRequest,
+    MountRequest,
     PortRequest,
     Ports,
     Signal,
@@ -72,21 +73,26 @@ defmodule Opsmaru.Containers.Native.Translate do
         map_source,
         allow_managed? \\ false,
         health_version \\ nil,
-        allow_attach? \\ false
+        options \\ []
       ) do
     with {:ok, normalised} <- normalise_or_400(body),
          managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
          port_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
-         attach_fields = if(allow_attach?, do: @attach_fields, else: []),
+         {:ok, translated, mount_plan} <-
+           mount_plan(normalised, Keyword.get(options, :mounts, false)),
+         attach_fields = if(Keyword.get(options, :attach, false), do: @attach_fields, else: []),
          :ok <-
            refused(
-             refusals(normalised, managed?, port_fields, health_version != nil, attach_fields)
+             refusals(translated, managed?, port_fields, health_version != nil, attach_fields)
            ),
          {:ok, health} <- HealthRequest.prepare(normalised.top, health_version),
          {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, allow_managed?),
          :ok <- image_given(normalised.top["Image"]),
-         {:ok, devices, mounts} <- binds(normalised.host, map_source) do
-      host = mapped_host(normalised.host, Enum.map(mounts, & &1["Source"]))
+         {:ok, devices, mounts} <- binds(translated.host, map_source) do
+      mapped = mapped_host(translated.host, Enum.map(mounts, & &1["Source"]))
+
+      host =
+        if mount_plan, do: MountRequest.restore_host(normalised.host, mapped), else: mapped
 
       {:ok,
        Map.merge(normalised, %{
@@ -95,8 +101,19 @@ defmodule Opsmaru.Containers.Native.Translate do
          mounts: mounts,
          managed?: managed?,
          ports: ports,
-         health: health
+         health: health,
+         mount_plan: mount_plan
        })}
+    end
+  end
+
+  defp mount_plan(normalised, false), do: {:ok, normalised, nil}
+
+  defp mount_plan(normalised, true) do
+    with {:ok, plan} <- MountRequest.prepare(normalised.top, normalised.host) do
+      host = Map.drop(plan.bind_host, ["ShmSize", "Tmpfs"])
+      top = Map.delete(normalised.top, "Volumes")
+      {:ok, %{normalised | host: host, top: top}, plan}
     end
   end
 
@@ -145,7 +162,8 @@ defmodule Opsmaru.Containers.Native.Translate do
     with {:ok, attach} <- attach_spec(top, shim_digest),
          {:ok, process} <- process(top, host, image_config),
          {:ok, ports} <-
-           PortRequest.plan(prepared.ports, top["ExposedPorts"], image_config["ExposedPorts"]) do
+           PortRequest.plan(prepared.ports, top["ExposedPorts"], image_config["ExposedPorts"]),
+         {:ok, mount_plan} <- completed_mounts(prepared, image) do
       {:ok,
        %{
          spec: process.spec |> Map.put("log", log(host["LogConfig"], log)) |> Map.merge(attach),
@@ -155,9 +173,25 @@ defmodule Opsmaru.Containers.Native.Translate do
            network(top, host) |> Map.merge(prepared.binds) |> Map.merge(Ports.devices(ports)),
          labels: process.labels,
          autoremove: host["AutoRemove"] == true,
-         docker: docker(top, host, process, prepared.mounts, image_config, prepared.ports)
+         docker:
+           top
+           |> docker(host, process, prepared.mounts, image_config, prepared.ports)
+           |> mounted_docker(host, mount_plan),
+         mount_plan: mount_plan
        }}
     end
+  end
+
+  defp completed_mounts(%{mount_plan: nil}, _), do: {:ok, nil}
+
+  defp completed_mounts(%{mount_plan: plan, mounts: binds}, image),
+    do: MountRequest.complete(plan, image, binds)
+
+  defp mounted_docker(docker, _, nil), do: docker
+
+  defp mounted_docker(docker, host, _) do
+    tmpfs = Map.take(host, ["Tmpfs", "ShmSize"])
+    Map.update!(docker, "HostConfig", &Map.merge(&1, tmpfs))
   end
 
   @doc "The image reference of a prepared body."
@@ -724,7 +758,7 @@ defmodule Opsmaru.Containers.Native.Translate do
       "Env" => process.env,
       "Cmd" => process.cmd,
       "Image" => top["Image"],
-      "Volumes" => config["Volumes"],
+      "Volumes" => combined_volumes(config["Volumes"], top["Volumes"]),
       "WorkingDir" => inherited(top, config, "WorkingDir") || "",
       "Entrypoint" => if(process.entrypoint == [], do: nil, else: process.entrypoint),
       "OnBuild" => nil,
@@ -740,6 +774,10 @@ defmodule Opsmaru.Containers.Native.Translate do
   end
 
   defp docker_exposed_ports(top, config, _), do: top["ExposedPorts"] || config["ExposedPorts"]
+
+  defp combined_volumes(image, nil), do: image
+  defp combined_volumes(image, %{} = declared), do: Map.merge(image || %{}, declared)
+  defp combined_volumes(image, _), do: image
 
   @host_defaults %{
     "Memory" => 0,
