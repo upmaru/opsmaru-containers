@@ -6,20 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"strings"
 )
 
 const (
-	formatV1       = 1
-	formatV2       = 2
-	specLimit      = 1 << 20
-	minLogSize     = 4096
-	defaultLogSize = 20 << 20
-	defaultLogKeep = 5
+	formatV1        = 1
+	formatV2        = 2
+	specLimit       = 1 << 20
+	minLogSize      = 4096
+	defaultLogSize  = 20 << 20
+	defaultLogKeep  = 5
+	maxDNSUpstreams = 3
 )
 
-// Spec is the common configuration in both supported versions of /.opsmaru/spec.json.
+var dnsListen = netip.MustParseAddrPort("127.0.0.11:53")
+
+// Spec is the validated configuration from /.opsmaru/spec.json.
 type Spec struct {
 	Version    int      `json:"version"`
 	Argv       []string `json:"argv"`
@@ -30,6 +34,12 @@ type Spec struct {
 	Hostname   string   `json:"hostname"`
 	StopSignal string   `json:"stop_signal"`
 	Log        LogSpec  `json:"log"`
+	DNS        *DNSSpec `json:"-"`
+}
+
+// DNSSpec contains the V2 resolver's ordered upstream endpoints.
+type DNSSpec struct {
+	Upstreams []netip.AddrPort
 }
 
 // LogSpec selects the log driver and its rotation.
@@ -48,11 +58,51 @@ func loadSpec(path string) (Spec, error) {
 }
 
 func parseSpec(data []byte) (Spec, error) {
-	var spec Spec
-	if err := decodeStrict(data, &spec); err != nil {
-		return spec, fmt.Errorf("parse spec: %w", err)
+	var wire struct {
+		Spec
+		DNS json.RawMessage `json:"dns"`
 	}
-	return spec, spec.validate()
+	if err := decodeStrict(data, &wire); err != nil {
+		return wire.Spec, fmt.Errorf("parse spec: %w", err)
+	}
+	spec := wire.Spec
+	if err := spec.validate(); err != nil {
+		return spec, err
+	}
+	if wire.DNS == nil {
+		return spec, nil
+	}
+	if spec.Version != formatV2 {
+		return spec, errors.New("spec dns requires version 2")
+	}
+	var err error
+	spec.DNS, err = parseDNSSpec(wire.DNS)
+	if err != nil {
+		return spec, fmt.Errorf("spec dns: %w", err)
+	}
+	return spec, nil
+}
+
+func parseDNSSpec(data []byte) (*DNSSpec, error) {
+	var wire struct {
+		Upstreams []netip.Addr `json:"upstreams"`
+	}
+	if err := decodeStrict(data, &wire); err != nil {
+		return nil, err
+	}
+	if wire.Upstreams == nil || len(wire.Upstreams) > maxDNSUpstreams {
+		return nil, fmt.Errorf("upstreams must be an array of no more than %d IP addresses", maxDNSUpstreams)
+	}
+	// An explicit empty array gives an internal-only network local DNS.
+	spec := &DNSSpec{Upstreams: make([]netip.AddrPort, 0, len(wire.Upstreams))}
+	for _, address := range wire.Upstreams {
+		ip := address.Unmap()
+		if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" || ip == dnsListen.Addr() {
+			return nil, fmt.Errorf("invalid DNS upstream IP address %s", address)
+		}
+		spec.Upstreams = append(spec.Upstreams, netip.AddrPortFrom(ip, 53))
+	}
+	return spec, nil
 }
 
 func decodeStrict(data []byte, target any) error {
