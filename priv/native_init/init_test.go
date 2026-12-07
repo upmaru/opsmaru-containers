@@ -51,7 +51,9 @@ func shortRoot(t *testing.T) string {
 
 func writeSpec(t *testing.T, root string, spec map[string]any) {
 	t.Helper()
-	spec["version"] = 1
+	if _, ok := spec["version"]; !ok {
+		spec["version"] = formatV1
+	}
 	if _, ok := spec["user"]; !ok {
 		spec["user"] = fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid())
 	}
@@ -103,6 +105,30 @@ func TestInitRecordsExitAndSeparateStreams(t *testing.T) {
 	stdout, _, runs := output(t, root)
 	if stdout != "out\npartialsecond\n" || !slices.Equal(runs, []uint32{1, 2}) {
 		t.Fatalf("stdout %q runs %v", stdout, runs)
+	}
+}
+
+func TestInitRecordsSpecVersionAndContinuesRunNumber(t *testing.T) {
+	root := shortRoot(t)
+	paths := testPaths(root)
+	for index, step := range []struct {
+		version int
+		argv    []string
+		exit    int
+	}{
+		{formatV1, []string{"/bin/sh", "-c", "exit 0"}, 0},
+		{formatV2, []string{"/bin/sh", "-c", "exit 0"}, 0},
+		{formatV2, []string{"/no/such/command"}, 127},
+	} {
+		writeSpec(t, root, map[string]any{"version": step.version, "argv": step.argv})
+		if code := runInit(paths, hostSystem{}); code != step.exit {
+			t.Fatalf("step %d exit %d, want %d", index, code, step.exit)
+		}
+		record, err := readRun(paths.Run)
+		if err != nil || record.Version != step.version || record.Run != uint32(index+1) ||
+			record.ExitCode == nil || *record.ExitCode != step.exit {
+			t.Fatalf("step %d record %+v, err %v", index, record, err)
+		}
 	}
 }
 

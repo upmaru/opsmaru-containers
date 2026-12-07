@@ -38,6 +38,10 @@ func runInit(paths Paths, system System) int {
 	}
 
 	spec, specErr := loadSpec(paths.Spec)
+	recordVersion := formatV1
+	if spec.Version == formatV2 {
+		recordVersion = formatV2
+	}
 	logSpec := LogSpec{Driver: "local", MaxSize: defaultLogSize, MaxFiles: defaultLogKeep}
 	if specErr == nil {
 		logSpec = spec.Log
@@ -63,7 +67,7 @@ func runInit(paths Paths, system System) int {
 		warn("%s", failure.message)
 		_ = logger.Close()
 		finished := timestamp(time.Now())
-		record := RunRecord{Run: run, StartedAt: timestamp(started), FinishedAt: &finished,
+		record := RunRecord{Version: recordVersion, Run: run, StartedAt: timestamp(started), FinishedAt: &finished,
 			ExitCode: ptr(failure.code), Error: ptr(failure.message)}
 		if err := writeRun(paths.Run, record); err != nil {
 			warn("write run record: %v", err)
@@ -134,7 +138,7 @@ func runInit(paths Paths, system System) int {
 		startCopier(stdoutR, streamStdout, run, logger),
 		startCopier(stderrR, streamStderr, run, logger),
 	}
-	record := RunRecord{Run: run, Pid: process.Pid, StartedAt: timestamp(started)}
+	record := RunRecord{Version: recordVersion, Run: run, Pid: process.Pid, StartedAt: timestamp(started)}
 	if err := writeRun(paths.Run, record); err != nil {
 		warn("write run record: %v", err)
 	}
