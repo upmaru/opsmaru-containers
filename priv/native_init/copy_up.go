@@ -28,7 +28,12 @@ type copyState struct {
 }
 
 func populateVolume(volume, source string, spec mountSpec) error {
-	marker, err := lockVolume(volume)
+	directory, err := openCopyDirectory(volume)
+	if err != nil {
+		return err
+	}
+	defer directory.close()
+	marker, err := lockVolume(directory)
 	if err != nil {
 		return err
 	}
@@ -39,7 +44,7 @@ func populateVolume(volume, source string, spec mountSpec) error {
 		return fmt.Errorf("read copy-up marker: %w", err)
 	}
 	if state.Phase == "done" {
-		return nil
+		return directory.checkEntry(copyMarker, marker, false)
 	}
 	if state.Phase == "publishing" {
 		return errors.New("copy-up marker records interrupted publication; inspect the volume before starting it")
@@ -48,10 +53,10 @@ func populateVolume(volume, source string, spec mountSpec) error {
 		return errors.New("copy-up marker is owned by a different population; recover with the original image and target")
 	}
 	if spec.noCopy {
-		return nil
+		return directory.checkEntry(copyMarker, marker, false)
 	}
 
-	empty, err := volumeContainsOnly(volume, copyMarker, state.Stage)
+	empty, err := volumeContainsOnly(directory, copyMarker, state.Stage)
 	if err != nil {
 		return err
 	}
@@ -59,57 +64,57 @@ func populateVolume(volume, source string, spec mountSpec) error {
 		if state.Phase == "staging" {
 			return errors.New("copy-up marker records staging but the volume now contains other files")
 		}
-		return writeCopyState(volume, marker, copyState{Phase: "done"})
+		return writeCopyState(directory, marker, copyState{Phase: "done"})
 	}
-	if state.Phase == "staging" {
-		if err := removeInterruptedStage(volume, state.Stage); err != nil {
-			return err
-		}
-	} else {
+	recovering := state.Phase == "staging"
+	if !recovering {
 		var id [16]byte
 		rand.Read(id[:])
 		state = copyState{Phase: "staging", Owner: spec.owner, Stage: copyStagePrefix + hex.EncodeToString(id[:])}
-		if err := writeCopyState(volume, marker, state); err != nil {
+		if err := writeCopyState(directory, marker, state); err != nil {
 			return err
 		}
 	}
 
-	stage := filepath.Join(volume, state.Stage)
-	if err := os.Mkdir(stage, 0o700); err != nil {
+	stage, err := prepareCopyStage(directory, marker, state.Stage, recovering)
+	if err != nil {
 		return err
 	}
+	defer stage.close()
 	info, err := stageImageContents(source, stage)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(filepath.Join(stage, copyMarker)); err == nil {
+	if _, err := stage.root.Lstat(copyMarker); err == nil {
 		return errors.New("image volume contains the reserved copy-up marker name")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	empty, err = volumeContainsOnly(volume, copyMarker, state.Stage)
+	empty, err = volumeContainsOnly(directory, copyMarker, state.Stage)
 	if err != nil {
 		return err
 	}
 	if !empty {
 		return errors.New("volume contents changed during copy-up staging")
 	}
+	if err := directory.checkEntry(state.Stage, stage.file, true); err != nil {
+		return err
+	}
 
 	// After the durable publishing transition no retry may copy over any
 	// subset that reached the volume root, even if the requesting owner agrees.
 	state.Phase = "publishing"
-	if err := writeCopyState(volume, marker, state); err != nil {
+	if err := writeCopyState(directory, marker, state); err != nil {
 		return err
 	}
-	if err := publishImageContents(volume, source, stage, info); err != nil {
+	if err := publishImageContents(directory, marker, source, state.Stage, stage, info); err != nil {
 		return fmt.Errorf("publish volume contents: %w", err)
 	}
-	return writeCopyState(volume, marker, copyState{Phase: "done"})
+	return writeCopyState(directory, marker, copyState{Phase: "done"})
 }
 
-func lockVolume(volume string) (*os.File, error) {
-	name := filepath.Join(volume, copyMarker)
-	marker, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+func lockVolume(volume *copyDirectory) (*os.File, error) {
+	marker, err := volume.root.OpenFile(copyMarker, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open copy-up marker: %w", err)
 	}
@@ -121,7 +126,7 @@ func lockVolume(volume string) (*os.File, error) {
 		err = takeCopyLock(marker)
 	}
 	if err == nil {
-		err = checkCopyMarker(volume, marker)
+		err = volume.checkEntry(copyMarker, marker, false)
 	}
 	if err != nil {
 		marker.Close()
@@ -145,21 +150,6 @@ func takeCopyLock(marker *os.File) error {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-}
-
-func checkCopyMarker(volume string, marker *os.File) error {
-	pathInfo, err := os.Lstat(filepath.Join(volume, copyMarker))
-	if err != nil {
-		return err
-	}
-	opened, err := marker.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(pathInfo, opened) || opened.Sys().(*syscall.Stat_t).Nlink != 1 {
-		return errors.New("copy-up marker changed while locked")
-	}
-	return nil
 }
 
 func readCopyState(marker *os.File) (copyState, error) {
@@ -191,8 +181,8 @@ func validCopyStage(name string) bool {
 	return err == nil
 }
 
-func writeCopyState(volume string, marker *os.File, state copyState) error {
-	if err := checkCopyMarker(volume, marker); err != nil {
+func writeCopyState(volume *copyDirectory, marker *os.File, state copyState) error {
+	if err := volume.checkEntry(copyMarker, marker, false); err != nil {
 		return err
 	}
 	data := []byte("done\n")
@@ -214,11 +204,11 @@ func writeCopyState(volume string, marker *os.File, state copyState) error {
 	if err := marker.Sync(); err != nil {
 		return err
 	}
-	return syncDir(volume)
+	return volume.file.Sync()
 }
 
-func volumeContainsOnly(volume, marker, stage string) (bool, error) {
-	dir, err := os.Open(volume)
+func volumeContainsOnly(volume *copyDirectory, marker, stage string) (bool, error) {
+	dir, err := volume.root.Open(".")
 	if err != nil {
 		return false, err
 	}
@@ -235,25 +225,61 @@ func volumeContainsOnly(volume, marker, stage string) (bool, error) {
 	return true, nil
 }
 
-func removeInterruptedStage(volume, stage string) error {
-	name := filepath.Join(volume, stage)
-	info, err := os.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+func prepareCopyStage(volume *copyDirectory, marker *os.File, name string, recovering bool) (*copyDirectory, error) {
+	if err := volume.checkEntry(copyMarker, marker, false); err != nil {
+		return nil, err
 	}
+	err := volume.root.Mkdir(name, 0o700)
+	if err != nil && !(recovering && errors.Is(err, os.ErrExist)) {
+		return nil, err
+	}
+	stage, err := volume.open(name)
+	if err != nil {
+		return nil, err
+	}
+	validate := func() error {
+		if err := volume.checkEntry(copyMarker, marker, false); err != nil {
+			return err
+		}
+		return volume.checkEntry(name, stage.file, true)
+	}
+	if err := prepareStageEntries(stage, recovering, validate); err != nil {
+		stage.close()
+		return nil, err
+	}
+	return stage, nil
+}
+
+func prepareStageEntries(stage *copyDirectory, recovering bool, validate func() error) error {
+	info, err := stage.file.Stat()
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() {
-		return errors.New("copy-up staging path is not a directory")
+	if info.Mode().Perm() != 0o700 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return errors.New("copy-up staging directory is not private to the shim")
 	}
-	return os.RemoveAll(name)
+	children, err := stage.entries()
+	if err != nil {
+		return err
+	}
+	if !recovering && len(children) != 0 {
+		return errors.New("new copy-up staging directory is not empty")
+	}
+	for _, child := range children {
+		if err := validate(); err != nil {
+			return err
+		}
+		if err := stage.root.RemoveAll(child.Name()); err != nil {
+			return err
+		}
+	}
+	return validate()
 }
 
-func stageImageContents(source, stage string) (os.FileInfo, error) {
+func stageImageContents(source string, stage *copyDirectory) (os.FileInfo, error) {
 	info, err := os.Lstat(source)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, syncDir(stage)
+		return nil, stage.file.Sync()
 	}
 	if err != nil {
 		return nil, err
@@ -261,141 +287,196 @@ func stageImageContents(source, stage string) (os.FileInfo, error) {
 	if !info.IsDir() {
 		return nil, errors.New("image volume target is not a directory")
 	}
-	if err := copyImageChildren(source, stage, make(map[fileIdentity]string)); err != nil {
+	tree := imageCopy{links: make(map[fileIdentity]*os.File)}
+	defer tree.close()
+	if err := tree.children(source, stage); err != nil {
 		return nil, err
 	}
-	return info, syncDir(stage)
+	return info, stage.file.Sync()
 }
 
-func publishImageContents(volume, source, stage string, info os.FileInfo) error {
-	children, err := os.ReadDir(stage)
+func publishImageContents(volume *copyDirectory, marker *os.File, source, name string, stage *copyDirectory, info os.FileInfo) error {
+	children, err := stage.entries()
 	if err != nil {
 		return err
 	}
+	validate := func() error {
+		if err := volume.checkEntry(copyMarker, marker, false); err != nil {
+			return err
+		}
+		return volume.checkEntry(name, stage.file, true)
+	}
 	for _, child := range children {
-		if err := renameIntoVolume(filepath.Join(stage, child.Name()), filepath.Join(volume, child.Name())); err != nil {
+		if err := validate(); err != nil {
+			return err
+		}
+		if err := renameIntoVolume(stage, volume, child.Name()); err != nil {
 			return err
 		}
 	}
-	if err := os.Remove(stage); err != nil {
+	if err := stage.file.Sync(); err != nil {
+		return err
+	}
+	if err := validate(); err != nil {
+		return err
+	}
+	if err := volume.root.Remove(name); err != nil {
+		return err
+	}
+	if err := volume.checkEntry(copyMarker, marker, false); err != nil {
 		return err
 	}
 	if info != nil {
-		if err := copyImageMetadata(source, volume, info); err != nil {
+		if err := copyImageMetadata(source, volume.file, info); err != nil {
 			return err
 		}
 	}
-	return syncDir(volume)
+	return volume.file.Sync()
 }
 
 type fileIdentity struct{ device, inode uint64 }
 
-func copyImageChildren(source, dest string, links map[fileIdentity]string) error {
+type imageCopy struct {
+	links map[fileIdentity]*os.File
+}
+
+func (tree imageCopy) close() {
+	for _, file := range tree.links {
+		file.Close()
+	}
+}
+
+func (tree imageCopy) children(source string, dest *copyDirectory) error {
 	children, err := os.ReadDir(source)
 	if err != nil {
 		return err
 	}
 	for _, child := range children {
-		if err := copyImageEntry(filepath.Join(source, child.Name()), filepath.Join(dest, child.Name()), links); err != nil {
-			return fmt.Errorf("copy image entry %q: %w", child.Name(), err)
+		name := child.Name()
+		if err := tree.entry(filepath.Join(source, name), dest, name); err != nil {
+			return fmt.Errorf("copy image entry %q: %w", name, err)
 		}
 	}
 	return nil
 }
 
-func copyImageEntry(source, dest string, links map[fileIdentity]string) error {
+func (tree imageCopy) entry(source string, dest *copyDirectory, name string) error {
 	info, err := os.Lstat(source)
 	if err != nil {
 		return err
 	}
 	switch {
 	case info.IsDir():
-		if err := os.Mkdir(dest, 0o700); err != nil {
+		if err := dest.root.Mkdir(name, 0o700); err != nil {
 			return err
 		}
-		if err := copyImageChildren(source, dest, links); err != nil {
+		child, err := dest.open(name)
+		if err != nil {
 			return err
 		}
+		defer child.close()
+		if err := prepareStageEntries(child, false, func() error {
+			return dest.checkEntry(name, child.file, true)
+		}); err != nil {
+			return err
+		}
+		if err := tree.children(source, child); err != nil {
+			return err
+		}
+		if err := dest.checkEntry(name, child.file, true); err != nil {
+			return err
+		}
+		if err := copyImageMetadata(source, child.file, info); err != nil {
+			return err
+		}
+		return child.file.Sync()
 	case info.Mode()&os.ModeSymlink != 0:
 		link, err := os.Readlink(source)
 		if err != nil {
 			return err
 		}
-		if err := os.Symlink(link, dest); err != nil {
+		if err := dest.root.Symlink(link, name); err != nil {
 			return err
 		}
+		return copyImageSymlinkMetadata(source, dest, name, info)
 	case info.Mode().IsRegular():
 		ids := info.Sys().(*syscall.Stat_t)
 		identity := fileIdentity{uint64(ids.Dev), ids.Ino}
-		if earlier, linked := links[identity]; linked {
-			return os.Link(earlier, dest)
+		if earlier, linked := tree.links[identity]; linked {
+			return linkImageFile(earlier, dest, name)
 		}
-		if err := copyImageFile(source, dest, info); err != nil {
+		output, err := copyImageFile(source, dest, name, info)
+		if err != nil {
 			return err
 		}
 		if ids.Nlink > 1 {
-			links[identity] = dest
+			tree.links[identity] = output
+			return nil
 		}
-		return nil
+		return output.Close()
 	default:
 		return fmt.Errorf("unsupported image volume entry type %s", info.Mode().Type())
 	}
-	if err := copyImageMetadata(source, dest, info); err != nil {
-		return err
-	}
-	if info.IsDir() {
-		return syncDir(dest)
-	}
-	return nil
 }
 
-func copyImageFile(source, dest string, info os.FileInfo) error {
+func copyImageFile(source string, dest *copyDirectory, name string, info os.FileInfo) (*os.File, error) {
 	input, err := os.OpenFile(source, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer input.Close()
 	observation, err := input.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !os.SameFile(info, observation) || !observation.Mode().IsRegular() {
-		return errors.New("image volume file changed before copy")
+		return nil, errors.New("image volume file changed before copy")
 	}
-	output, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	output, err := dest.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer output.Close()
+	complete := false
+	defer func() {
+		if !complete {
+			output.Close()
+		}
+	}()
 	if _, err := io.Copy(output, input); err != nil {
-		return err
+		return nil, err
 	}
-	if err := copyImageMetadata(source, dest, info); err != nil {
-		return err
+	if err := dest.checkEntry(name, output, false); err != nil {
+		return nil, err
 	}
-	return output.Sync()
+	if err := copyImageMetadata(source, output, info); err != nil {
+		return nil, err
+	}
+	if err := output.Sync(); err != nil {
+		return nil, err
+	}
+	complete = true
+	return output, nil
 }
 
-func copyImageMetadata(source, dest string, info os.FileInfo) error {
+func copyImageMetadata(source string, dest *os.File, info os.FileInfo) error {
 	stat := info.Sys().(*syscall.Stat_t)
-	target, err := os.Lstat(dest)
+	target, err := dest.Stat()
 	if err != nil {
 		return err
 	}
 	ids := target.Sys().(*syscall.Stat_t)
 	if stat.Uid != ids.Uid || stat.Gid != ids.Gid {
-		if err := os.Lchown(dest, int(stat.Uid), int(stat.Gid)); err != nil {
+		if err := dest.Chown(int(stat.Uid), int(stat.Gid)); err != nil {
 			return err
 		}
 	}
-	if mode := info.Mode(); mode&os.ModeSymlink == 0 {
-		permissions := mode.Perm() | mode&(os.ModeSticky|os.ModeSetuid|os.ModeSetgid)
-		if err := os.Chmod(dest, permissions); err != nil {
-			return err
-		}
-	}
-	if err := copyImageXattrs(source, dest); err != nil {
+	mode := info.Mode()
+	permissions := mode.Perm() | mode&(os.ModeSticky|os.ModeSetuid|os.ModeSetgid)
+	if err := dest.Chmod(permissions); err != nil {
 		return err
 	}
-	return restoreImageTimes(dest, stat, info)
+	if err := copyImageXattrs(source, dest, ""); err != nil {
+		return err
+	}
+	return restoreImageTimes(dest, "", stat, info)
 }

@@ -18,7 +18,7 @@ func TestVolumeCopyUpPreservesContentAndMetadata(t *testing.T) {
 	image, volume := t.TempDir(), t.TempDir()
 	src := filepath.Join(image, "dir", "payload")
 	mustWrite(t, src, "first image")
-	sourceTime := time.Unix(1_650_000_000, 2345)
+	sourceTime := time.Unix(1_650_000_000, 234000)
 	for _, name := range []string{image, filepath.Dir(src), src} {
 		if err := os.Chmod(name, 0o750); err != nil {
 			t.Fatal(err)
@@ -95,6 +95,9 @@ func TestVolumeCopyUpRecoveryKeepsOwnerAndFailsClosedAfterPublication(t *testing
 	state := copyState{Phase: "staging", Owner: copyOwner("a"), Stage: copyStagePrefix + strings.Repeat("1", 32)}
 	writeFixtureCopyState(t, private, state)
 	mustWrite(t, filepath.Join(private, state.Stage, "old"), "incomplete staging")
+	if err := os.Chmod(filepath.Join(private, state.Stage), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := populateVolume(private, image, mountSpec{owner: copyOwner("b")}); err == nil || !strings.Contains(err.Error(), "original image") {
 		t.Fatalf("another image adopted staged data: %v", err)
 	}
@@ -135,7 +138,12 @@ func TestConcurrentVolumeCopiesWaitAndKeepOneImage(t *testing.T) {
 	mustWrite(t, filepath.Join(first, "first-only"), "first")
 	mustWrite(t, filepath.Join(second, "shared"), "second")
 	mustWrite(t, filepath.Join(second, "second-only"), "second")
-	marker, err := lockVolume(volume)
+	directory, err := openCopyDirectory(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.close()
+	marker, err := lockVolume(directory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,14 +189,90 @@ func TestConcurrentVolumeCopiesWaitAndKeepOneImage(t *testing.T) {
 
 func TestVolumePublicationNeverReplacesDestination(t *testing.T) {
 	root := t.TempDir()
-	source, dest := filepath.Join(root, "staged"), filepath.Join(root, "external")
-	mustWrite(t, source, "staged image")
-	mustWrite(t, dest, "external")
-	if err := renameIntoVolume(source, dest); !errors.Is(err, os.ErrExist) {
+	stagePath := filepath.Join(root, "stage")
+	mustWrite(t, filepath.Join(stagePath, "file"), "staged image")
+	mustWrite(t, filepath.Join(root, "file"), "external")
+	volume, err := openCopyDirectory(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer volume.close()
+	stage, err := volume.open("stage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.close()
+	if err := renameIntoVolume(stage, volume, "file"); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("unexpected publication result: %v", err)
 	}
-	assertVolumeFile(t, root, "staged", "staged image")
-	assertVolumeFile(t, root, "external", "external")
+	assertVolumeFile(t, stagePath, "file", "staged image")
+	assertVolumeFile(t, root, "file", "external")
+}
+
+func TestVolumeCopyUpRefusesSymlinkAtStagingName(t *testing.T) {
+	image, volume, other := t.TempDir(), t.TempDir(), t.TempDir()
+	mustWrite(t, filepath.Join(image, "seed"), "image")
+	mustWrite(t, filepath.Join(other, "sentinel"), "original")
+	state := copyState{Phase: "staging", Owner: copyOwner("a"), Stage: copyStagePrefix + strings.Repeat("2", 32)}
+	writeFixtureCopyState(t, volume, state)
+	if err := os.Symlink(other, filepath.Join(volume, state.Stage)); err != nil {
+		t.Fatal(err)
+	}
+	if err := populateVolume(volume, image, mountSpec{owner: state.Owner}); err == nil ||
+		!strings.Contains(err.Error(), "without symlinks") {
+		t.Fatalf("staging symlink was accepted: %v", err)
+	}
+	assertVolumeFile(t, other, "sentinel", "original")
+	if entries, err := os.ReadDir(other); err != nil || len(entries) != 1 {
+		t.Fatalf("directory outside the stage was changed: %v, %v", entries, err)
+	}
+}
+
+func TestCopyDirectoryChecksHeldStageAndMarkerIdentity(t *testing.T) {
+	path := t.TempDir()
+	root, err := openCopyDirectory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.close()
+	marker, err := lockVolume(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer marker.Close()
+	stage, err := prepareCopyStage(root, marker, "stage", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.close()
+	if err := root.root.Rename("stage", "retained"); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.root.Mkdir("stage", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.checkEntry("stage", stage.file, true); err == nil || !strings.Contains(err.Error(), "identity") {
+		t.Fatalf("stage replacement was accepted: %v", err)
+	}
+	// Only the held directory can receive a handle-relative fixture write.
+	if err := stage.root.WriteFile("anchored", []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertVolumeFile(t, path, "retained/anchored", "original")
+	if _, err := root.root.Stat("stage/anchored"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replacement directory received a write: %v", err)
+	}
+	if err := root.root.Rename(copyMarker, "retained-marker"); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.root.WriteFile(copyMarker, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCopyState(root, marker, copyState{Phase: "done"}); err == nil || !strings.Contains(err.Error(), "identity") {
+		t.Fatalf("marker replacement was accepted: %v", err)
+	}
+	assertVolumeFile(t, path, copyMarker, "replacement")
+	assertVolumeFile(t, path, "retained-marker", "")
 }
 
 func writeFixtureCopyState(t *testing.T, volume string, state copyState) {

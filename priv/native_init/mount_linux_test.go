@@ -28,7 +28,12 @@ func TestLinuxVolumeCopiesXattrsAndLinkTimestamps(t *testing.T) {
 		t.Fatal(err)
 	}
 	stamp := syscall.NsecToTimespec(time.Unix(1_650_000_000, 123456).UnixNano())
-	if err := restoreImageTimes(link, &syscall.Stat_t{Atim: stamp, Mtim: stamp}, nil); err != nil {
+	dir, err := openCopyDirectory(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.close()
+	if err := restoreImageTimes(dir.file, "link", &syscall.Stat_t{Atim: stamp, Mtim: stamp}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := populateVolume(volume, image, mountSpec{owner: copyOwner("a")}); err != nil {

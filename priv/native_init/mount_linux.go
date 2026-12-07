@@ -17,6 +17,7 @@ import (
 const (
 	atCurrentDirectory = -100
 	atNoFollow         = 0x100
+	atFollow           = 0x400
 	renameNoReplace    = 1
 	maxXattrSize       = 64 << 10
 )
@@ -85,7 +86,7 @@ func (hostMounts) unmount(target string) error {
 	return syscall.Unmount(target, syscall.MNT_DETACH)
 }
 
-func renameIntoVolume(source, dest string) error {
+func renameIntoVolume(source, dest *copyDirectory, name string) error {
 	// The standard syscall package does not publish SYS_RENAMEAT2 on amd64.
 	var number uintptr
 	switch runtime.GOARCH {
@@ -96,46 +97,113 @@ func renameIntoVolume(source, dest string) error {
 	default:
 		return errors.New("volume publication supports Linux amd64 and arm64")
 	}
-	oldPath, err := syscall.BytePtrFromString(source)
+	path, err := syscall.BytePtrFromString(name)
 	if err != nil {
 		return err
 	}
-	newPath, err := syscall.BytePtrFromString(dest)
-	if err != nil {
-		return err
-	}
-	dir := atCurrentDirectory
-	_, _, errno := syscall.Syscall6(number, uintptr(dir), uintptr(unsafe.Pointer(oldPath)),
-		uintptr(dir), uintptr(unsafe.Pointer(newPath)), renameNoReplace, 0)
+	_, _, errno := syscall.Syscall6(number, source.file.Fd(), uintptr(unsafe.Pointer(path)),
+		dest.file.Fd(), uintptr(unsafe.Pointer(path)), renameNoReplace, 0)
+	runtime.KeepAlive(source)
+	runtime.KeepAlive(dest)
 	if errno != 0 {
-		return &os.LinkError{Op: "publish without replacement", Old: source, New: dest, Err: errno}
+		return &os.PathError{Op: "publish without replacement", Path: name, Err: errno}
 	}
 	return nil
 }
 
-func restoreImageTimes(path string, stat *syscall.Stat_t, _ os.FileInfo) error {
-	name, err := syscall.BytePtrFromString(path)
+func linkImageFile(source *os.File, dest *copyDirectory, name string) error {
+	oldPath, err := syscall.BytePtrFromString(fmt.Sprintf("/proc/self/fd/%d", source.Fd()))
+	if err != nil {
+		return err
+	}
+	newPath, err := syscall.BytePtrFromString(name)
 	if err != nil {
 		return err
 	}
 	dir := atCurrentDirectory
+	// Follow the kernel descriptor link, not an entry in the shared stage.
+	_, _, errno := syscall.Syscall6(syscall.SYS_LINKAT, uintptr(dir), uintptr(unsafe.Pointer(oldPath)),
+		dest.file.Fd(), uintptr(unsafe.Pointer(newPath)), atFollow, 0)
+	runtime.KeepAlive(source)
+	runtime.KeepAlive(dest)
+	if errno != 0 {
+		return &os.PathError{Op: "copy hard link", Path: name, Err: errno}
+	}
+	return nil
+}
+
+func restoreImageTimes(file *os.File, name string, stat *syscall.Stat_t, _ os.FileInfo) error {
+	var relative *byte
+	var flags uintptr
+	if name != "" {
+		var err error
+		relative, err = syscall.BytePtrFromString(name)
+		if err != nil {
+			return err
+		}
+		flags = atNoFollow
+	}
 	times := [2]syscall.Timespec{stat.Atim, stat.Mtim}
-	_, _, errno := syscall.Syscall6(syscall.SYS_UTIMENSAT, uintptr(dir), uintptr(unsafe.Pointer(name)),
-		uintptr(unsafe.Pointer(&times[0])), atNoFollow, 0, 0)
+	// A null pathname makes the kernel operate on the held file descriptor.
+	_, _, errno := syscall.Syscall6(syscall.SYS_UTIMENSAT, file.Fd(), uintptr(unsafe.Pointer(relative)),
+		uintptr(unsafe.Pointer(&times[0])), flags, 0, 0)
+	runtime.KeepAlive(file)
 	if errno != 0 {
-		return &os.PathError{Op: "restore timestamps", Path: path, Err: errno}
+		return &os.PathError{Op: "restore timestamps", Path: name, Err: errno}
 	}
 	return nil
 }
 
-func copyImageXattrs(source, dest string) error {
+func copyImageSymlinkMetadata(source string, parent *copyDirectory, name string, sourceInfo os.FileInfo) error {
+	before, err := parent.root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if before.Mode()&os.ModeSymlink == 0 {
+		return errors.New("copy-up symlink changed type")
+	}
+	owner, dest := sourceInfo.Sys().(*syscall.Stat_t), before.Sys().(*syscall.Stat_t)
+	if owner.Uid != dest.Uid || owner.Gid != dest.Gid {
+		relative, err := syscall.BytePtrFromString(name)
+		if err != nil {
+			return err
+		}
+		_, _, errno := syscall.Syscall6(syscall.SYS_FCHOWNAT, parent.file.Fd(), uintptr(unsafe.Pointer(relative)),
+			uintptr(owner.Uid), uintptr(owner.Gid), atNoFollow, 0)
+		runtime.KeepAlive(parent)
+		if errno != 0 {
+			return errno
+		}
+	}
+	if err := copyImageXattrs(source, parent.file, name); err != nil {
+		return err
+	}
+	if err := restoreImageTimes(parent.file, name, owner, sourceInfo); err != nil {
+		return err
+	}
+	after, err := parent.root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before, after) {
+		return errors.New("copy-up symlink changed identity")
+	}
+	return nil
+}
+
+func copyImageXattrs(source string, dest *os.File, link string) error {
 	src, err := syscall.BytePtrFromString(source)
 	if err != nil {
 		return err
 	}
-	dst, err := syscall.BytePtrFromString(dest)
-	if err != nil {
-		return err
+	var dst *byte
+	if link != "" {
+		// LSETXATTR does not follow the leaf. The prefix refers to the open
+		// parent, so renaming the stage cannot redirect these attributes.
+		dst, err = syscall.BytePtrFromString(fmt.Sprintf("/proc/self/fd/%d/%s", dest.Fd(), link))
+		if err != nil {
+			return err
+		}
 	}
 	size, _, errno := syscall.Syscall(syscall.SYS_LLISTXATTR, uintptr(unsafe.Pointer(src)), 0, 0)
 	if errno == syscall.ENOTSUP {
@@ -164,14 +232,14 @@ func copyImageXattrs(source, dest string) error {
 		if err != nil {
 			return err
 		}
-		if err := copyOneXattr(src, dst, key); err != nil {
+		if err := copyOneXattr(src, dest, dst, key); err != nil {
 			return fmt.Errorf("copy xattr %q: %w", name, err)
 		}
 	}
 	return nil
 }
 
-func copyOneXattr(src, dst, name *byte) error {
+func copyOneXattr(src *byte, dest *os.File, link, name *byte) error {
 	size, _, errno := syscall.Syscall6(syscall.SYS_LGETXATTR, uintptr(unsafe.Pointer(src)),
 		uintptr(unsafe.Pointer(name)), 0, 0, 0, 0)
 	if errno != 0 {
@@ -188,8 +256,14 @@ func copyOneXattr(src, dst, name *byte) error {
 	if errno != 0 {
 		return errno
 	}
-	_, _, errno = syscall.Syscall6(syscall.SYS_LSETXATTR, uintptr(unsafe.Pointer(dst)),
-		uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&value[0])), n, 0, 0)
+	if link != nil {
+		_, _, errno = syscall.Syscall6(syscall.SYS_LSETXATTR, uintptr(unsafe.Pointer(link)),
+			uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&value[0])), n, 0, 0)
+	} else {
+		_, _, errno = syscall.Syscall6(syscall.SYS_FSETXATTR, dest.Fd(),
+			uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&value[0])), n, 0, 0)
+	}
+	runtime.KeepAlive(dest)
 	if errno != 0 {
 		return errno
 	}

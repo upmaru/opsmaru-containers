@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -19,20 +20,40 @@ func (hostMounts) unmount(string) error              { return errMountPlatform }
 
 // Non-Linux builds are used only by local fixtures. Linux publication uses
 // the kernel's atomic no-replace rename for concurrent writers.
-func renameIntoVolume(source, dest string) error {
-	if _, err := os.Lstat(dest); err == nil {
+func renameIntoVolume(source, dest *copyDirectory, name string) error {
+	if _, err := dest.root.Lstat(name); err == nil {
 		return os.ErrExist
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return os.Rename(source, dest)
+	return os.Rename(filepath.Join(source.root.Name(), name), filepath.Join(dest.root.Name(), name))
 }
 
-func restoreImageTimes(path string, _ *syscall.Stat_t, info os.FileInfo) error {
-	if info.Mode()&os.ModeSymlink != 0 {
+func linkImageFile(source *os.File, dest *copyDirectory, name string) error {
+	return os.Link(source.Name(), filepath.Join(dest.root.Name(), name))
+}
+
+func restoreImageTimes(file *os.File, name string, _ *syscall.Stat_t, info os.FileInfo) error {
+	if name != "" {
 		return nil
 	}
-	return os.Chtimes(path, info.ModTime(), info.ModTime())
+	stamp := syscall.NsecToTimeval(info.ModTime().UnixNano())
+	return syscall.Futimes(int(file.Fd()), []syscall.Timeval{stamp, stamp})
 }
 
-func copyImageXattrs(string, string) error { return nil }
+func copyImageSymlinkMetadata(_ string, parent *copyDirectory, name string, info os.FileInfo) error {
+	target, err := parent.root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if target.Mode()&os.ModeSymlink == 0 {
+		return errors.New("copy-up symlink changed type")
+	}
+	src, dst := info.Sys().(*syscall.Stat_t), target.Sys().(*syscall.Stat_t)
+	if src.Uid == dst.Uid && src.Gid == dst.Gid {
+		return nil
+	}
+	return parent.root.Lchown(name, int(src.Uid), int(src.Gid))
+}
+
+func copyImageXattrs(string, *os.File, string) error { return nil }

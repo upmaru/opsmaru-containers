@@ -65,6 +65,8 @@ Init copies an unclaimed empty volume under a `.opsmaru-populated` flock.
 Private staging preserves regular files, directories, symlinks, hard
 links and their metadata. An already populated volume keeps its existing
 files. The same image and target can retry interrupted private staging.
+The shim holds directory handles throughout copy-up and checks the
+staging directory and locked marker identities before advancing state.
 Interrupted publication or an invalid marker prevents attachment and
 leaves the volume for inspection. `no_copy` skips copy-up without
 claiming the volume or bypassing an incomplete marker. Setup errors
@@ -222,8 +224,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `ee49f5f099ed2d3ad16fad39339b9310523847c2ff612279fd5816e6db87ef21` |
-| linux/arm64 | `5a9c3c9e2de7ca8b0da13752f5bbc52aa05a6cc8fdd365dccfa3bd6474f5e0e4` |
+| linux/amd64 | `94c753e53b67a404de3766a3eca873a857f1fe3dca68234a7a24a29dafd28d6c` |
+| linux/arm64 | `b3caf2d0dd681286325c860ff45f2ff3153c528465c139e05a5233ae67076cd0` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 
