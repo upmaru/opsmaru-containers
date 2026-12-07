@@ -779,8 +779,10 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   defp inspect_health(_, _, _, :unavailable),
     do: {:error, 503, "native engine: Incus health records are not available"}
 
-  defp inspect_health(container, state, record, health),
-    do: {:ok, 200, inspect_body(container, state, record, health)}
+  defp inspect_health(container, state, record, health) do
+    health = HealthRecord.project(container, record, health)
+    {:ok, 200, inspect_body(container, state, record, health)}
+  end
 
   defp inspect_body(container, state, record, health) do
     config = container.config
