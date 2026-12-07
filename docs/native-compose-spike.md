@@ -132,6 +132,38 @@ The VM stopped normally and both scoped jobs were unloaded. This fixture
 copies a single regular file. Recursive metadata, symlinks, extended
 attributes and interrupted copy-up remain in production task 4.2.
 
+## Ordinary bridge isolation on published exOS LTS
+
+The 2026-12-07 IPv4 run used a fresh Apple Silicon VM booting
+`exos-26.05-lts-2` (Incus 7.0.2). Two disposable managed bridges in the
+VM's default registry served restricted projects `macus-docker-spike`
+and `native-accept`. An automatically selected subnet and an explicitly
+requested subnet, static addressing before start and while stopped,
+duplicate-address refusal, and attachment allowlist enforcement passed.
+
+| Policy under test | Local TCP and managed DNS | Fresh routed TCP between the two test bridges |
+| --- | --- | --- |
+| Ordinary NAT and routing, no ACL | Passed | Succeeded in both directions with original source addresses |
+| Ordinary NAT and routing, own-subnet ingress allow, default ingress reject and default egress allow on both owned bridges | Passed | Refused in both directions |
+| One internal bridge with its own-subnet ingress and egress allowed, reject defaults, and NAT disabled | Passed | Refused in both directions |
+
+Managed IPv4 source filtering preserved communication from the assigned
+address and refused the controlled unassigned-address case. The first external sink timed out in the ordinary baseline. A follow-up on
+another disposable exOS LTS VM used a fixed public IPv4 Docker Registry
+endpoint with verified TLS and an anonymous response. Both ordinary
+fixtures obtained HTTP 401 with the measured ACL present. After one bridge
+changed to the internal policy, its TCP connection failed while the other
+bridge still received HTTP 401. The internal bridge continued resolving
+the registry through Incus DNS. Restoring its ordinary policy restored
+the HTTPS result. The test establishes external reachability and refusal
+under the respective policies. It did not measure the source address at
+the external endpoint. These were direct Incus controls. The exact Docker
+registry path is a separate check.
+
+The test bridges, ACLs and projects were removed. The inherited bridge
+configuration matched before and after, and the isolated VM jobs were
+unloaded.
+
 ## Network options considered
 
 1. **Host-owned Incus bridges with isolated workload projects.** The revised design uses a trusted appliance control plane to provision each Compose network as an ordinary Linux bridge in Incus's `default` network project and grant its isolated workload project access to that bridge. The workload project still owns its instances, images and volumes. Both appliance versions provide `restricted.networks.access` for restricted projects that inherit networks with `features.networks=false`. Starting with one bridge per Compose network preserves the proposed separate L2 segments and the native bridge's IPAM and DNS features without requiring OVN. The live exOS probes verified host-scoped create/delete, project allowlists, scoped ACL behavior and the production shim’s static IPv4 hot-add. Dynamic addressing and the final isolation policy still need qualification. The trusted control plane needs an explicit resource ownership rule and must reject access to unrelated bridges. [Incus 7.0.2 project access](https://github.com/lxc/incus/blob/v7.0.2/internal/server/project/project.go#L247-L274), [Incus 7.7.0 project access](https://github.com/lxc/incus/blob/v7.7.0/internal/server/project/project.go#L303-L331), [Incus bridge ACLs](https://linuxcontainers.org/incus/docs/main/howto/network_acls/#differences-between-bridge-and-ovn-networks).

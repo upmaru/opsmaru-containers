@@ -3,7 +3,7 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
 
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.Plug
-  alias Opsmaru.Containers.Native.{NetworkRegistry, Target}
+  alias Opsmaru.Containers.Native.{NetworkRegistry, NetworkRequest, Target}
   alias Opsmaru.Containers.TestSupport.EngineFixture
   alias Opsmaru.Incus
 
@@ -93,7 +93,21 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
     def update_network(client, name, body, "resource-etag", _) do
       modify(client, fn state ->
         state = %{state | posts: state.posts ++ [{:policy, name}]}
-        {:ok, update_in(state.networks[name], &Map.merge(&1, body))}
+
+        case state.policy_mode do
+          :reject ->
+            {:rejected, state}
+
+          :lost ->
+            {:uncertain, %{state | hidden_policy: body}}
+
+          :acl_race ->
+            changed = put_in(state.networks[name]["config"]["security.acls"], "foreign-acl")
+            {:precondition, %{changed | policy_mode: :normal}}
+
+          :normal ->
+            {:ok, update_in(state.networks[name], &Map.merge(&1, body))}
+        end
       end)
     end
 
@@ -148,6 +162,8 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
              race?: false,
              bridge_mode: :normal,
              acl_mode: :normal,
+             policy_mode: :normal,
+             hidden_policy: nil,
              delete_mode: :normal,
              acl_delete_mode: :normal,
              hidden_bridge: nil,
@@ -279,6 +295,90 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
            ]
   end
 
+  test "ordinary IPv4 creation installs and verifies its owned ingress ACL before access", %{
+    context: context,
+    agent: agent,
+    engine: engine
+  } do
+    id = created(context, engine, %{"Name" => "shop_default"})
+    bridge = "ocn-" <> binary_part(id, 0, 10)
+    acl = bridge <> "-acl"
+    state = snapshot(agent)
+    config = state.networks[bridge]["config"]
+
+    assert state.posts == [{:bridge, bridge}, {:acl, acl}, {:policy, bridge}]
+    assert state.project["config"][@access] == "incusbr0,host-approved,#{bridge}"
+    assert config["ipv4.routing"] == "true"
+    assert config["ipv4.nat"] == "true"
+    assert config["security.acls"] == acl
+    assert config["security.acls.default.ingress.action"] == "reject"
+    assert config["security.acls.default.egress.action"] == "allow"
+    assert state.acls[acl]["config"][@prefix <> "id"] == id
+    assert state.acls[acl]["config"][@prefix <> "owner"] == "native"
+
+    assert state.acls[acl]["ingress"] == [
+             %{"action" => "allow", "source" => "10.81.0.0/24", "state" => "enabled"}
+           ]
+
+    assert state.acls[acl]["egress"] == []
+  end
+
+  test "older ACL-less ordinary networks remain visible and can be removed", %{
+    context: context,
+    agent: agent
+  } do
+    id = String.duplicate("a", 64)
+    bridge = "ocn-aaaaaaaaaa"
+    name = "older_ready"
+    {network, _reservation} = legacy_ordinary(id, bridge, name, "ready")
+
+    Agent.update(agent, fn state ->
+      state
+      |> put_in([:networks, bridge], network)
+      |> update_in([:project, "config", @access], &(&1 <> "," <> bridge))
+    end)
+
+    assert {200, %{"Id" => ^id, "Name" => ^name}} =
+             await(request(context, "GET", "/networks/" <> id))
+
+    assert {409, _} = await(create(context, %{"Name" => name}))
+    assert snapshot(agent).posts == []
+
+    assert {204, nil} = await(request(context, "DELETE", "/networks/" <> id))
+    assert snapshot(agent).posts == [{:delete_bridge, bridge}]
+    assert snapshot(agent).project == @project
+  end
+
+  test "an older ordinary bridge reservation can acquire the new verified ACL", %{
+    context: context,
+    agent: agent
+  } do
+    id = String.duplicate("b", 64)
+    bridge = "ocn-bbbbbbbbbb"
+    name = "older_bridge"
+    seed_legacy_pending(agent, id, bridge, name, "bridge")
+
+    assert {201, %{"Id" => ^id}} = await(create(context, %{"Name" => name}))
+    assert snapshot(agent).posts == [{:acl, bridge <> "-acl"}, {:policy, bridge}]
+    assert snapshot(agent).project["config"][@access] == "incusbr0,host-approved,#{bridge}"
+  end
+
+  test "an older ordinary policy reservation stays ungranted without a verified ACL", %{
+    context: context,
+    agent: agent
+  } do
+    id = String.duplicate("b", 64)
+    bridge = "ocn-bbbbbbbbbb"
+    name = "older_policy"
+    seed_legacy_pending(agent, id, bridge, name, "policy")
+    baseline = snapshot(agent)
+
+    assert {503, %{"message" => message}} = await(create(context, %{"Name" => name}))
+    assert message =~ "Incus bridge #{bridge} is missing its reserved ACL"
+    assert message =~ "Reconcile the bridge"
+    assert snapshot(agent) == baseline
+  end
+
   test "uncertain bridge create stays hidden and retry reconciles the original identity", %{
     context: context,
     engine: engine,
@@ -303,7 +403,13 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
     Agent.update(agent, &put_in(&1.networks[bridge], &1.hidden_bridge))
 
     assert {201, %{"Id" => ^id}} = await(create(context, body))
-    assert snapshot(agent).posts == [{:bridge, bridge}, {:policy, bridge}]
+
+    assert snapshot(agent).posts == [
+             {:bridge, bridge},
+             {:acl, bridge <> "-acl"},
+             {:policy, bridge}
+           ]
+
     assert snapshot(agent).project["config"][@access] == "incusbr0,host-approved,#{bridge}"
   end
 
@@ -313,7 +419,7 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
     agent: agent
   } do
     Agent.update(agent, &%{&1 | acl_mode: :lost})
-    body = %{"Name" => "isolated", "Internal" => true}
+    body = %{"Name" => "ordinary_acl_retry"}
     request = create(context, body)
     respond(engine, 404, %{"message" => "not found"})
     assert {503, _} = await(request)
@@ -326,9 +432,71 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
     assert {503, _} = await(create(context, body))
     assert snapshot(agent).posts == state.posts
 
-    Agent.update(agent, &put_in(&1.acls[acl], &1.hidden_acl))
+    unexpected_egress = [
+      %{"action" => "reject", "destination" => "10.81.0.0/24", "state" => "enabled"}
+    ]
+
+    Agent.update(
+      agent,
+      &put_in(&1.acls[acl], Map.put(&1.hidden_acl, "egress", unexpected_egress))
+    )
+
+    assert {503, _} = await(create(context, body))
+    assert snapshot(agent).posts == state.posts
+    assert snapshot(agent).project["config"][@access] == @project["config"][@access]
+
+    Agent.update(agent, &put_in(&1.acls[acl], Map.put(&1.hidden_acl, "egress", nil)))
     assert {201, _} = await(create(context, body))
     assert snapshot(agent).posts == state.posts ++ [{:policy, bridge}]
+  end
+
+  test "ordinary policy rejection retries only the attachment, and uncertain success is observed",
+       %{context: context, engine: engine, agent: agent} do
+    body = %{"Name" => "ordinary_policy_retry"}
+    Agent.update(agent, &%{&1 | policy_mode: :reject})
+    first = create(context, body)
+    respond(engine, 404, %{"message" => "not found"})
+
+    assert {400, %{"message" => "Incus refused native network configuration at policy"}} =
+             await(first)
+
+    initial = snapshot(agent)
+    assert [{:bridge, bridge}, {:acl, _acl}, {:policy, bridge}] = initial.posts
+    assert initial.project["config"][@access] == @project["config"][@access]
+
+    Agent.update(agent, &%{&1 | policy_mode: :lost})
+    assert {503, _} = await(create(context, body))
+    uncertain = snapshot(agent)
+    assert uncertain.posts == initial.posts ++ [{:policy, bridge}]
+    assert uncertain.project["config"][@access] == @project["config"][@access]
+
+    assert {503, _} = await(create(context, body))
+    assert snapshot(agent).posts == uncertain.posts
+
+    Agent.update(agent, fn state ->
+      update_in(state.networks[bridge], &Map.merge(&1, state.hidden_policy))
+    end)
+
+    assert {201, _} = await(create(context, body))
+    assert snapshot(agent).posts == uncertain.posts
+    assert snapshot(agent).project["config"][@access] == "incusbr0,host-approved,#{bridge}"
+  end
+
+  test "a concurrent foreign ACL association is left intact after a policy ETag conflict",
+       %{context: context, engine: engine, agent: agent} do
+    body = %{"Name" => "ordinary_policy_race"}
+    Agent.update(agent, &%{&1 | policy_mode: :acl_race})
+    request = create(context, body)
+    respond(engine, 404, %{"message" => "not found"})
+
+    assert {503, _} = await(request)
+    state = snapshot(agent)
+    assert [{:bridge, bridge}, {:acl, _acl}, {:policy, bridge}] = state.posts
+    assert state.networks[bridge]["config"]["security.acls"] == "foreign-acl"
+    assert state.project["config"][@access] == @project["config"][@access]
+
+    assert {503, _} = await(create(context, body))
+    assert snapshot(agent) == state
   end
 
   test "definitive bridge and ACL rejection can be deliberately retried", %{
@@ -453,7 +621,7 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
 
     Agent.update(agent, &%{&1 | networks: Map.delete(&1.networks, bridge)})
     assert {204, nil} = await(request(context, "DELETE", "/networks/" <> id))
-    assert snapshot(agent).posts == pending.posts
+    assert snapshot(agent).posts == pending.posts ++ [{:delete_acl, bridge <> "-acl"}]
     assert snapshot(agent).project == @project
   end
 
@@ -488,6 +656,52 @@ defmodule Opsmaru.Containers.Native.NetworkCreateTest do
 
     assert state.project["config"][@access] ==
              "incusbr0,host-approved,#{busy_bridge},#{kept_bridge}"
+  end
+
+  defp seed_legacy_pending(agent, id, bridge, name, step) do
+    {network, reservation} = legacy_ordinary(id, bridge, name, "pending")
+
+    key =
+      @prefix <> "network_pending." <> Base.encode16(:crypto.hash(:sha256, name), case: :lower)
+
+    Agent.update(agent, fn state ->
+      state
+      |> put_in([:networks, bridge], network)
+      |> put_in([:project, "config", key], Jason.encode!(Map.put(reservation, "step", step)))
+    end)
+  end
+
+  defp legacy_ordinary(id, bridge, name, phase) do
+    created = "2026-12-01T00:00:00Z"
+    {:ok, request} = NetworkRequest.decode(Jason.encode!(%{"Name" => name}))
+    digest = NetworkRequest.digest(request)
+    address = "10.81.0.1/24"
+    {:ok, ipam} = NetworkRequest.resolved_ipam(request, address)
+
+    config =
+      Map.merge(request.bridge, %{
+        "ipv4.address" => address,
+        (@prefix <> "id") => id,
+        (@prefix <> "name") => name,
+        (@prefix <> "owner") => "native",
+        (@prefix <> "role") => "network",
+        (@prefix <> "phase") => phase,
+        (@prefix <> "internal") => "false",
+        (@prefix <> "created") => created,
+        (@prefix <> "request") => digest,
+        (@prefix <> "ipam") => Jason.encode!(ipam)
+      })
+
+    network = %{
+      "name" => bridge,
+      "type" => "bridge",
+      "managed" => true,
+      "used_by" => [],
+      "config" => config
+    }
+
+    reservation = %{"id" => id, "name" => name, "digest" => digest, "created" => created}
+    {network, reservation}
   end
 
   defp created(context, engine, body) do

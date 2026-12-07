@@ -40,3 +40,24 @@ and TCP. Replace the record file by rename inside the running container
 and check that a fresh lookup returns the new address. Record the guest
 and resolver versions, the bind mount, and the observed answers in
 [the spike evidence](../../../docs/native-compose-spike.md).
+
+## Network registry qualification
+
+Use a fresh disposable exOS LTS VM with the existing
+[acceptance listener](../../../scripts/acceptance/native_listener.exs).
+Set `OPSMARU_NATIVE_NETWORK_REGISTRY=isolated` in addition to the listener's
+existing opt-in. Use `macus-docker-spike` and `native-accept` for the two
+workload projects and the disposable VM's loopback HTTPS endpoint.
+Configure the native workload project as restricted with managed NICs
+and an explicit inherited-bridge allowlist before starting the listener.
+
+Run [`network_registry.sh`](network_registry.sh) with the same listener
+directory and opt-ins, a fresh absolute `OPSMARU_COMPOSE_OUT` evidence
+directory, and an unused `OPSMARU_COMPOSE_SUBNET` and
+`OPSMARU_COMPOSE_GATEWAY` within the disposable VM. The workflow creates
+one automatic ordinary network and one explicit internal network through
+`native.sock`. It checks Docker inventory, inspect and exact-ID cleanup.
+
+Compare the Incus bridge, ACL and project allowlist before and after the
+workflow. Record registry API results separately from traffic and endpoint
+qualification.
