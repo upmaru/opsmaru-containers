@@ -1,8 +1,7 @@
 defmodule Opsmaru.Containers.Docker.Routing do
   @moduledoc false
-  # Per-container engine routing, after admission. A host without a native
-  # target, or a route without a `native` field, is relayed to nested exactly
-  # as before, with no Incus call.
+  # Engine routing after admission. A missing native target, a missing route
+  # classification, or a reserved native route keeps the nested relay.
 
   alias Opsmaru.Containers.Docker.Route
   alias Opsmaru.Containers.Native.{Names, NetworkCreate, NetworkRemove, Networks, Resolver}
@@ -22,6 +21,7 @@ defmodule Opsmaru.Containers.Docker.Routing do
   @spec route(map(), String.t(), integer()) :: t()
   def route(%{context: %{target: %{native: nil}}}, _, _), do: :nested
   def route(%{route: route}, _, _) when not is_map_key(route, "native"), do: :nested
+  def route(%{route: %{"native" => %{"class" => "reserved"}}}, _, _), do: :nested
 
   def route(%{route: %{"path" => "/networks/create"}}, _, _), do: :nested
 
