@@ -10,7 +10,8 @@ defmodule Opsmaru.Containers.Native.EventHistory do
 
   defstruct [
     :started,
-    :older_gap,
+    :outage,
+    older_gaps: %{},
     queue: :queue.new(),
     gaps: :queue.new(),
     gap_count: 0,
@@ -26,7 +27,7 @@ defmodule Opsmaru.Containers.Native.EventHistory do
     bytes = event |> Jason.encode_to_iodata!() |> IO.iodata_length()
 
     if bytes > @max_record_bytes do
-      gap(history, now)
+      event_gap(history, event["timeNano"])
     else
       seq = history.seq + 1
 
@@ -44,9 +45,21 @@ defmodule Opsmaru.Containers.Native.EventHistory do
 
   def gap(history, at), do: gap(history, at, at)
 
-  def gap(history, from, through) do
+  def gap(history, from, through),
+    do: history |> lose() |> remember_gap({:monotonic, from, through})
+
+  def event_gap(history, time),
+    do: history |> lose() |> remember_gap({:appliance, time, time})
+
+  def open_outage(history, now), do: %{lose(history) | outage: now}
+
+  def close_outage(history, now) do
+    %{history | outage: nil} |> remember_gap({:monotonic, history.outage, now})
+  end
+
+  defp lose(history) do
     seq = history.seq + 1
-    %{history | seq: seq, lost: seq} |> remember_gap({from, through})
+    %{history | seq: seq, lost: seq}
   end
 
   # Use the appliance clock for external timestamps, and only monotonic time
@@ -65,18 +78,18 @@ defmodule Opsmaru.Containers.Native.EventHistory do
     history = expire(history, now)
     oldest_ns = earliest_offset + to_ns(now - @window_ms)
     began_ns = latest_offset + to_ns(history.started)
-    first = since_ns || oldest_ns
+    first = window_start(since_ns, offsets, now)
 
     cond do
       (since_ns || until_ns) < oldest_ns ->
         {:ok, :outside_window, []}
 
-      overlaps_gap?(history, offsets, first, until_ns) ->
+      overlaps_gap?(history, offsets, first, until_ns, now) ->
         {:error, :event_gap}
 
       true ->
         coverage = if first < began_ns, do: :partial, else: :replay
-        {:ok, coverage, replayed(history.queue, since_ns, until_ns)}
+        {:ok, coverage, replayed(history.queue, first, until_ns)}
     end
   end
 
@@ -84,29 +97,53 @@ defmodule Opsmaru.Containers.Native.EventHistory do
 
   defp to_ns(milliseconds), do: milliseconds * @nanoseconds_per_ms
 
-  defp overlaps_gap?(history, offsets, first, last) do
-    intervals = [history.older_gap | :queue.to_list(history.gaps)]
+  defp overlaps_gap?(_, _, first, last, _) when is_integer(last) and last < first, do: false
+
+  defp overlaps_gap?(history, offsets, first, last, now) do
+    intervals = Map.values(history.older_gaps) ++ :queue.to_list(history.gaps)
+
+    intervals =
+      if history.outage, do: [{:monotonic, history.outage, now} | intervals], else: intervals
+
     Enum.any?(intervals, &overlaps?(&1, offsets, first, last))
   end
 
-  defp overlaps?(nil, _, _, _), do: false
-
-  defp overlaps?({from, through}, {earliest, latest}, first, last) do
-    gap_begin = to_ns(from) + earliest
-    gap_end = to_ns(through + 1) - 1 + latest
-    gap_end >= first and (is_nil(last) or gap_begin <= last)
+  defp overlaps?({:monotonic, from, through}, {earliest, latest}, first, last) do
+    interval = {:appliance, to_ns(from) + earliest, to_ns(through + 1) - 1 + latest}
+    overlaps?(interval, nil, first, last)
   end
 
-  def after_cursor(history, cursor, now) do
+  defp overlaps?({:appliance, from, through}, _, first, last),
+    do: through >= first and (is_nil(last) or from <= last)
+
+  def window_start(since_ns, {earliest, _}, now) do
+    oldest = earliest + to_ns(now - @window_ms)
+    max(since_ns || oldest, oldest)
+  end
+
+  def after_cursor(history, cursor, now, window \\ nil) do
     history = expire(history, now)
 
-    if cursor < history.lost do
+    if lost_after?(history, cursor, now, window) do
       {:error, :event_gap}
     else
-      events = for {seq, _, _, event} <- :queue.to_list(history.queue), seq > cursor, do: event
+      events =
+        for {seq, _, _, event} <- :queue.to_list(history.queue),
+            seq > cursor and in_window?(event, window),
+            do: event
+
       {:ok, history.seq, events}
     end
   end
+
+  defp lost_after?(history, cursor, _, nil), do: cursor < history.lost
+
+  defp lost_after?(history, _, now, {first, last, offsets}),
+    do: overlaps_gap?(history, offsets, first, last, now)
+
+  defp in_window?(_, nil), do: true
+
+  defp in_window?(%{"timeNano" => time}, {first, last, _}), do: first <= time and time <= last
 
   defp replayed(queue, since_ns, until_ns) do
     queue
@@ -120,19 +157,15 @@ defmodule Opsmaru.Containers.Native.EventHistory do
 
   def expire(history, now) do
     case :queue.peek(history.queue) do
-      {:value, {seq, received, size, _}} ->
-        cond do
-          now - received > @window_ms ->
-            history |> drop(seq, size) |> expire(now)
-
-          history.count > @max_events or history.bytes > @max_bytes ->
-            history
-            |> drop(seq, size)
-            |> remember_gap({received, received})
-            |> expire(now)
-
-          true ->
-            history
+      {:value, {seq, received, size, event}} ->
+        if now - received > @window_ms or history.count > @max_events or
+             history.bytes > @max_bytes do
+          history
+          |> drop(seq, size)
+          |> remember_gap({:appliance, event["timeNano"], event["timeNano"]})
+          |> expire(now)
+        else
+          history
         end
 
       :empty ->
@@ -149,12 +182,12 @@ defmodule Opsmaru.Containers.Native.EventHistory do
   end
 
   defp remember_gap(history, gap) do
-    {{:value, oldest}, retained} = :queue.out(history.gaps)
-    %{history | gaps: :queue.in(gap, retained), older_gap: combine(history.older_gap, oldest)}
+    {{:value, {basis, _, _} = oldest}, retained} = :queue.out(history.gaps)
+    older_gaps = Map.update(history.older_gaps, basis, oldest, &combine(&1, oldest))
+    %{history | gaps: :queue.in(gap, retained), older_gaps: older_gaps}
   end
 
-  defp combine(nil, gap), do: gap
-  defp combine({a, b}, {c, d}), do: {min(a, c), max(b, d)}
+  defp combine({basis, a, b}, {basis, c, d}), do: {basis, min(a, c), max(b, d)}
 
   defp drop(history, seq, size) do
     %{

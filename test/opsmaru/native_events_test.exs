@@ -81,10 +81,27 @@ defmodule Opsmaru.Containers.Native.EventsTest do
 
     def get_instance(client, name, _) do
       send(observer(client), {:instance_read, name})
+      delay_ownership(client)
 
       case Map.fetch(get(client, :instances), name) do
         {:ok, instance} -> {:ok, instance, "etag"}
         :error -> {:error, :not_found}
+      end
+    end
+
+    defp delay_ownership(client) do
+      case get(client, :ownership_gate) do
+        nil ->
+          :ok
+
+        nonce ->
+          send(observer(client), {:ownership_waiting, self(), nonce})
+
+          receive do
+            {:release_ownership, ^nonce} -> :ok
+          after
+            500 -> :ok
+          end
       end
     end
 
@@ -142,6 +159,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
            %{
              observer: observer,
              refused: nil,
+             ownership_gate: nil,
              readers: %{},
              instances: %{},
              networks: %{},
@@ -341,7 +359,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert_receive {:closed, @workload, ^workload}, 500
     assert_receive {:closed, @registry, ^registry}, 500
     assert {:error, :event_gap} = Events.next(collector, cursor, deadline())
-    %{outage_started: lost_at, history: %{started: began}} = :sys.get_state(collector)
+    %{history: %{outage: lost_at, started: began}} = :sys.get_state(collector)
 
     assert_receive {:subscribed, @workload, new_workload, _}, 2_000
     assert_receive {:subscribed, @registry, new_registry, _}, 2_000
@@ -349,12 +367,19 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert new_registry != registry
     assert {:ok, ^collector} = Events.ensure(context, deadline())
     assert {:error, :event_gap} = Events.next(collector, cursor, deadline())
+    assert %{history: %{outage: nil}} = :sys.get_state(collector)
 
     middle_of_outage = @utc_ns + (lost_at - began + 1) * 1_000_000
     appliance_now = @utc_ns + (System.monotonic_time(:millisecond) - began) * 1_000_000
 
     assert {:error, :event_gap} =
-             Events.follow(collector, middle_of_outage, nil, appliance_now, deadline())
+             Events.follow(
+               collector,
+               middle_of_outage,
+               middle_of_outage,
+               appliance_now,
+               deadline()
+             )
 
     assert {:ok, fresh, :live_only, []} = Events.follow(collector, nil, nil, @utc_ns, deadline())
     assert {:ok, []} = Events.next(collector, fresh, deadline())
@@ -422,7 +447,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert :ok = Events.leave(collector, token, deadline())
   end
 
-  test "a live source loss does not truncate an already snapshotted finite HTTP replay",
+  test "a live source loss after until does not truncate a disjoint finite HTTP replay",
        fixture do
     {collector, workload, registry} = open(fixture.context)
     data = instance("web", "Running")
@@ -442,9 +467,85 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     send_event_chunk(socket, nested)
     finish_events(socket)
 
-    assert %{status: 200, resp_body: response} = Task.await(task)
+    assert %{status: 200, resp_body: response} = conn = Task.await(task)
+    assert Conn.get_resp_header(conn, "x-opsmaru-native-event-history") == ["partial"]
     assert [native, ^nested] = frames(response)
     assert %{"Action" => "start"} = Jason.decode!(native)
+  end
+
+  test "finite HTTP includes delayed native ownership before nested EOF and labels partial coverage",
+       fixture do
+    {collector, workload, _} = open(fixture.context)
+    data = instance("web", "Running")
+    name = data["name"]
+    nonce = make_ref()
+    Agent.update(fixture.agent, &%{&1 | instances: %{name => data}, ownership_gate: nonce})
+
+    path = "/events?since=1799999998&until=1800000001"
+    {task, socket, _} = docker_request(fixture, path)
+    send_events_head(socket, "application/jsonl", "Fri, 15 Jan 2027 08:00:04 GMT")
+    assert wait_for(collector, &(map_size(&1.followers) == 1))
+
+    send(workload, {:event, event("instance-started", "/1.0/instances/#{name}")})
+    assert_receive {:ownership_waiting, ^collector, ^nonce}
+
+    nested = ~s({"Type":"container","Action":"nested","timeNano":1800000000000000000}) <> "\n"
+    send_event_chunk(socket, nested)
+    finish_events(socket)
+    send(collector, {:release_ownership, nonce})
+
+    assert %{status: 200, resp_body: response} = conn = Task.await(task)
+    assert Conn.get_resp_header(conn, "x-opsmaru-native-event-history") == ["partial"]
+
+    start_time = @utc_ns + 123
+
+    assert Enum.any?(frames(response), fn frame ->
+             match?(%{"Action" => "start", "timeNano" => ^start_time}, Jason.decode!(frame))
+           end)
+
+    passive = %{fixture | context: with_native(fixture.context, &%{&1 | events?: false})}
+    {task, socket, _} = docker_request(passive, path)
+    send_events_head(socket, "application/jsonl", "Fri, 15 Jan 2027 08:00:04 GMT")
+    send_event_chunk(socket, nested)
+    finish_events(socket)
+
+    assert %{status: 200, resp_body: ^nested} = passive_response = Task.await(task)
+    assert Conn.get_resp_header(passive_response, "x-opsmaru-native-event-history") == []
+  end
+
+  test "a delayed start for a vanished owned instance records a gap and keeps its delete actor",
+       fixture do
+    data = instance("web", "Running")
+    name = data["name"]
+    id = data["config"]["user.opsmaru.containers.id"]
+    Agent.update(fixture.agent, &%{&1 | instances: %{name => data}})
+    {collector, workload, _} = open(fixture.context)
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    Agent.update(fixture.agent, &%{&1 | instances: %{}})
+    path = "/1.0/instances/#{name}"
+    send(workload, {:event, event("instance-started", path)})
+
+    send(
+      workload,
+      {:event,
+       Map.put(event("instance-deleted", path), "timestamp", "2027-01-15T08:00:00.000000124Z")}
+    )
+
+    assert wait_for(collector, &(&1.history.seq == 2))
+
+    assert {:error, :event_gap} = Events.next(collector, live, deadline())
+
+    history = :sys.get_state(collector).history
+    utc_start = @utc_ns + 123
+    utc_delete = @utc_ns + 124
+    now = System.monotonic_time(:millisecond)
+    clock = @utc_ns + (now - history.started) * 1_000_000
+
+    assert {:error, :event_gap} = EventHistory.replay(history, utc_start, utc_start, clock, now)
+
+    assert {:ok, :replay, [%{"Action" => "destroy", "Actor" => %{"ID" => ^id}}]} =
+             EventHistory.replay(history, utc_delete, utc_delete, clock, now)
   end
 
   test "ordinary HTTP live output keeps JSON-sequence records whole across HTTP chunks",
@@ -463,7 +564,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     send(workload, {:event, event("instance-started", "/1.0/instances/#{name}")})
 
     assert wait_for(collector, fn state ->
-             Enum.any?(state.followers, fn {_, {_, sequence}} -> sequence == 1 end)
+             Enum.any?(state.followers, fn {_, {_, sequence, _}} -> sequence == 1 end)
            end)
 
     suffix = ~s("container","Action":"nested"}) <> "\n"
@@ -616,6 +717,16 @@ defmodule Opsmaru.Containers.Native.EventsTest do
                clock,
                30_000
              )
+  end
+
+  test "an older-than-window finite cursor does not emit delayed records from that range" do
+    time = @utc_ns + 2_000_000_000
+    offsets = {@utc_ns, @utc_ns}
+    now = 64_000
+    first = EventHistory.window_start(nil, offsets, now)
+    history = EventHistory.new(0) |> EventHistory.append(%{"timeNano" => time}, now)
+    assert first > time
+    assert {:ok, 1, []} = EventHistory.after_cursor(history, 0, now, {first, time, offsets})
   end
 
   test "fractional Date and the measured HTTP horizon keep possibly intersecting losses visible" do

@@ -43,7 +43,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
         case observed(native, key, action, deadline) do
           {:ok, {:registry, ready}} -> reconcile_networks(objects, ready, time)
           {:ok, object} -> update(objects, action, Map.get(objects, key), object, time)
-          {:error, _} -> {:gap, objects}
+          {:error, _} -> {:gap, objects, time}
         end
 
       :ignore ->
@@ -200,6 +200,15 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
     end
   end
 
+  # A delayed start for a vanished owned instance has no current identity
+  # proof. Keep the last verified actor for a following confirmed deletion.
+  defp update(objects, "instance-started", %{key: {:container, _}}, nil, time),
+    do: {:gap, objects, time}
+
+  defp update(objects, "instance-started", %{id: cached}, %{id: actual}, time)
+       when cached != actual,
+       do: {:gap, objects, time}
+
   defp update(objects, action, previous, nil, time) do
     status = if previous, do: Map.delete(objects, previous.key), else: objects
     {:ok, status, translated(action, previous, nil, time)}
@@ -209,7 +218,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
     if bounded?(object) and (previous || map_size(objects) < @max_objects) do
       {:ok, Map.put(objects, object.key, object), translated(action, previous, object, time)}
     else
-      {:gap, objects}
+      {:gap, objects, time}
     end
   end
 
@@ -223,7 +232,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
 
       case update(cache, "network-updated", Map.get(cache, object.key), object, time) do
         {:ok, updated, emitted} -> {:cont, {:ok, updated, emitted ++ events}}
-        {:gap, _} -> {:halt, {:gap, objects}}
+        {:gap, _, _} -> {:halt, {:gap, objects, time}}
       end
     end)
   end

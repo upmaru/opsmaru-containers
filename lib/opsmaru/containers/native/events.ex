@@ -105,8 +105,7 @@ defmodule Opsmaru.Containers.Native.Events do
           history: EventHistory.new(began),
           followers: %{},
           idle_since: began,
-          recovery: @recover_delays,
-          outage_started: nil
+          recovery: @recover_delays
         }
 
         {:ok, tick(state)}
@@ -128,7 +127,7 @@ defmodule Opsmaru.Containers.Native.Events do
          :ok <- check_follow(state, time, deadline),
          {:ok, coverage, events} <- EventHistory.replay(state.history, since, until, clock, time) do
       cursor = Process.monitor(owner)
-      entry = {owner, state.history.seq}
+      entry = {owner, state.history.seq, finite_window(since, until, clock, time)}
       followers = Map.put(state.followers, cursor, entry)
       {:reply, {:ok, cursor, coverage, events}, %{state | followers: followers, idle_since: time}}
     else
@@ -137,9 +136,9 @@ defmodule Opsmaru.Containers.Native.Events do
   end
 
   def handle_call({:next, cursor}, {owner, _}, state) do
-    with {^owner, seq} <- Map.get(state.followers, cursor),
-         {:ok, next_seq, events} <- EventHistory.after_cursor(state.history, seq, now()) do
-      followers = Map.put(state.followers, cursor, {owner, next_seq})
+    with {^owner, seq, window} <- Map.get(state.followers, cursor),
+         {:ok, next_seq, events} <- EventHistory.after_cursor(state.history, seq, now(), window) do
+      followers = Map.put(state.followers, cursor, {owner, next_seq, window})
       {:reply, {:ok, events}, %{state | followers: followers}}
     else
       {:error, _} = error -> {:reply, error, state}
@@ -149,7 +148,7 @@ defmodule Opsmaru.Containers.Native.Events do
 
   def handle_call({:leave, cursor}, {owner, _}, state) do
     case Map.get(state.followers, cursor) do
-      {^owner, _} ->
+      {^owner, _, _} ->
         Process.demonitor(cursor, [:flush])
         {:reply, :ok, drop_follower(state, cursor)}
 
@@ -174,17 +173,16 @@ defmodule Opsmaru.Containers.Native.Events do
     end
   end
 
-  def handle_info({:EXIT, reader, _}, state) when is_map_key(state.readers, reader) do
-    close_readers(state.readers)
-    outage_started = now()
-    history = EventHistory.gap(state.history, outage_started)
-    schedule_recovery(%{state | readers: %{}, history: history, outage_started: outage_started})
-  end
+  def handle_info({:source_lost, reader, from}, state) when is_map_key(state.readers, reader),
+    do: outage(state, from)
+
+  def handle_info({:EXIT, reader, _}, state) when is_map_key(state.readers, reader),
+    do: outage(state, now())
 
   def handle_info(:recover, state) do
     case bootstrap(state.native, now() + @startup) do
       {:ok, readers, objects} ->
-        history = EventHistory.gap(state.history, now())
+        history = EventHistory.close_outage(state.history, now())
 
         {:noreply,
          %{
@@ -276,7 +274,7 @@ defmodule Opsmaru.Containers.Native.Events do
         {:ok, channel} ->
           try do
             send(collector, {:reader_ready, self()})
-            read(collector, backend, channel)
+            read(collector, backend, channel, now())
           after
             backend.close_events(channel)
           end
@@ -287,28 +285,30 @@ defmodule Opsmaru.Containers.Native.Events do
     end)
   end
 
-  defp read(collector, backend, channel) do
+  defp read(collector, backend, channel, observed) do
     receive do
-      :read -> poll(collector, backend, channel)
+      :read -> poll(collector, backend, channel, observed)
       :stop -> :ok
     end
   end
 
-  defp poll(collector, backend, channel) do
+  defp poll(collector, backend, channel, observed) do
+    began = now()
+
     case backend.next_event(channel, @poll) do
       {:ok, event} ->
         send(collector, {:event, self(), event})
-        read(collector, backend, channel)
+        read(collector, backend, channel, began)
 
       :timeout ->
         receive do
           :stop -> :ok
         after
-          0 -> poll(collector, backend, channel)
+          0 -> poll(collector, backend, channel, began)
         end
 
       {:error, _} ->
-        :ok
+        send(collector, {:source_lost, self(), observed})
     end
   end
 
@@ -326,9 +326,18 @@ defmodule Opsmaru.Containers.Native.Events do
 
         %{state | objects: objects, history: history, idle_since: idle_since}
 
+      {:gap, objects, timestamp} ->
+        %{state | objects: objects, history: EventHistory.event_gap(state.history, timestamp)}
+
       {:gap, objects} ->
         %{state | objects: objects, history: EventHistory.gap(state.history, time)}
     end
+  end
+
+  defp outage(state, observed) do
+    close_readers(state.readers)
+    history = EventHistory.open_outage(state.history, observed)
+    schedule_recovery(%{state | readers: %{}, history: history})
   end
 
   defp schedule_recovery(%{recovery: [delay | rest]} = state) do
@@ -345,6 +354,16 @@ defmodule Opsmaru.Containers.Native.Events do
     Process.send_after(self(), :tick, 1_000)
     state
   end
+
+  defp finite_window(_, nil, _, _), do: nil
+
+  defp finite_window(since, until_time, clock, now) when is_integer(clock) do
+    offset = clock - System.convert_time_unit(now, :millisecond, :nanosecond)
+    finite_window(since, until_time, {offset, offset}, now)
+  end
+
+  defp finite_window(since, until_time, offsets, now),
+    do: {EventHistory.window_start(since, offsets, now), until_time, offsets}
 
   defp check_follow(_, now, deadline) when now >= deadline, do: {:error, :deadline}
 

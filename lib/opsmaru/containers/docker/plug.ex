@@ -1214,8 +1214,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           query: query,
           source: source,
           deadline: response.deadline,
-          monitor: monitor,
-          historical_only?: EventsStream.historical_only?(query, clock, receipt)
+          monitor: monitor
         }
 
         merge_events(conn, response, admission, state, replay)
@@ -1249,6 +1248,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp merge_events(conn, response, admission, state, replay) do
       commit(200)
       conn = response_headers(conn, response, admission, false)
+      conn = native_event_coverage(conn, state.query)
       conn = write_head(fn -> Plug.Conn.send_chunked(conn, 200) end)
 
       case write_native_events(conn, state, replay) do
@@ -1258,6 +1258,14 @@ if Code.ensure_loaded?(Plug.Conn) do
     after
       Events.leave(state.collector, state.cursor, now() + @event_poll)
     end
+
+    # Incus lifecycle delivery has no ingestion watermark. Keep following
+    # native records through nested EOF, and disclose that a finite merged
+    # range may miss records that have not yet arrived at the collector.
+    defp native_event_coverage(conn, %{until: nil}), do: conn
+
+    defp native_event_coverage(conn, _),
+      do: Plug.Conn.put_resp_header(conn, "x-opsmaru-native-event-history", "partial")
 
     # The upstream protocol gives no boundary between Docker history and
     # live records. Emit the retained native prefix first, then interleave
@@ -1292,8 +1300,6 @@ if Code.ensure_loaded?(Plug.Conn) do
                do: await_event(conn, state, reader)
       end
     end
-
-    defp flush_native_events(conn, %{historical_only?: true}), do: {:ok, conn}
 
     defp flush_native_events(conn, state) do
       case Events.next(

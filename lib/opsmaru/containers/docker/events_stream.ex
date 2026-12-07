@@ -52,14 +52,6 @@ defmodule Opsmaru.Containers.Docker.EventsStream do
 
   defp unknown_clock, do: {:error, 502, "Docker engine did not supply a clock for event replay"}
 
-  # A finite range wholly before Date has no live tail. A loss after the
-  # replay snapshot cannot invalidate those already retained records.
-  def historical_only?(%{until: until_ns}, {earliest, _}, {_, received})
-      when is_integer(until_ns),
-      do: until_ns < earliest + received
-
-  def historical_only?(_, _, _), do: false
-
   def open(response, version) do
     with {:ok, parsed} <- Version.parse(version),
          true <- values(response.headers, "content-encoding") in [[], ["identity"]],
@@ -130,7 +122,8 @@ defmodule Opsmaru.Containers.Docker.EventsStream do
   def matches?(event, query) do
     event_time = event["timeNano"]
 
-    (is_nil(query.until) or event_time <= query.until) and
+    (is_nil(query.since) or event_time >= query.since) and
+      (is_nil(query.until) or event_time <= query.until) and
       Enum.all?(query.filters, &matches_filter?(&1, event))
   end
 
