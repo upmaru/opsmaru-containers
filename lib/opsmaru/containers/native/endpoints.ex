@@ -83,6 +83,35 @@ defmodule Opsmaru.Containers.Native.Endpoints do
     end
   end
 
+  def secondary(native, network, request, records, interface, deadline, refused) do
+    registry = native.network_registry
+
+    with {:ok, project} <- NetworkRegistry.workload(registry, deadline),
+         {:ok, endpoint} <- pool(Map.put(request, :network, network), registry, project, deadline),
+         false <- Enum.any?(records, &NetworkRequest.overlaps?(&1, endpoint.pool)),
+         {:ok, instances} <- native.backend.list_instances(native.client, deadline),
+         {:ok, claimed} <- allocate(endpoint, native, instances, refused, deadline) do
+      {:ok, record(claimed, interface), device(claimed, interface, 1)}
+    else
+      true -> invalid("native endpoint IPv4 subnets must not overlap")
+      {:error, _, _} = error -> error
+      _ -> unavailable("Incus address reservations could not be verified")
+    end
+  end
+
+  def secondary_device(record, network) do
+    endpoint = %{network: network, address: record["ipv4"], mac: record["requested_mac"]}
+    device(endpoint, record["interface"], 1)
+  end
+
+  def verify_network(native, network, deadline) do
+    registry = native.network_registry
+
+    with {:ok, project} <- NetworkRegistry.workload(registry, deadline),
+         {:ok, _} <- NetworkCreate.endpoint_pool(registry, network, project, deadline),
+         do: :ok
+  end
+
   def claim([], _native, _instance, _deadline, create), do: create.(%{}, %{})
 
   def claim(endpoints, native, instance, deadline, create) do

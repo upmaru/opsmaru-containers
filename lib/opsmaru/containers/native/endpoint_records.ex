@@ -4,34 +4,71 @@ defmodule Opsmaru.Containers.Native.EndpointRecords do
   alias Opsmaru.Containers.Native.{EndpointRequest, NetworkRequest}
 
   @key "user.opsmaru.containers.endpoints"
+  @pending @key <> ".pending"
   @id ~r/\A[0-9a-f]{64}\z/
   @name ~r/\A[A-Za-z0-9][A-Za-z0-9_.-]*\z/
 
   def config(records), do: %{@key => Jason.encode!(records)}
+  def pending_config(nil), do: %{@pending => ""}
+  def pending_config(marker), do: %{@pending => Jason.encode!(marker)}
+
+  def pending?(%{"config" => config}), do: config[@pending] not in [nil, ""]
+
+  def observes_pending?(%{"config" => config}, nil), do: config[@pending] in [nil, ""]
+
+  def observes_pending?(%{"config" => config}, marker),
+    do: config[@pending] == pending_config(marker)[@pending]
 
   # Instances without complete, matching declarations retain their legacy
   # projection. A record alone is insufficient evidence of a NIC claim.
-  def networks(%{"config" => %{@key => encoded} = config, "devices" => devices} = instance)
+  def networks(instance) do
+    case read(instance) do
+      {:ok, _records, networks} -> networks
+      :error -> nil
+    end
+  end
+
+  def read(%{"config" => %{@key => encoded} = config, "devices" => devices} = instance)
       when is_binary(encoded) and is_map(devices) do
     expanded = instance["expanded_devices"] || devices
 
     with true <- is_map(expanded),
-         {:ok, [_ | _] = records} <- Jason.decode(encoded),
+         {:ok, [%{"interface" => "eth0"} | _] = records} <- Jason.decode(encoded),
+         true <- ordered_interfaces?(records),
          {:ok, networks, _network_ids, _endpoint_ids} <-
            project(records, devices, expanded, config) do
-      networks
+      {:ok, records, networks}
     else
-      _ -> nil
+      _ -> :error
     end
   end
 
-  def networks(_), do: nil
+  def read(_), do: :error
+
+  def index("eth" <> number = interface) when byte_size(interface) <= 15 do
+    case Integer.parse(number) do
+      {index, ""} when index >= 0 ->
+        if Integer.to_string(index) == number, do: index, else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  def index(_), do: nil
+
+  defp ordered_interfaces?(records) do
+    if Enum.all?(records, &is_map/1) do
+      indexes = Enum.map(records, &index(&1["interface"]))
+      Enum.all?(indexes, &is_integer/1) and indexes == Enum.sort(Enum.uniq(indexes))
+    else
+      false
+    end
+  end
 
   defp project(records, devices, expanded, config) do
-    records
-    |> Enum.with_index()
-    |> Enum.reduce_while({:ok, %{}, MapSet.new(), MapSet.new()}, fn {record, index}, acc ->
-      interface = "eth#{index}"
+    Enum.reduce_while(records, {:ok, %{}, MapSet.new(), MapSet.new()}, fn record, acc ->
+      interface = record["interface"]
       project_endpoint(record, interface, devices[interface], expanded[interface], config, acc)
     end)
   end

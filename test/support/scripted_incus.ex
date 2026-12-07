@@ -55,7 +55,8 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       operations: %{},
       delete_refusals: 0,
       read_failures: 0,
-      after_state: & &1
+      after_state: & &1,
+      membership_results: []
     }
 
     {:ok, agent} =
@@ -239,39 +240,99 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   def patch_instance_devices(client, instance, patch, etag, _deadline) do
     report(client, {:patch_instance_devices, instance, patch, etag})
 
+    conditional_change(client, instance, etag, :port_updates, fn state, _ ->
+      put_instance(state, instance, fn row ->
+        row
+        |> Map.update!("config", &Map.merge(&1, patch["config"]))
+        |> Map.update!("devices", &Map.merge(&1, patch["devices"]))
+      end)
+    end)
+  end
+
+  @impl true
+  def change_endpoint(client, instance, method, body, etag, _deadline) do
+    report(client, {:change_endpoint, instance, method, body})
+
+    conditional_change(client, instance, etag, :membership_results, fn state, row ->
+      put_membership(state, row, method, body)
+    end)
+  end
+
+  defp conditional_change(client, instance, etag, queue, apply) do
     Agent.get_and_update(client.server, fn state ->
       case Enum.find(state.instances, &(&1["name"] == instance)) do
         nil -> {{:error, :not_found}, state}
-        row -> apply_devices(state, instance, row, patch, etag)
+        row -> apply_conditional(state, row, etag, queue, apply)
       end
     end)
   end
 
-  defp apply_devices(state, instance, row, patch, etag) do
-    case {etag == device_etag(row), state.port_updates} do
-      {false, _} ->
-        {{:error, :precondition}, state}
-
-      {true, [:precondition | rest]} ->
-        {{:error, :precondition}, %{state | port_updates: rest}}
-
-      {true, [:lost | rest]} ->
-        {{:error, :uncertain}, %{state | port_updates: rest}}
-
-      {true, precanned} ->
-        updated =
-          put_instance(state, instance, fn row ->
-            row
-            |> Map.update!("config", &Map.merge(&1, patch["config"]))
-            |> Map.update!("devices", &Map.merge(&1, patch["devices"]))
-          end)
-
-        case precanned do
-          [:lost_after_write | rest] -> {{:error, :uncertain}, %{updated | port_updates: rest}}
-          _ -> {:ok, updated}
-        end
+  defp apply_conditional(state, row, etag, queue, apply) do
+    if etag == device_etag(row) do
+      apply_script(Map.fetch!(state, queue), state, row, queue, apply)
+    else
+      {{:error, :precondition}, state}
     end
   end
+
+  defp apply_script([:precondition | rest], state, _, queue, _),
+    do: {{:error, :precondition}, Map.replace!(state, queue, rest)}
+
+  defp apply_script([:lost | rest], state, _, queue, _),
+    do: {{:error, :uncertain}, Map.replace!(state, queue, rest)}
+
+  defp apply_script([{:error, _} = error | rest], state, _, queue, _),
+    do: {error, Map.replace!(state, queue, rest)}
+
+  defp apply_script([:lost_after_write | rest], state, row, queue, apply),
+    do: {{:error, :uncertain}, apply.(Map.replace!(state, queue, rest), row)}
+
+  defp apply_script(_, state, row, _, apply), do: {:ok, apply.(state, row)}
+
+  defp put_membership(state, found, method, body) do
+    devices =
+      case method do
+        :patch -> Map.merge(found["devices"], body["devices"] || %{})
+        :put -> body["devices"]
+      end
+
+    config =
+      case method do
+        :patch -> Map.merge(found["config"], body["config"] || %{})
+        :put -> body["config"]
+      end
+
+    config = for {key, value} <- config, value != "", into: %{}, do: {key, value}
+
+    put_instance(state, found["name"], fn row ->
+      row
+      |> Map.put("devices", devices)
+      |> Map.put("config", config)
+      |> membership_expansion(devices)
+      |> membership_network(devices)
+    end)
+  end
+
+  defp membership_expansion(%{"expanded_devices" => _} = row, devices),
+    do: Map.put(row, "expanded_devices", devices)
+
+  defp membership_expansion(row, _), do: row
+
+  defp membership_network(%{"state" => %{"network" => current}} = row, devices)
+       when is_map(current) do
+    network =
+      Enum.reduce(devices, Map.take(current, Map.keys(devices)), fn
+        {name, %{"type" => "nic"}}, acc ->
+          Map.put_new(acc, name, %{"state" => "down", "addresses" => []})
+
+        _, acc ->
+          acc
+      end)
+
+    put_in(row["state"]["network"], network)
+  end
+
+  defp membership_network(row, _), do: row
 
   defp device_etag(row), do: Integer.to_string(:erlang.phash2(row))
 

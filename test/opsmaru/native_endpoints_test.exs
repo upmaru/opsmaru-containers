@@ -393,6 +393,256 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
     refute_received {:incus, {:create_instance, _}}
   end
 
+  describe "native network membership" do
+    test "a running secondary is published after activation and removed with its address",
+         %{context: context, engine: engine, native: native} do
+      id = membership_container(context, engine, native)
+      instance = Container.instance_name(id)
+      parent = self()
+
+      ScriptedIncus.update(native, fn state ->
+        %{
+          state
+          | membership_results: [:lost_after_write],
+            exec: fn ^instance, ["/.opsmaru/init", "network-activate", "eth1", "10.82.0.2/24"] ->
+              {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
+              records = Jason.decode!(row["config"][@prefix <> "endpoints"])
+              send(parent, {:before_activation, records, row["devices"]["eth1"]})
+              set_active(native, instance, "eth1", "10.82.0.2")
+              {:ok, %{status: 0, stderr: "", stdout: ""}}
+            end
+        }
+      end)
+
+      assert {200, ""} = membership(context, "side", "connect", id)
+
+      assert_received {:before_activation, [%{"network_name" => "primary"}],
+                       %{
+                         "ipv4.address" => "10.82.0.2",
+                         "ipv4.gateway" => "none",
+                         "security.ipv4_filtering" => "true"
+                       }}
+
+      assert {200, body} = request(context, "/containers/#{id}/json")
+      assert body["NetworkSettings"]["Networks"]["side"]["IPAddress"] == "10.82.0.2"
+
+      ScriptedIncus.update(native, &%{&1 | membership_results: [:lost_after_write]})
+      assert {200, ""} = membership(context, "side", "disconnect", id)
+
+      assert {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
+      assert Map.keys(row["devices"]) == ["eth0"]
+      assert Map.keys(row["state"]["network"]) == ["eth0"]
+      assert row["state"]["network"]["eth0"] == live_address("10.81.0.4")
+      assert row["config"][@prefix <> "endpoints.pending"] == nil
+    end
+
+    test "an unknown attach or activation cannot publish or replay a running membership",
+         %{context: context, engine: engine, native: native} do
+      id = membership_container(context, engine, native)
+      instance = Container.instance_name(id)
+
+      ScriptedIncus.update(native, &%{&1 | membership_results: [:lost]})
+      assert {503, _} = membership(context, "side", "connect", id)
+      assert_received {:incus, {:change_endpoint, ^instance, :patch, _}}
+      refute_received {:incus, {:change_endpoint, ^instance, _, _}}
+      refute_received {:incus, {:exec, _, _}}
+
+      ScriptedIncus.update(native, fn state ->
+        %{state | exec: fn _, _ -> {:error, :uncertain} end}
+      end)
+
+      assert {503, _} = membership(context, "side", "connect", id)
+      assert_received {:incus, {:change_endpoint, ^instance, :patch, _}}
+
+      assert_received {:incus,
+                       {:exec, ^instance, ["/.opsmaru/init", "network-activate", "eth1", _]}}
+
+      assert {503, _} = membership(context, "side", "connect", id)
+      refute_received {:incus, {:change_endpoint, ^instance, _, _}}
+      assert {200, body} = request(context, "/containers/#{id}/json")
+      refute Map.has_key?(body["NetworkSettings"]["Networks"], "side")
+    end
+
+    test "stopped secondary edits omit live activation and support sparse membership",
+         %{context: context, engine: engine, native: native} do
+      initial = body(~s({"primary":{},"side":{},"third":{}}))
+      id = membership_container(context, engine, native, initial, "Stopped")
+      instance = Container.instance_name(id)
+      assert {200, ""} = membership(context, "side", "disconnect", id)
+      assert {200, first} = request(context, "/containers/#{id}/json")
+      assert Map.keys(first["NetworkSettings"]["Networks"]) == ["primary", "third"]
+
+      assert {200, ""} = membership(context, "side", "connect", id)
+      assert {200, second} = request(context, "/containers/#{id}/json")
+      assert second["NetworkSettings"]["Networks"]["side"]["IPAddress"] == "10.82.0.2"
+
+      assert {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
+      assert Enum.sort(Map.keys(row["devices"])) == ["eth0", "eth2", "eth3"]
+      refute_received {:incus, {:exec, _, _}}
+    end
+
+    test "nested connect keeps its original request and aliases",
+         %{context: context, engine: engine} do
+      path = "/networks/nested_network/connect"
+      body = ~s({"Container":"nested_container", "EndpointConfig":{"Aliases":["db"]}})
+
+      task = Task.async(fn -> request(context, "POST", path, body) end)
+      socket = EngineFixture.accept(engine)
+      {head, ^body, _} = EngineFixture.read_request(socket)
+      assert head =~ "POST #{path} HTTP/1.1"
+      :ok = :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+      :ok = :gen_tcp.close(socket)
+
+      assert {200, ""} = Task.await(task)
+      refute_received {:incus, {:change_endpoint, _, _, _}}
+    end
+
+    test "primary removal, mixed engines, managed DNS and unqualified aliases are refused pre-mutation",
+         %{context: context, engine: engine, native: native} do
+      id = membership_container(context, engine, native)
+      instance = Container.instance_name(id)
+
+      assert {400, _} = membership(context, "primary", "disconnect", id)
+
+      assert {400, _} =
+               membership(context, "side", "connect", id, %{
+                 "EndpointConfig" => %{"Aliases" => ["db"]}
+               })
+
+      assert {400, _} = membership(context, "nested_only", "connect", id)
+
+      mixed = Task.async(fn -> membership(context, "side", "connect", "nested_container") end)
+      serve(engine, "GET /v1.57/containers/nested_container/json HTTP/1.1", "{}")
+      assert {400, %{"message" => message}} = Task.await(mixed)
+      assert message =~ "belongs to the nested engine"
+
+      ScriptedIncus.update(
+        native,
+        &ScriptedIncus.put_file(
+          &1,
+          instance,
+          "/.opsmaru/spec.json",
+          ~s({"version":2,"dns":{"upstreams":[]}})
+        )
+      )
+
+      assert {503, %{"message" => message}} = membership(context, "side", "connect", id)
+      assert message =~ "without managed DNS"
+      refute_received {:incus, {:change_endpoint, _, _, _}}
+    end
+
+    test "a terminal Incus address conflict selects a new automatic address only",
+         %{context: context, engine: engine, native: native} do
+      id = membership_container(context, engine, native, body("{}"), "Stopped")
+      instance = Container.instance_name(id)
+
+      automatic =
+        {:error,
+         %Error{
+           kind: :native,
+           http_status: 409,
+           message: ~s(IP address "10.82.0.2" already defined on another NIC)
+         }}
+
+      ScriptedIncus.update(native, &%{&1 | membership_results: [automatic]})
+      assert {200, ""} = membership(context, "side", "connect", id)
+
+      assert_received {:incus,
+                       {:change_endpoint, ^instance, :patch,
+                        %{"devices" => %{"eth1" => %{"ipv4.address" => "10.82.0.2"}}}}}
+
+      assert_received {:incus,
+                       {:change_endpoint, ^instance, :patch,
+                        %{"devices" => %{"eth1" => %{"ipv4.address" => "10.82.0.3"}}}}}
+
+      refute_received {:incus, {:change_endpoint, ^instance, _, _}}
+
+      requested =
+        {:error,
+         %Error{
+           kind: :native,
+           http_status: 409,
+           message: ~s(IP address "10.83.0.9" already defined on another NIC)
+         }}
+
+      ScriptedIncus.update(native, &%{&1 | membership_results: [requested]})
+
+      assert {409, _} =
+               membership(context, "third", "connect", id, %{
+                 "EndpointConfig" => %{"IPAMConfig" => %{"IPv4Address" => "10.83.0.9"}}
+               })
+
+      assert_received {:incus, {:change_endpoint, ^instance, :patch, _}}
+      refute_received {:incus, {:change_endpoint, ^instance, _, _}}
+    end
+
+    test "concurrent stopped joins claim distinct IPv4 addresses",
+         %{context: context, engine: engine, native: native} do
+      first = membership_container(context, engine, native, body("{}"), "Stopped")
+      second = membership_container(context, engine, native, body("{}"), "Stopped")
+
+      tasks =
+        for id <- [first, second],
+            do: Task.async(fn -> membership(context, "side", "connect", id) end)
+
+      assert Enum.map(tasks, &Task.await/1) == [{200, ""}, {200, ""}]
+
+      ips =
+        for id <- [first, second] do
+          assert {200, result} = request(context, "/containers/#{id}/json")
+          result["NetworkSettings"]["Networks"]["side"]["IPAddress"]
+        end
+
+      assert Enum.sort(ips) == ["10.82.0.2", "10.82.0.3"]
+    end
+  end
+
+  defp membership_container(
+         context,
+         engine,
+         native,
+         create_body \\ body("{}"),
+         status \\ "Running"
+       ) do
+    task = Task.async(fn -> create(context, create_body) end)
+    serve_image(engine)
+    assert {:ok, 201, %{"Id" => id}} = Task.await(task)
+    instance = Container.instance_name(id)
+
+    ScriptedIncus.update(native, fn state ->
+      ScriptedIncus.put_instance(state, instance, fn row ->
+        row = put_in(row["config"][@prefix <> "init"], Target.digests()["aarch64"])
+        row = Map.put(row, "status", status)
+
+        Map.put(row, "state", %{"pid" => 112, "network" => %{"eth0" => live_address("10.81.0.4")}})
+      end)
+    end)
+
+    id
+  end
+
+  defp live_address(ip) do
+    %{
+      "state" => "up",
+      "addresses" => [
+        %{"family" => "inet", "scope" => "global", "netmask" => "24", "address" => ip}
+      ]
+    }
+  end
+
+  defp set_active(native, instance, interface, ip) do
+    ScriptedIncus.update(native, fn state ->
+      ScriptedIncus.put_instance(state, instance, fn row ->
+        put_in(row["state"]["network"][interface], live_address(ip))
+      end)
+    end)
+  end
+
+  defp membership(context, network, action, id, fields \\ %{}) do
+    body = Map.put(fields, "Container", id) |> Jason.encode!()
+    request(context, "POST", "/networks/#{network}/#{action}", body)
+  end
+
   defp create(context, body),
     do: Lifecycle.create(context, EngineFixture.AllowHost, %{}, body, "1.57", deadline())
 
@@ -406,19 +656,23 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
     ~s({"Image":"fixture","Cmd":["/fixture"],"HostConfig":{"NetworkMode":"primary"},"NetworkingConfig":{"EndpointsConfig":#{endpoints}}})
   end
 
-  defp request(context, path) do
+  defp request(context, path), do: request(context, "GET", path, "")
+
+  defp request(context, method, path, body) do
     native = context.target.native
     native = put_in(native.init["aarch64"].sha256, Target.digests()["aarch64"])
     target = %{context.target | native: native}
     context = %{context | target: target, capabilities: %{context.capabilities | target: target}}
 
     response =
-      "GET"
-      |> Test.conn(path, "")
+      method
+      |> Test.conn(path, body)
+      |> Conn.put_req_header("content-type", "application/json")
       |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
       |> Plug.call(Plug.init(host: EngineFixture.AllowHost, stream_timeout: 4_000))
 
-    {response.status, Jason.decode!(response.resp_body)}
+    {response.status,
+     if(response.resp_body == "", do: "", else: Jason.decode!(response.resp_body))}
   end
 
   defp leave_own_record(native, id, devices) do
