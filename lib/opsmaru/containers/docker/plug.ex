@@ -417,7 +417,14 @@ if Code.ensure_loaded?(Plug.Conn) do
       with {:ok, query} <- Listing.list_query(conn.query_string),
            {:ok, 200, nested} when is_list(nested) <- engine(admission, "GET", target, deadline),
            {:ok, native} <-
-             Listing.entries(admission.context, containers, query, admission.maximum, deadline) do
+             Listing.entries(
+               admission.context,
+               containers,
+               query,
+               admission.maximum,
+               admission.version,
+               deadline
+             ) do
         json(conn, admission, 200, Listing.merge(nested, native, query))
       else
         {:ok, status, body} -> json(conn, admission, status, body)
