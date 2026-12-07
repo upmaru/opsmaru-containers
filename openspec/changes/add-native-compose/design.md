@@ -208,7 +208,7 @@ For restarts of the Incus host, a created `always` container starts with `boot.a
 
 `POST /containers/{id}/attach` with stdin, and attach to a TTY container, run an Incus exec of `/.opsmaru/init attach` with the exec's TTY when the container has one. That process connects to the socket and relays the streams; `POST /containers/{id}/resize` reaches it through the Incus control channel, as exec resize does. Detach keys are handled by the library on the client stream, as dockerd does. `StdinOnce` closes the child's stdin when the first attach ends.
 
-Output from a TTY container is also written to the log records as stdout, so `docker logs` works as it does for Docker's TTY containers.
+The shim writes TTY output to the log records as stdout. Docker logs and log followers send those selected bytes as an unframed HTTP stream. Non-TTY logs keep Docker's multiplexed framing.
 
 **Attach before start.** `docker run -it` and `compose run` send attach, then start, then wait. An Incus exec needs a running instance, so the attach cannot reach the socket when it arrives. The library therefore:
 
