@@ -44,6 +44,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       NetworkCreate,
       NetworkRemove,
       Networks,
+      Volumes,
       Wait
     }
 
@@ -52,7 +53,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     @chunk_bytes 65_536
     @max_checked_body 1_048_576
-    @guarded_paths ["/containers/create", "/volumes/create", "/exec/{name:.*}/start"]
+    @guarded_paths ["/containers/create", "/exec/{name:.*}/start"]
     @exchange_key {__MODULE__, :exchange}
     @guard_key {__MODULE__, :guard}
 
@@ -238,6 +239,20 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp serve_native({:network, network}, conn, admission, _deadline),
       do: json(conn, admission, 200, Networks.response(network))
 
+    defp serve_native({:volume_list, volumes}, conn, admission, deadline),
+      do: volume_list(conn, admission, volumes, deadline)
+
+    defp serve_native({:volume_prune, volumes}, conn, admission, deadline),
+      do: volume_prune(conn, admission, volumes, deadline)
+
+    defp serve_native({:volume, :inspect, volume}, conn, admission, _deadline),
+      do: reply(conn, admission, Volumes.inspect_volume(admission.context, volume))
+
+    defp serve_native({:volume, :remove, volume}, conn, admission, deadline) do
+      force? = Volumes.force?(conn.query_string)
+      reply(conn, admission, Volumes.remove(admission.context, volume, deadline, force?))
+    end
+
     defp serve_native({:native, container}, conn, admission, deadline),
       do: native(conn, admission, container, deadline)
 
@@ -266,6 +281,18 @@ if Code.ensure_loaded?(Plug.Conn) do
 
         {:network_create, conn, bytes, :nested} ->
           nested_network_create(conn, admission, bytes, now() + options.stream)
+
+        {:volume_create, conn, fields} ->
+          deadline = now() + options.stream
+
+          reply(
+            conn,
+            admission,
+            Volumes.create(admission.context, fields, admission.maximum, deadline)
+          )
+
+        {:nested_volume_create, conn, bytes, name} ->
+          nested_volume_create(conn, admission, bytes, name, now() + options.stream)
 
         {:native_create, conn, body} ->
           query = URI.decode_query(conn.query_string)
@@ -297,6 +324,46 @@ if Code.ensure_loaded?(Plug.Conn) do
       case NetworkCreate.check_nested(admission.context, bytes, relay_request, deadline) do
         {:error, _, _} = error -> reply(conn, admission, error)
         conn -> conn
+      end
+    end
+
+    defp nested_volume_create(conn, admission, bytes, name, deadline) do
+      relay_request = fn ->
+        relay(conn, admission, bytes, {:length, byte_size(bytes)}, deadline)
+      end
+
+      case Volumes.check_nested(admission.context, name, relay_request, deadline) do
+        {:error, _, _} = error -> reply(conn, admission, error)
+        conn -> conn
+      end
+    end
+
+    defp volume_list(conn, admission, volumes, deadline) do
+      target = append_query(admission.path, conn.query_string)
+
+      with {:ok, entries} <- Volumes.entries(admission.context, volumes, conn.query_string),
+           {:ok, 200, nested} <- engine(admission, "GET", target, deadline),
+           {:ok, result} <- Volumes.merge(nested, entries) do
+        json(conn, admission, 200, result)
+      else
+        {:ok, status, body} -> json(conn, admission, status, body)
+        {:error, status, message} -> reply(conn, admission, {:error, status, message})
+        {:error, :engine} -> error(conn, 502, "Docker engine connection failed", :upstream_failed)
+      end
+    end
+
+    defp volume_prune(conn, admission, volumes, deadline) do
+      target = append_query(admission.path, conn.query_string)
+
+      with {:ok, candidates} <-
+             Volumes.prune_candidates(volumes, conn.query_string, admission.version),
+           {:ok, 200, nested} <- engine(admission, "POST", target, deadline),
+           {:ok, result} <- Volumes.prune(admission.context, candidates, nested, deadline) do
+        json(conn, admission, 200, result)
+      else
+        {:ok, status, body} -> json(conn, admission, status, body)
+        {:error, status, message} -> reply(conn, admission, {:error, status, message})
+        {:error, :engine} -> error(conn, 502, "Docker engine connection failed", :upstream_failed)
       end
     end
 
@@ -698,6 +765,19 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
+    defp prepare_body(
+           conn,
+           host,
+           request,
+           %{route: %{"path" => "/volumes/create"}} = admission,
+           deadline
+         ) do
+      with {:ok, bytes, conn} <- read_checked_body(conn),
+           _ <- Exchange.request_bytes(current_exchange(), byte_size(bytes)) do
+        volume_body(conn, host, request, admission, bytes, deadline)
+      end
+    end
+
     defp prepare_body(conn, host, request, %{route: %{"path" => path}} = admission, deadline)
          when path in @guarded_paths do
       with {:ok, bytes, conn} <- read_checked_body(conn),
@@ -713,6 +793,21 @@ if Code.ensure_loaded?(Plug.Conn) do
       case request_framing(conn) do
         {:error, _, _} = failure -> failure
         framing -> {:ok, conn, :stream, framing}
+      end
+    end
+
+    defp volume_body(conn, host, request, admission, bytes, deadline) do
+      if Volumes.configured?(admission.context),
+        do: selected_volume_body(conn, host, request, admission, bytes, deadline),
+        else: checked_body(conn, host, request, admission, bytes, deadline)
+    end
+
+    defp selected_volume_body(conn, host, request, admission, bytes, deadline) do
+      with {:ok, fields} <- BindPolicy.volume_fields(bytes) do
+        case EngineSelection.select(host, request, admission, bytes, deadline) do
+          :native -> {:volume_create, conn, fields}
+          :nested -> {:nested_volume_create, conn, bytes, fields["name"]}
+        end
       end
     end
 

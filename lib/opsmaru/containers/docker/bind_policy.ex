@@ -20,6 +20,20 @@ defmodule Opsmaru.Containers.Docker.BindPolicy do
 
   def apply(_, _, body, _), do: {:ok, body}
 
+  def volume_fields(body) do
+    with {:ok, decoded} <- Jason.decode(body, objects: :ordered_objects),
+         {:ok, object} <- object(decoded),
+         :ok <- no_driver_options(field(object, "driveropts")) do
+      {:ok, Map.new(object.values, fn {name, value} -> {String.downcase(name), plain(value)} end)}
+    else
+      {:error, 400, _} = error -> error
+      _ -> invalid()
+    end
+  end
+
+  defp plain(%OrderedObject{values: fields}), do: Map.new(fields)
+  defp plain(value), do: value
+
   defp inspect_body(body, transform) do
     with {:ok, decoded} <- Jason.decode(body, objects: :ordered_objects),
          {:ok, object} <- object(decoded),

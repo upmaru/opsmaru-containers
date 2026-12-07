@@ -43,7 +43,7 @@ defmodule Opsmaru.Containers.Native.RoutingTest do
     refute_received {:incus, _}
   end
 
-  test "reserved Compose routes relay to nested without looking up native objects", %{
+  test "events and volumes without configured storage relay to nested unchanged", %{
     engine: engine,
     context: context
   } do
@@ -56,8 +56,13 @@ defmodule Opsmaru.Containers.Native.RoutingTest do
           {"PUT", "/volumes/web", ~s({"Spec":{}})},
           {"DELETE", "/volumes/web", ""}
         ] do
-      assert %{"class" => "nested", "native" => %{"class" => "reserved"}} =
-               Route.match(method, path)
+      assert %{"class" => "nested", "native" => %{"class" => class}} = Route.match(method, path)
+
+      assert class ==
+               if(path == "/events",
+                 do: "reserved",
+                 else: if(method == "PUT", do: "refused", else: "translated")
+               )
 
       task = request(context, method, path, body)
       {head, forwarded_body} = serve(engine, 200, ~s({"fixture":"nested"}))

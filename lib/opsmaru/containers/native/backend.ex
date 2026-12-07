@@ -91,7 +91,7 @@ defmodule Opsmaru.Containers.Native.Incus do
   @moduledoc false
   @behaviour Opsmaru.Containers.Native.Backend
 
-  alias Opsmaru.Containers.Native.Container
+  alias Opsmaru.Containers.Native.{Container, Volume}
   alias Opsmaru.Incus
 
   alias Opsmaru.Incus.{
@@ -209,6 +209,66 @@ defmodule Opsmaru.Containers.Native.Incus do
     with {:ok, client} <- scope(client, deadline),
          {:ok, %Response{metadata: models}} <- Incus.call(client, "GetImages", %{}) do
       {:ok, Enum.map(models, fn %Model{data: data} -> data end)}
+    end
+  end
+
+  def list_volumes(client, pool, deadline) do
+    with {:ok, client} <- volume_client(client, pool, deadline),
+         {:ok, %Response{metadata: models}} <-
+           Incus.call(client, "GetStoragePoolVolumes", %{"pool" => pool}),
+         {:ok, volumes} <- observe_volumes(models, client.connection.project) do
+      {:ok, Enum.reverse(volumes)}
+    end
+  end
+
+  def get_volume(client, pool, incus_name, deadline) do
+    with {:ok, client} <- volume_client(client, pool, deadline) do
+      read_volume(client, pool, incus_name)
+    end
+  end
+
+  # Incus can expose a database row before the driver creates the backing.
+  # A positive usage read goes through the storage driver rather than the row.
+  def volume_backed?(client, pool, incus_name, deadline) do
+    with true <- Volume.incus_name?(incus_name),
+         {:ok, client} <- volume_client(client, pool, deadline),
+         {:ok, %Response{metadata: %Model{data: %{"usage" => %{"used" => bytes}}}}} <-
+           Incus.call(client, "GetStoragePoolVolumeState", volume_args(pool, incus_name)) do
+      is_integer(bytes) and bytes > 0
+    else
+      _ -> false
+    end
+  end
+
+  # Each create submits the caller's prepared Incus key once. The caller can
+  # observe that same key after an uncertain response without issuing a POST.
+  def create_volume(client, pool, %Volume{} = volume, deadline) do
+    with true <- Volume.incus_name?(volume.incus_name),
+         {:ok, client} <- volume_client(client, pool, deadline) do
+      client
+      |> Incus.call("CreateStoragePoolVolume", %{"pool" => pool},
+        body: Volume.create_body(volume)
+      )
+      |> volume_mutation(client)
+    else
+      false -> {:error, :invalid_volume_identity}
+      {:error, _} = error -> error
+    end
+  end
+
+  def delete_volume(client, pool, %Volume{} = volume, deadline) do
+    with {:ok, client} <- volume_client(client, pool, deadline),
+         {:ok, observed} <- read_volume(client, pool, volume.incus_name),
+         true <- Volume.same_identity?(volume, observed),
+         [] <- observed.used_by,
+         {:ok, client} <- scope(client, deadline) do
+      client
+      |> Incus.call("DeleteStoragePoolVolume", volume_args(pool, volume.incus_name))
+      |> volume_mutation(client)
+    else
+      false -> {:error, :invalid_volume_identity}
+      [_ | _] -> {:error, :in_use}
+      {:error, _} = error -> error
     end
   end
 
@@ -555,6 +615,68 @@ defmodule Opsmaru.Containers.Native.Incus do
     SFTP.close(session)
     :ok
   end
+
+  # A project without local custom volumes would resolve these calls to default.
+  defp volume_client(%Incus{connection: %{project: project}} = client, pool, deadline)
+       when is_binary(project) and project not in ["", "default"] and
+              is_binary(pool) and byte_size(pool) > 0 do
+    with {:ok, client} <- scope(client, deadline),
+         {:ok, %Response{metadata: %Model{data: data}}} <-
+           Incus.call(client, "GetProject", %{"name" => project}),
+         %{"name" => ^project, "config" => %{"features.storage.volumes" => "true"}} <- data do
+      scope(client, deadline)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :isolated_volume_project_required}
+    end
+  end
+
+  defp volume_client(_, _, _), do: {:error, :isolated_volume_project_required}
+
+  defp observe_volumes(models, project),
+    do: Enum.reduce_while(models, {:ok, []}, &observe_volume(&1, &2, project))
+
+  defp observe_volume(%Model{data: data}, {:ok, volumes}, project) do
+    case Volume.observe(data, project) do
+      {:ok, %Volume{incus_name: key, name: name} = volume} ->
+        if Volume.key(name) == key,
+          do: {:cont, {:ok, [volume | volumes]}},
+          else: {:halt, {:error, :invalid_volume_identity}}
+
+      :foreign ->
+        {:cont, {:ok, volumes}}
+
+      {:error, _} = error ->
+        {:halt, error}
+    end
+  end
+
+  defp read_volume(client, pool, name) do
+    with true <- Volume.incus_name?(name),
+         {:ok, %Response{metadata: %Model{data: %{"name" => ^name} = data}}} <-
+           Incus.call(client, "GetStoragePoolVolume", volume_args(pool, name)),
+         {:ok, volume} <- Volume.observe(data, client.connection.project) do
+      {:ok, volume}
+    else
+      {:error, %Error{kind: :native, http_status: 404}} -> {:error, :not_found}
+      :foreign -> {:error, :unowned_volume}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_volume_identity}
+    end
+  end
+
+  defp volume_args(pool, name), do: %{"pool" => pool, "volType" => "custom", "name" => name}
+
+  defp volume_mutation({:ok, %Response{type: "sync"}}, _), do: :ok
+
+  defp volume_mutation(
+         {:error,
+          %Error{kind: :native, http_status: 400, message: "The storage volume is still in use"}},
+         _
+       ),
+       do: {:error, :in_use}
+
+  defp volume_mutation(result, client), do: result |> await(client) |> ok()
 
   defp scope(client, deadline) do
     case remaining(deadline) do

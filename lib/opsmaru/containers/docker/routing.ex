@@ -4,7 +4,15 @@ defmodule Opsmaru.Containers.Docker.Routing do
   # classification, or a reserved native route keeps the nested relay.
 
   alias Opsmaru.Containers.Docker.Route
-  alias Opsmaru.Containers.Native.{Names, NetworkCreate, NetworkRemove, Networks, Resolver}
+
+  alias Opsmaru.Containers.Native.{
+    Names,
+    NetworkCreate,
+    NetworkRemove,
+    Networks,
+    Resolver,
+    Volumes
+  }
 
   @type t ::
           :nested
@@ -14,6 +22,9 @@ defmodule Opsmaru.Containers.Docker.Routing do
           | {:network_prune, [map()]}
           | {:network_remove, map()}
           | {:network, map()}
+          | {:volume, atom(), map()}
+          | {:volume_list, [map()]}
+          | {:volume_prune, [map()]}
           | {:native, Opsmaru.Containers.Native.Container.t()}
           | {:native_exec, Opsmaru.Containers.Native.Container.t(), String.t()}
           | {:error, pos_integer(), String.t()}
@@ -55,11 +66,44 @@ defmodule Opsmaru.Containers.Docker.Routing do
     end
   end
 
+  def route(%{route: %{"path" => "/volumes/create"}}, _, _), do: :nested
+
+  def route(%{route: %{"path" => path}} = admission, _, deadline)
+      when path in ["/volumes", "/volumes/prune"] do
+    if Volumes.configured?(admission.context),
+      do: route_volume_collection(path, admission.context, deadline),
+      else: :nested
+  end
+
+  def route(%{route: %{"path" => "/volumes/{name:.*}"} = route} = admission, _, deadline) do
+    reference = Route.reference(route, admission.decoded_path)
+
+    with {:ok, volume} <- Volumes.lookup(admission.context, reference, deadline) do
+      route_volume(volume, route)
+    end
+  end
+
   def route(%{route: %{"path" => path}} = admission, raw_query, deadline) do
     with {:ok, containers} <- Resolver.containers(admission.context, deadline) do
       route(path, containers, admission, raw_query, deadline)
     end
   end
+
+  defp route_volume_collection(path, context, deadline) do
+    case {path, Volumes.list(context, deadline)} do
+      {_, {:ok, []}} -> :nested
+      {"/volumes", {:ok, volumes}} -> {:volume_list, volumes}
+      {"/volumes/prune", {:ok, volumes}} -> {:volume_prune, volumes}
+      {_, error} -> error
+    end
+  end
+
+  defp route_volume(nil, _), do: :nested
+  defp route_volume(volume, %{"method" => "GET"}), do: {:volume, :inspect, volume}
+  defp route_volume(volume, %{"method" => "DELETE"}), do: {:volume, :remove, volume}
+
+  defp route_volume(_, %{"native" => %{"class" => "refused", "reason" => reason}}),
+    do: {:error, 501, "native engine: #{reason}"}
 
   defp route_network_read_or_refusal(%{"path" => path}, networks, _, _)
        when path in ["/networks", "/networks/"] do
