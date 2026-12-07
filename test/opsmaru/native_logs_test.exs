@@ -126,6 +126,40 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       assert Logs.timestamp(@t + 5) =~ ~r/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000000005Z\z/
     end
 
+    test "TTY records are raw stdout, including timestamped and empty slices", %{
+      context: context,
+      native: native
+    } do
+      tty_job(native, "Stopped", run_record(1, 0))
+
+      conn = logs(context, "job", "stdout=1&stderr=1")
+      assert conn.status == 200
+      assert Conn.get_resp_header(conn, "content-type") == ["application/vnd.docker.raw-stream"]
+      assert conn.resp_body == "terminal\r\n"
+
+      selected = logs(context, "job", "stdout=1&timestamps=1&tail=1")
+      assert selected.resp_body == Logs.timestamp(@t) <> " terminal\r\n"
+
+      empty = logs(context, "job", "stderr=1")
+      assert empty.status == 200
+      assert Conn.get_resp_header(empty, "content-type") == ["application/vnd.docker.raw-stream"]
+      assert empty.resp_body == ""
+    end
+
+    test "legacy non-TTY media type still carries multiplexed frames", %{context: context} do
+      for version <- ["1.40", "1.41", "1.42"] do
+        expected =
+          if version == "1.42",
+            do: "application/vnd.docker.multiplexed-stream",
+            else: "application/vnd.docker.raw-stream"
+
+        conn = logs(context, "web", "stderr=1", version)
+        assert conn.status == 200
+        assert Conn.get_resp_header(conn, "content-type") == [expected]
+        assert frames(conn.resp_body) == [{2, "two\n"}]
+      end
+    end
+
     test "filters by since and until, and tails records from the end", %{context: context} do
       seconds = div(@t, 1_000_000_000)
 
@@ -209,6 +243,21 @@ defmodule Opsmaru.Containers.Native.LogsTest do
 
       opens = for {:incus, {:sftp_open, @web_instance}} <- messages(), do: :open
       assert length(opens) == 2
+    end
+
+    test "following a TTY streams raw bytes through exit", %{context: context, native: native} do
+      tty_job(native, "Running", restart_record(1, nil, false))
+      task = Task.async(fn -> logs(context, "job", "stdout=1&stderr=1&follow=1") end)
+
+      assert_receive {:incus, {:sftp_open, @job_instance}}
+      assert Task.yield(task, 0) == nil
+      append(native, @job_instance, log(1), [rec(:stdout, 1, @t + 1, "after\r\n")])
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @job_instance, "Stopped"))
+
+      conn = Task.await(task)
+      assert conn.status == 200
+      assert Conn.get_resp_header(conn, "content-type") == ["application/vnd.docker.raw-stream"]
+      assert conn.resp_body == "terminal\r\nafter\r\n"
     end
 
     test "follow closes its session once the run finishes, before the instance stops", %{
@@ -646,9 +695,27 @@ defmodule Opsmaru.Containers.Native.LogsTest do
 
   # -- Helpers --------------------------------------------------------------------
 
-  defp logs(context, name, query) do
+  defp tty_job(native, status, record) do
+    job = instance(@job, "job", status, %{}, %{"Tty" => true})
+
+    ScriptedIncus.update(native, fn state ->
+      instances =
+        Enum.map(state.instances, fn
+          %{"name" => @job_instance} -> job
+          other -> other
+        end)
+
+      %{state | instances: instances}
+      |> put_log(@job_instance, log(1), file([rec(:stdout, 1, @t, "terminal\r\n")]))
+      |> ScriptedIncus.put_file(@job_instance, @record, record)
+    end)
+  end
+
+  defp logs(context, name, query, version \\ nil) do
+    prefix = if version, do: "/v" <> version, else: ""
+
     "GET"
-    |> Test.conn("/containers/#{name}/logs?" <> query)
+    |> Test.conn(prefix <> "/containers/#{name}/logs?" <> query)
     |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
     |> Plug.call(Plug.init(host: EngineFixture.AllowHost, stream_timeout: 5_000))
   end
@@ -790,7 +857,7 @@ defmodule Opsmaru.Containers.Native.LogsTest do
     |> Jason.encode!()
   end
 
-  defp instance(id, name, status, host_config) do
+  defp instance(id, name, status, host_config, config \\ %{}) do
     keys =
       Container.keys(%{
         id: id,
@@ -799,7 +866,7 @@ defmodule Opsmaru.Containers.Native.LogsTest do
         image_id: "sha256:" <> String.duplicate("b", 64),
         image_ref: "busybox",
         labels: %{},
-        config: %{"Path" => "sh", "Args" => [], "HostConfig" => host_config},
+        config: %{"Path" => "sh", "Args" => [], "Config" => config, "HostConfig" => host_config},
         init: "digest",
         autoremove: false
       })
