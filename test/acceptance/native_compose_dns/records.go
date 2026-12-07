@@ -110,6 +110,16 @@ func parseRecords(data []byte) (*recordSet, error) {
 			}
 		}
 	}
+	for reverse, names := range loaded.reverse {
+		// The reverse question has a wire name and two 16-bit fields.
+		size := dnsHeader + len(reverse) + 2 + 4
+		for _, name := range names {
+			size += recordHeader + len(name)
+		}
+		if size > maxTCPMessage {
+			return nil, fmt.Errorf("PTR response for %s exceeds the DNS TCP message limit", reverse)
+		}
+	}
 	return loaded, nil
 }
 

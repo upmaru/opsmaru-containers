@@ -18,11 +18,13 @@ import (
 )
 
 const (
-	dnsHeader    = 12
-	maxMessage   = 4096
-	clientLimit  = 4 * time.Second
-	upstreamWait = 2 * time.Second
-	maxActive    = 32
+	dnsHeader     = 12
+	recordHeader  = 12
+	maxUDPMessage = 4096
+	maxTCPMessage = 65535
+	clientLimit   = 4 * time.Second
+	upstreamWait  = 2 * time.Second
+	maxActive     = 32
 
 	recordA    = 1
 	recordPTR  = 12
@@ -82,13 +84,13 @@ func listenDNS(address string) (net.Listener, net.PacketConn, error) {
 
 func serveUDP(socket net.PacketConn, answer func([]byte, string) []byte) {
 	active := make(chan struct{}, maxActive)
-	var buffer [maxMessage + 1]byte
+	var buffer [maxUDPMessage + 1]byte
 	for {
 		size, address, err := socket.ReadFrom(buffer[:])
 		if err != nil {
 			return
 		}
-		if size > maxMessage {
+		if size > maxUDPMessage {
 			continue
 		}
 		select {
@@ -122,7 +124,7 @@ func serveTCP(listener net.Listener, answer func([]byte, string) []byte) {
 					if err := conn.SetDeadline(time.Now().Add(clientLimit)); err != nil {
 						return
 					}
-					packet, err := readTCP(conn)
+					packet, err := readTCP(conn, maxUDPMessage)
 					if err != nil {
 						return
 					}
@@ -145,7 +147,7 @@ type question struct {
 }
 
 func parseQuestion(packet []byte) (question, bool) {
-	if len(packet) < dnsHeader+5 || len(packet) > maxMessage ||
+	if len(packet) < dnsHeader+5 || len(packet) > maxUDPMessage ||
 		binary.BigEndian.Uint16(packet[2:4])&0xf800 != 0 ||
 		binary.BigEndian.Uint16(packet[4:6]) != 1 ||
 		binary.BigEndian.Uint32(packet[6:10]) != 0 {
@@ -217,13 +219,13 @@ func localReply(packet []byte, q question, data [][]byte, transport string) []by
 	response := responseHeader(packet, q, 0)
 	rand.Shuffle(len(data), func(i, j int) { data[i], data[j] = data[j], data[i] })
 
-	limit := maxMessage
+	limit := maxTCPMessage
 	if transport == "udp" {
 		limit = 512
 	}
 	count := uint16(0)
 	for _, record := range data {
-		if len(response)+12+len(record) > limit {
+		if len(response)+recordHeader+len(record) > limit {
 			response[2] |= 2 // TC: retry on TCP for the full answer.
 			break
 		}
@@ -250,16 +252,18 @@ func forward(packet []byte, address, transport string) ([]byte, error) {
 		return nil, err
 	}
 	var response []byte
+	limit := maxUDPMessage
 	if transport == "tcp" {
+		limit = maxTCPMessage
 		if err := writeTCP(conn, packet); err != nil {
 			return nil, err
 		}
-		response, err = readTCP(conn)
+		response, err = readTCP(conn, limit)
 	} else {
 		if _, err := conn.Write(packet); err != nil {
 			return nil, err
 		}
-		buffer := make([]byte, maxMessage+1)
+		buffer := make([]byte, limit+1)
 		var size int
 		size, err = conn.Read(buffer)
 		response = buffer[:size]
@@ -267,20 +271,20 @@ func forward(packet []byte, address, transport string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(response) < dnsHeader || len(response) > maxMessage ||
+	if len(response) < dnsHeader || len(response) > limit ||
 		response[0] != packet[0] || response[1] != packet[1] || response[2]&0x80 == 0 {
 		return nil, errors.New("invalid upstream reply")
 	}
 	return response, nil
 }
 
-func readTCP(r io.Reader) ([]byte, error) {
+func readTCP(r io.Reader, limit int) ([]byte, error) {
 	var prefix [2]byte
 	if _, err := io.ReadFull(r, prefix[:]); err != nil {
 		return nil, err
 	}
 	size := int(binary.BigEndian.Uint16(prefix[:]))
-	if size < dnsHeader || size > maxMessage {
+	if size < dnsHeader || size > limit {
 		return nil, fmt.Errorf("DNS TCP message length %d is out of bounds", size)
 	}
 	packet := make([]byte, size)
@@ -289,6 +293,9 @@ func readTCP(r io.Reader) ([]byte, error) {
 }
 
 func writeTCP(w io.Writer, packet []byte) error {
+	if len(packet) < dnsHeader || len(packet) > maxTCPMessage {
+		return fmt.Errorf("DNS TCP message length %d is out of bounds", len(packet))
+	}
 	frame := binary.BigEndian.AppendUint16(make([]byte, 0, len(packet)+2), uint16(len(packet)))
 	frame = append(frame, packet...)
 	_, err := w.Write(frame)

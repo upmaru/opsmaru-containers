@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -141,7 +142,7 @@ func TestInvalidQuestionsAndTruncatedUDP(t *testing.T) {
 	compressed[dnsHeader] = 0xc0
 	multiple := slices.Clone(clean)
 	multiple[5] = 2
-	for _, packet := range [][]byte{invalid, compressed, multiple, clean[:13], make([]byte, maxMessage+1)} {
+	for _, packet := range [][]byte{invalid, compressed, multiple, clean[:13], make([]byte, maxUDPMessage+1)} {
 		if _, ok := parseQuestion(packet); ok {
 			t.Fatalf("accepted malformed question of %d bytes", len(packet))
 		}
@@ -162,10 +163,60 @@ func TestInvalidQuestionsAndTruncatedUDP(t *testing.T) {
 		t.Fatalf("TCP flags %x, answers %d; want all 32 without TC", tcp[2:4], got)
 	}
 	var frame [2]byte
-	binary.BigEndian.PutUint16(frame[:], maxMessage+1)
-	if _, err := readTCP(bytes.NewReader(frame[:])); err == nil {
+	binary.BigEndian.PutUint16(frame[:], maxUDPMessage+1)
+	if _, err := readTCP(bytes.NewReader(frame[:]), maxUDPMessage); err == nil {
 		t.Fatal("accepted oversized TCP frame")
 	}
+}
+
+func TestLargePTRRetriesOverTCP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dns.json")
+	data, names := ptrAliases(t, 32)
+	writeFile(t, path, string(data))
+	gate := startFixture(t, (responder{file: &recordFile{path: path}}).answer)
+	packet := testQuery("20.2.0.192.in-addr.arpa", recordPTR)
+	udp := exchange(t, gate, "udp", packet)
+	if len(udp) > 512 || udp[2]&2 == 0 {
+		t.Fatalf("UDP reply length %d, flags %x; want TC within 512 bytes", len(udp), udp[2:4])
+	}
+	tcp := exchange(t, gate, "tcp", packet)
+	if len(tcp) <= maxUDPMessage || tcp[2]&2 != 0 {
+		t.Fatalf("TCP reply length %d, flags %x; want full answer without TC", len(tcp), tcp[2:4])
+	}
+	answers := answerData(t, packet, tcp)
+	for i, name := range answers {
+		answers[i] = decodeTestName(t, name)
+	}
+	assertRecords(t, answers, names)
+}
+
+func TestRejectsPTRBeyondTCPMessageLimit(t *testing.T) {
+	fitting, _ := ptrAliases(t, 251)
+	if _, err := parseRecords(fitting); err != nil {
+		t.Fatalf("rejected records that fit in one TCP message: %v", err)
+	}
+	oversized, _ := ptrAliases(t, 252)
+	if _, err := parseRecords(oversized); err == nil {
+		t.Fatal("accepted records that exceed the maximum PTR response size")
+	}
+}
+
+func ptrAliases(t *testing.T, count int) ([]byte, []string) {
+	t.Helper()
+	label := strings.Repeat("a", 60)
+	tail := strings.Repeat("."+label, 3)
+	names := make([]string, 0, count)
+	records := make(map[string][]string, count)
+	for i := range count {
+		name := fmt.Sprintf("%s%03d%s", label, i, tail)
+		names = append(names, name)
+		records[name] = []string{"192.0.2.20"}
+	}
+	built, err := json.Marshal(map[string]any{"version": 1, "records": records})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return built, names
 }
 
 type forwarded struct {
