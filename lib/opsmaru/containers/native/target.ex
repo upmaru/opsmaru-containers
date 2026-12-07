@@ -47,6 +47,7 @@ defmodule Opsmaru.Containers.Native.Target do
   @min_log_size 4_096
   @max_log_files 10_000
   @default_log %{max_size: 20_971_520, max_files: 5}
+  @default_ports 49_153..60_999
 
   @enforce_keys [:client, :init]
   # `backend` is the module making Incus calls. Tests replace it.
@@ -54,6 +55,8 @@ defmodule Opsmaru.Containers.Native.Target do
     :client,
     :init,
     :network_registry,
+    :storage_pool,
+    ports: @default_ports,
     log: @default_log,
     backend: Opsmaru.Containers.Native.Incus
   ]
@@ -66,6 +69,8 @@ defmodule Opsmaru.Containers.Native.Target do
           init: %{architecture() => shim()},
           log: log(),
           network_registry: NetworkRegistry.t() | nil,
+          storage_pool: String.t() | nil,
+          ports: Range.t(),
           backend: module()
         }
 
@@ -83,6 +88,10 @@ defmodule Opsmaru.Containers.Native.Target do
     * `:network_registry` - optional trusted Incus client for the same
       backend's `default` project. Supply it only for a restricted workload
       project whose native network access the host has explicitly enabled.
+    * `:storage_pool` - the optional Incus storage pool for native volumes.
+      It must be a nonempty pool name if provided.
+    * `:ports` - an ascending, contiguous range within 1–65535 for ephemeral
+      published ports. Defaults to 49153–60999.
   """
   @spec new(Incus.t(), %{architecture() => Path.t()}, keyword()) ::
           {:ok, t()} | {:error, term()}
@@ -108,14 +117,43 @@ defmodule Opsmaru.Containers.Native.Target do
 
   def build(%Incus{} = client, init, digests, options)
       when is_map(init) and map_size(init) > 0 and is_list(options) do
+    storage_pool = Keyword.get(options, :storage_pool)
+    ports = Keyword.get(options, :ports, @default_ports)
+
     with {:ok, log} <- log_option(Keyword.get(options, :log, %{})),
+         :ok <- validate_storage_pool(storage_pool),
+         :ok <- validate_ports(ports),
          {:ok, registry} <- NetworkRegistry.new(Keyword.get(options, :network_registry), client),
          {:ok, verified} <- verify_all(init, digests) do
-      {:ok, %__MODULE__{client: client, init: verified, log: log, network_registry: registry}}
+      {:ok,
+       %__MODULE__{
+         client: client,
+         init: verified,
+         log: log,
+         network_registry: registry,
+         storage_pool: storage_pool,
+         ports: ports
+       }}
     end
   end
 
   def build(_, _, _, _), do: {:error, :invalid_native_target}
+
+  defp validate_storage_pool(nil), do: :ok
+
+  defp validate_storage_pool(pool) when is_binary(pool) and byte_size(pool) > 0 do
+    if String.valid?(pool) and String.trim(pool) == pool,
+      do: :ok,
+      else: {:error, {:invalid_native_storage_pool, pool}}
+  end
+
+  defp validate_storage_pool(pool), do: {:error, {:invalid_native_storage_pool, pool}}
+
+  defp validate_ports(%Range{first: first, last: last, step: 1})
+       when first in 1..65_535 and last in 1..65_535 and first <= last,
+       do: :ok
+
+  defp validate_ports(ports), do: {:error, {:invalid_native_ports, ports}}
 
   defp verify_all(init, digests) do
     Enum.reduce_while(init, {:ok, %{}}, fn {architecture, path}, {:ok, verified} ->
@@ -188,6 +226,8 @@ defmodule Opsmaru.Containers.Native.Target do
           init: init,
           log: log,
           network_registry: registry,
+          storage_pool: storage_pool,
+          ports: ports,
           backend: backend
         },
         %Incus{
@@ -196,11 +236,16 @@ defmodule Opsmaru.Containers.Native.Target do
         }
       )
       when is_map(init) and map_size(init) > 0 and is_atom(backend) and not is_nil(backend) do
-    is_binary(project) and project != "" and project != nested_project and log?(log) and
+    is_binary(project) and project != "" and project != nested_project and
+      valid_options?(log, storage_pool, ports) and
       Enum.all?(init, &verified?/1) and NetworkRegistry.valid?(registry, workload)
   end
 
   def valid?(_, _), do: false
+
+  defp valid_options?(log, storage_pool, ports) do
+    log?(log) and validate_storage_pool(storage_pool) == :ok and validate_ports(ports) == :ok
+  end
 
   defp verified?({architecture, %{path: path, sha256: digest}}) when is_binary(path),
     do: Map.get(@digests, architecture) == digest and Path.type(path) == :absolute
