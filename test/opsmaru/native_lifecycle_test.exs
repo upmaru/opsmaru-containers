@@ -709,7 +709,7 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       assert %RunRecord{run: 3, exit_code: 3} = RunRecord.parse(record(3, ago(1), 3))
 
       for bad <- [
-            ~s({"version":2,"run":1,"started_at":"2026-01-01T00:00:00Z"}),
+            ~s({"version":3,"run":1,"started_at":"2026-01-01T00:00:00Z"}),
             ~s({"version":1,"run":0,"started_at":"2026-01-01T00:00:00Z"}),
             ~s({"version":1,"run":1,"started_at":"yesterday"}),
             ~s({"version":1,"run":1,"started_at":"2026-01-01T00:00:00Z","exit_code":300}),

@@ -22,6 +22,11 @@ Everything is under `/.opsmaru`, a root-owned directory with mode 0700.
 
 ### `spec.json` (written by the library)
 
+The library currently writes version 1. This shim also accepts version 2 of
+the common process configuration, with the same defaults and validation.
+Additional version 2 fields become available as their runtime behavior is
+implemented. Unknown versions and fields fail startup.
+
 ```json
 {
   "version": 1,
@@ -56,6 +61,9 @@ Everything is under `/.opsmaru`, a root-owned directory with mode 0700.
 
 Each write replaces the file atomically: a synced temporary file is renamed over it, then the directory is synced.
 
+- Init writes the version from the spec. Version 1 keeps the format above. Version 2 adds
+  `restarting`, `restart_count`, and `attach_timeout` with defaults of false, 0, and false.
+  Both readers accept either version. The count must be an unsigned 32-bit integer.
 - `run` is one more than the previous record's, or one more than the newest run in the logs if that is higher.
 - Init writes the file once after the process starts, without `finished_at`, then again when the process exits.
 - A process killed by a signal has `exit_code` 128 plus the signal number, and `signal` set.
@@ -127,8 +135,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `acf55d2d29170f9859db50588b7e8c49ba8945babafc7c5a3274d0d8fda5fae0` |
-| linux/arm64 | `4b6c39806692cef8ab39a943d3d1e45ef8bad6efcd56ac3ce2303a5ebb5d79a3` |
+| linux/amd64 | `c910167880334c54018eea5fc818096d5e3454287ec82dc8c9f10482fb65eee2` |
+| linux/arm64 | `b9a26333737f2d3b580dc70f289e9fa23068cbdf09d9767db72c9e6ff8cf68df` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 

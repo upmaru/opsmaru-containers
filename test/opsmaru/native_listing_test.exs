@@ -38,7 +38,7 @@ defmodule Opsmaru.Containers.Native.ListingTest do
              RunRecord.parse(Jason.encode!(valid))
 
     for invalid <- [
-          %{valid | "version" => 2},
+          %{valid | "version" => 3},
           %{valid | "run" => 0},
           %{valid | "started_at" => "now"},
           %{valid | "exit_code" => 300},
@@ -50,6 +50,34 @@ defmodule Opsmaru.Containers.Native.ListingTest do
     end
 
     assert RunRecord.parse("not json") == :malformed
+  end
+
+  test "version 2 reads the new state fields and bounds their values" do
+    base = %{"run" => 1, "started_at" => "2026-11-27T10:00:00Z"}
+    fields = %{"restarting" => true, "restart_count" => 2, "attach_timeout" => true}
+    v2 = Map.put(base, "version", 2)
+
+    assert %RunRecord{version: 1, restarting: false, restart_count: 0, attach_timeout: false} =
+             RunRecord.parse(Jason.encode!(Map.put(base, "version", 1)))
+
+    assert %RunRecord{version: 2, restarting: false, restart_count: 0, attach_timeout: false} =
+             RunRecord.parse(Jason.encode!(v2))
+
+    assert %RunRecord{version: 2, restarting: true, restart_count: 2, attach_timeout: true} =
+             RunRecord.parse(Jason.encode!(Map.merge(v2, fields)))
+
+    for invalid <- [
+          %{"restart_count" => -1},
+          %{"restart_count" => 4_294_967_296},
+          %{"restarting" => nil},
+          %{"attach_timeout" => 1},
+          %{"unknown" => true}
+        ] do
+      assert RunRecord.parse(Jason.encode!(Map.merge(v2, invalid))) == :malformed
+    end
+
+    assert RunRecord.parse(Jason.encode!(v2) <> String.duplicate(" ", RunRecord.limit())) ==
+             :malformed
   end
 
   test "until takes RFC 3339 times, Unix seconds and durations" do

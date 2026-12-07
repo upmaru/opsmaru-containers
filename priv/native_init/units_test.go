@@ -20,17 +20,24 @@ func TestSpecDefaultsAndValidation(t *testing.T) {
 		spec.Log.MaxSize != defaultLogSize || spec.Log.MaxFiles != defaultLogKeep {
 		t.Fatalf("defaults not applied: %+v", spec)
 	}
+	v2, err := parseSpec([]byte(`{"version":2,"argv":["/bin/true"]}`))
+	if err != nil || v2.Version != formatV2 || v2.Cwd != spec.Cwd ||
+		v2.StopSignal != spec.StopSignal || v2.Log != spec.Log {
+		t.Fatalf("unexpected V2 defaults: %+v, %v", v2, err)
+	}
 
 	invalid := map[string]string{
-		"version":         `{"version":2,"argv":["x"]}`,
-		"empty argv":      `{"version":1,"argv":[]}`,
-		"unknown field":   `{"version":1,"argv":["x"],"tty":true}`,
-		"relative cwd":    `{"version":1,"argv":["x"],"cwd":"tmp"}`,
-		"bad signal":      `{"version":1,"argv":["x"],"stop_signal":"SIGNOPE"}`,
-		"bad driver":      `{"version":1,"argv":["x"],"log":{"driver":"syslog"}}`,
-		"tiny rotation":   `{"version":1,"argv":["x"],"log":{"max_size":10}}`,
-		"env without key": `{"version":1,"argv":["x"],"env":["=x"]}`,
-		"trailing":        `{"version":1,"argv":["x"]} {}`,
+		"version":                `{"version":3,"argv":["x"]}`,
+		"empty argv":             `{"version":1,"argv":[]}`,
+		"unknown field":          `{"version":1,"argv":["x"],"tty":true}`,
+		"unimplemented V2 field": `{"version":2,"argv":["x"],"tty":true}`,
+		"relative cwd":           `{"version":1,"argv":["x"],"cwd":"tmp"}`,
+		"bad signal":             `{"version":1,"argv":["x"],"stop_signal":"SIGNOPE"}`,
+		"bad driver":             `{"version":1,"argv":["x"],"log":{"driver":"syslog"}}`,
+		"tiny rotation":          `{"version":1,"argv":["x"],"log":{"max_size":10}}`,
+		"env without key":        `{"version":1,"argv":["x"],"env":["=x"]}`,
+		"trailing":               `{"version":1,"argv":["x"]} {}`,
+		"trailing delimiter":     `{"version":2,"argv":["x"]} ]`,
 	}
 	for name, input := range invalid {
 		if _, err := parseSpec([]byte(input)); err == nil {
@@ -50,15 +57,19 @@ func TestSpecDefaultsAndValidation(t *testing.T) {
 func TestRunRecordIsReplacedAtomically(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "run.json")
-	if err := writeRun(path, RunRecord{Run: 1, Pid: 5, StartedAt: "a"}); err != nil {
+	if err := writeRun(path, RunRecord{Version: formatV1, Run: 1, Pid: 5, StartedAt: "a"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeRun(path, RunRecord{Run: 1, Pid: 5, StartedAt: "a", FinishedAt: ptr("b"), ExitCode: ptr(3)}); err != nil {
+	if err := writeRun(path, RunRecord{Version: formatV1, Run: 1, Pid: 5, StartedAt: "a", FinishedAt: ptr("b"), ExitCode: ptr(3)}); err != nil {
 		t.Fatal(err)
 	}
 	record, err := readRun(path)
 	if err != nil || record.Run != 1 || *record.ExitCode != 3 || *record.FinishedAt != "b" || record.Version != 1 {
 		t.Fatalf("record %+v err %v", record, err)
+	}
+	wire, err := os.ReadFile(path)
+	if err != nil || string(wire) != `{"version":1,"run":1,"pid":5,"started_at":"a","finished_at":"b","exit_code":3,"signal":null,"oom_killed":false,"error":null}`+"\n" {
+		t.Fatalf("V1 wire changed: %q, %v", wire, err)
 	}
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 1 {
@@ -69,6 +80,33 @@ func TestRunRecordIsReplacedAtomically(t *testing.T) {
 	}
 	if _, err := readRun(path); err == nil {
 		t.Error("malformed record accepted")
+	}
+}
+
+func TestV2RunRecordFieldsAreTypedAndDefaulted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "run.json")
+	want := RunRecord{Version: formatV2, Run: 9, StartedAt: "start", Restarting: true,
+		RestartCount: 8, AttachTimeout: true}
+	if err := writeRun(path, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readRun(path)
+	if err != nil || got != want {
+		t.Fatalf("record %+v, err %v", got, err)
+	}
+
+	v2 := `{"version":2,"run":9,"started_at":"start"`
+	got, err = parseRun([]byte(v2 + "}"))
+	if err != nil || got.Restarting || got.RestartCount != 0 || got.AttachTimeout {
+		t.Fatalf("defaults %+v, err %v", got, err)
+	}
+	for _, bad := range []string{
+		`,"restarting":null}`, `,"restart_count":-1}`, `,"restart_count":4294967296}`,
+		`,"attach_timeout":"true"}`, `,"extra":true}`,
+	} {
+		if _, err := parseRun([]byte(v2 + bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
 	}
 }
 

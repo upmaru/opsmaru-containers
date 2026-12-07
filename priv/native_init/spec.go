@@ -11,13 +11,15 @@ import (
 )
 
 const (
+	formatV1       = 1
+	formatV2       = 2
 	specLimit      = 1 << 20
 	minLogSize     = 4096
 	defaultLogSize = 20 << 20
 	defaultLogKeep = 5
 )
 
-// Spec is /.opsmaru/spec.json, version 1.
+// Spec is the common configuration in both supported versions of /.opsmaru/spec.json.
 type Spec struct {
 	Version    int      `json:"version"`
 	Argv       []string `json:"argv"`
@@ -47,19 +49,27 @@ func loadSpec(path string) (Spec, error) {
 
 func parseSpec(data []byte) (Spec, error) {
 	var spec Spec
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&spec); err != nil {
-		return Spec{}, fmt.Errorf("parse spec: %w", err)
-	}
-	if decoder.More() {
-		return Spec{}, errors.New("parse spec: trailing data")
+	if err := decodeStrict(data, &spec); err != nil {
+		return spec, fmt.Errorf("parse spec: %w", err)
 	}
 	return spec, spec.validate()
 }
 
+func decodeStrict(data []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
 func (spec *Spec) validate() error {
-	if spec.Version != 1 {
+	if spec.Version != formatV1 && spec.Version != formatV2 {
 		return fmt.Errorf("spec version %d is not supported", spec.Version)
 	}
 	if len(spec.Argv) == 0 || spec.Argv[0] == "" {
