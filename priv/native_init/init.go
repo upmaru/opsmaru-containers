@@ -142,6 +142,12 @@ func runInitWithDNS(paths Paths, system System, startDNS func(string, []netip.Ad
 		Files: []*os.File{devNull, stdoutW, stderrW},
 		Sys:   &syscall.SysProcAttr{Credential: credential},
 	})
+	// The probe grace period begins when the workload has started, after
+	// the exec acknowledgement rather than before process setup.
+	var healthStarted time.Time
+	if spec.Healthcheck != nil && err == nil {
+		healthStarted = time.Now()
+	}
 	devNull.Close()
 	stdoutW.Close()
 	stderrW.Close()
@@ -159,6 +165,11 @@ func runInitWithDNS(paths Paths, system System, startDNS func(string, []netip.Ad
 	if err := writeRun(paths.Run, record); err != nil {
 		warn("write run record: %v", err)
 	}
+	var health *healthMonitor
+	if spec.Healthcheck != nil {
+		health = startHealth(*spec.Healthcheck, filepath.Join(paths.State, "health.json"), run, healthStarted,
+			spec.Cwd, env, credential)
+	}
 
 	calls := make(chan controlCall)
 	if listener, err := serveControl(paths.Control, calls); err != nil {
@@ -170,13 +181,23 @@ func runInitWithDNS(paths Paths, system System, startDNS func(string, []netip.Ad
 
 	current := &child{pid: process.Pid}
 	killNow := make(chan struct{}, 1)
-	reap(current)
+	reapChildren := func() {
+		var auxiliary *child
+		if probe := health.activeProbe(); probe != nil {
+			auxiliary = &probe.child
+		}
+		reap(current, auxiliary)
+		if !current.exited {
+			health.collect()
+		}
+	}
+	reapChildren()
 	for !current.exited {
 		select {
 		case received := <-signals:
 			switch received {
 			case syscall.SIGCHLD:
-				reap(current)
+				reapChildren()
 			case syscall.SIGTERM:
 				stopSignal, _ := parseSignal(spec.StopSignal)
 				_ = syscall.Kill(current.pid, stopSignal)
@@ -187,12 +208,20 @@ func runInitWithDNS(paths Paths, system System, startDNS func(string, []netip.Ad
 			call.reply <- control(current, spec, call.request, killNow)
 		case <-killNow:
 			_ = syscall.Kill(current.pid, syscall.SIGKILL)
+		case <-health.events():
+			probe := health.activeProbe()
+			reapChildren()
+			// The fired timer may belong to a probe that has just exited.
+			if !current.exited && probe == health.activeProbe() {
+				health.tick()
+			}
 		}
 	}
 	if current.killTime != nil {
 		current.killTime.Stop()
 	}
 	finished := time.Now()
+	health.close(signals)
 
 	deadline := time.Now().Add(drainTimeout)
 	for _, c := range copiers {
@@ -245,7 +274,7 @@ func cwdError(cwd string, err error) error {
 }
 
 // reap collects every exited descendant; the shim is their subreaper.
-func reap(current *child) {
+func reap(current, auxiliary *child) {
 	for {
 		var status syscall.WaitStatus
 		pid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
@@ -255,9 +284,12 @@ func reap(current *child) {
 		if err != nil || pid <= 0 {
 			return
 		}
-		if pid == current.pid && (status.Exited() || status.Signaled()) {
-			current.exited = true
-			current.status = status
+		if status.Exited() || status.Signaled() {
+			if pid == current.pid {
+				current.exited, current.status = true, status
+			} else if auxiliary != nil && pid == auxiliary.pid {
+				auxiliary.exited, auxiliary.status = true, status
+			}
 		}
 	}
 }

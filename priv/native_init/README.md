@@ -42,6 +42,15 @@ forwards other queries to the configured upstreams. Generated resolver-file
 mounting and writing this configuration from Docker requests are separate
 Native Compose tasks.
 
+An optional version 2 `healthcheck` also accepts a Docker `test` array.
+`["CMD", "check", "arg"]` runs that command directly, and
+`["CMD-SHELL", "check"]` runs it through `/bin/sh -c`. Omit `healthcheck` or
+set its `test` to `["NONE"]` to disable probing. The probe runs with the
+workload's user, groups, working directory and environment. `interval`,
+`timeout`, `start_period` and `start_interval` are nanoseconds. Missing or
+zero settings use Docker's defaults of 30 s, 30 s, 0 and 5 s, respectively.
+Positive durations must be at least 1 ms. The default `retries` is 3.
+
 ```json
 {
   "version": 1,
@@ -85,6 +94,32 @@ Each write replaces the file atomically: a synced temporary file is renamed over
 - A process that could not start has no `pid` and has an `error`.
 - `oom_killed` is true when the cgroup's `memory.events` `oom_kill` count rose during the run.
 - Log records are synced before the final record is written. So once a record has `finished_at`, every log record of that run is on disk.
+
+### `state/health.json` (written by init when configured)
+
+```json
+{"version": 2, "run": 3, "status": "starting", "failing_streak": 0, "log": []}
+```
+
+Each active health configuration gets an atomic, mode-0600 record, reset at
+start and updated after each probe. Its `run` matches `run.json`. Readers
+must confirm that the current run has a health check and that the numbers
+match. `status` is `starting`, `healthy` or `unhealthy`. `log` keeps the five
+most recent results in chronological order. A result has UTC `start` and
+`end`, an integer `exit_code` and combined `output`. Launch errors and
+timeouts use exit code -1. Probe output keeps the first 4,096 bytes with
+`...` for overflow. The record stays within 128 KiB even with JSON escaping.
+
+Probes run one at a time and the next delay starts after each result.
+`start_interval` applies while the state is `starting` and the start period
+has time remaining. A failure is ignored for the streak if it began in that
+period while still `starting`. A success resets the streak. Timeout and
+workload exit terminate the active probe's process group. Init bounds the
+output drain if a completed probe leaves the output pipe open.
+
+The version 1 producer remains in use. Compose projection and coordination
+with Incus pause and resume are separate tasks. Custom image shells are
+outside the current `/bin/sh -c` contract.
 
 ### `logs/NNNNNNNNNN.log` (written by init)
 
@@ -150,8 +185,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `6bec98350d92573d8db9f715a8a0d8fc514a3a5b59dae89b499a5ef025c5ee4d` |
-| linux/arm64 | `7974cb254e05eab227ce87a487a71e1185f5899dacd9b342de042178c2808db8` |
+| linux/amd64 | `45e488e34ee6d508a1924e5ed1ba00b51b8e0b8aa5be57c9c5ef79fb20bfee4d` |
+| linux/arm64 | `ed8b189a75997d8855318de549887b7be77fbcb143f4aec3b491b1db1fd61a11` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 
