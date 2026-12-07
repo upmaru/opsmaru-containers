@@ -1,0 +1,174 @@
+package main
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+const (
+	maxFile      = 256 << 10
+	maxNames     = 512
+	maxAddresses = 32
+)
+
+type recordFile struct {
+	path string
+
+	mutex   sync.Mutex
+	stamp   os.FileInfo
+	current *recordSet
+}
+
+type recordSet struct {
+	names   map[string][]netip.Addr
+	reverse map[string][][]byte
+}
+
+// Reuse the current immutable record set until the file changes. A bad
+// replacement cannot erase the last valid set. Comparing file identity
+// detects a same-size atomic replacement even if timestamps are equal.
+func (f *recordFile) reload() (*recordSet, error) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+
+	info, err := os.Stat(f.path)
+	if err != nil {
+		return f.current, err
+	}
+	if f.stamp != nil && os.SameFile(info, f.stamp) &&
+		info.Size() == f.stamp.Size() && info.ModTime().Equal(f.stamp.ModTime()) {
+		return f.current, nil
+	}
+
+	file, err := os.OpenFile(f.path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return f.current, err
+	}
+	defer file.Close()
+	info, err = file.Stat()
+	if err != nil {
+		return f.current, err
+	}
+	f.stamp = info
+	if !info.Mode().IsRegular() || info.Size() > maxFile {
+		return f.current, fmt.Errorf("DNS records must be a regular file no larger than %d bytes", maxFile)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxFile+1))
+	if err != nil {
+		return f.current, err
+	}
+	if len(data) > maxFile {
+		return f.current, fmt.Errorf("DNS records exceed %d bytes", maxFile)
+	}
+	loaded, err := parseRecords(data)
+	if err == nil {
+		f.current = loaded
+	}
+	return f.current, err
+}
+
+func parseRecords(data []byte) (*recordSet, error) {
+	var file struct {
+		Version int                 `json:"version"`
+		Records map[string][]string `json:"records"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil, err
+	}
+	if file.Version != 1 || file.Records == nil || len(file.Records) > maxNames {
+		return nil, fmt.Errorf("expected version 1 and a records object with at most %d names", maxNames)
+	}
+	loaded := &recordSet{names: make(map[string][]netip.Addr), reverse: make(map[string][][]byte)}
+	for spelling, addresses := range file.Records {
+		name := strings.ToLower(strings.TrimSuffix(spelling, "."))
+		wire, err := encodeName(name)
+		if err != nil {
+			return nil, fmt.Errorf("record %q: %w", spelling, err)
+		}
+		if _, duplicate := loaded.names[name]; duplicate || len(addresses) == 0 || len(addresses) > maxAddresses {
+			return nil, fmt.Errorf("record %q: duplicate name or invalid address count", spelling)
+		}
+		seen := make(map[netip.Addr]bool)
+		for _, address := range addresses {
+			addr, err := netip.ParseAddr(address)
+			if err != nil || addr.Zone() != "" {
+				return nil, fmt.Errorf("record %q: invalid IP address", spelling)
+			}
+			addr = addr.Unmap()
+			if !seen[addr] {
+				seen[addr] = true
+				loaded.names[name] = append(loaded.names[name], addr)
+				reverse := reverseName(addr)
+				loaded.reverse[reverse] = append(loaded.reverse[reverse], wire)
+			}
+		}
+	}
+	return loaded, nil
+}
+
+func encodeName(name string) ([]byte, error) {
+	if len(name) == 0 || len(name) > 253 {
+		return nil, fmt.Errorf("invalid DNS name length")
+	}
+	var wire []byte
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return nil, fmt.Errorf("invalid DNS label length")
+		}
+		for i := range len(label) {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return nil, fmt.Errorf("invalid DNS label character")
+			}
+		}
+		wire = append(wire, byte(len(label)))
+		wire = append(wire, label...)
+	}
+	return append(wire, 0), nil
+}
+
+func reverseName(addr netip.Addr) string {
+	if addr.Is4() {
+		bytes := addr.As4()
+		return fmt.Sprintf("%d.%d.%d.%d.in-addr.arpa", bytes[3], bytes[2], bytes[1], bytes[0])
+	}
+	bytes := addr.As16()
+	encoded := hex.EncodeToString(bytes[:])
+	var name strings.Builder
+	for i := len(encoded) - 1; i >= 0; i-- {
+		name.WriteByte(encoded[i])
+		name.WriteByte('.')
+	}
+	name.WriteString("ip6.arpa")
+	return name.String()
+}
+
+func (r *recordSet) lookup(q question) ([][]byte, bool) {
+	if r == nil || q.class != classIN {
+		return nil, false
+	}
+	switch q.kind {
+	case recordPTR:
+		names, found := r.reverse[q.name]
+		// Only the answer order is shuffled. The record data stays immutable.
+		return append([][]byte(nil), names...), found
+	case recordA, recordAAAA:
+		addresses, found := r.names[q.name]
+		var data [][]byte
+		for _, address := range addresses {
+			if address.Is4() == (q.kind == recordA) {
+				data = append(data, address.AsSlice())
+			}
+		}
+		return data, found
+	default:
+		return nil, false
+	}
+}

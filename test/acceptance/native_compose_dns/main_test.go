@@ -1,0 +1,306 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLocalRecordsAndForwarding(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dns.json")
+	writeFile(t, path, `{"version":1,"records":{"service":["192.0.2.20","192.0.2.21","192.0.2.20","2001:db8::20"],"peer-alias":["192.0.2.20"]}}`)
+	received := make(chan forwarded, 4)
+	upstream := startFixture(t, func(packet []byte, transport string) []byte {
+		received <- forwarded{packet: packet, transport: transport}
+		q, _ := parseQuestion(packet)
+		if q.name == "peer.incus" {
+			return localReply(packet, q, [][]byte{{192, 0, 2, 30}}, transport)
+		}
+		return responseHeader(packet, q, 3) // NXDOMAIN
+	})
+	gate := startFixture(t, (responder{file: &recordFile{path: path}, upstream: upstream}).answer)
+
+	for _, transport := range []string{"udp", "tcp"} {
+		t.Run(transport, func(t *testing.T) {
+			packet := testQuery("SeRvIcE", recordA)
+			data := answerData(t, packet, exchange(t, gate, transport, packet))
+			assertRecords(t, data, []string{"192.0.2.20", "192.0.2.21"})
+
+			packet = testQuery("service", recordAAAA)
+			data = answerData(t, packet, exchange(t, gate, transport, packet))
+			assertRecords(t, data, []string{"2001:db8::20"})
+
+			packet = testQuery("20.2.0.192.in-addr.arpa", recordPTR)
+			data = answerData(t, packet, exchange(t, gate, transport, packet))
+			for i, encoded := range data {
+				data[i] = decodeTestName(t, encoded)
+			}
+			assertRecords(t, data, []string{"peer-alias", "service"})
+
+			packet = testQuery("peer-alias", recordAAAA)
+			response := exchange(t, gate, transport, packet)
+			if len(answerData(t, packet, response)) != 0 {
+				t.Fatalf("unexpected AAAA answer for an IPv4-only local name")
+			}
+
+			// Exercise a matching upstream response with an opaque EDNS OPT
+			// record in the query as well as a negative answer.
+			packet = testQuery("peer.incus", recordA)
+			binary.BigEndian.PutUint16(packet[10:12], 1)
+			packet = append(packet, 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0)
+			data = answerData(t, packet, exchange(t, gate, transport, packet))
+			assertRecords(t, data, []string{"192.0.2.30"})
+			assertForwarded(t, received, transport, packet)
+
+			packet = testQuery("isolated-alias", recordA)
+			response = exchange(t, gate, transport, packet)
+			if response[3]&15 != 3 {
+				t.Fatalf("expected upstream NXDOMAIN for isolated alias, got %x", response)
+			}
+			assertForwarded(t, received, transport, packet)
+		})
+	}
+}
+
+func TestGoResolverAndAtomicReload(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dns.json")
+	writeFile(t, path, `{"version":1,"records":{"service":["192.0.2.20","2001:db8::20"]}}`)
+	file := &recordFile{path: path}
+	gate := startFixture(t, (responder{file: file}).answer)
+
+	resolve := func(transport string) *net.Resolver {
+		return &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, transport, gate)
+			},
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	direct := resolve("udp")
+	assertAddress := func(r *net.Resolver, family, want string) {
+		t.Helper()
+		result, err := r.LookupNetIP(ctx, family, "service.")
+		if err != nil || !slices.Equal(result, []netip.Addr{netip.MustParseAddr(want)}) {
+			t.Fatalf("LookupNetIP(%s) = %v, %v; want %s", family, result, err, want)
+		}
+	}
+
+	assertAddress(direct, "ip4", "192.0.2.20")
+	assertAddress(resolve("tcp"), "ip6", "2001:db8::20")
+	if names, err := resolve("tcp").LookupAddr(ctx, "2001:db8::20"); err != nil ||
+		!slices.Equal(names, []string{"service."}) {
+		t.Fatalf("LookupAddr(IPv6) = %v, %v; want service.", names, err)
+	}
+
+	first, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(dir, "new.json")
+	writeFile(t, next, `{"version":1,"records":{"service":["192.0.2.21","2001:db8::21"]}}`)
+	if err := os.Chtimes(next, first.ModTime(), first.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	replaceFile := func() {
+		t.Helper()
+		if err := os.Rename(next, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replaceFile()
+	assertAddress(direct, "ip4", "192.0.2.21")
+	assertAddress(resolve("tcp"), "ip6", "2001:db8::21")
+
+	for _, invalid := range []string{"{", strings.Repeat(" ", maxFile+1)} {
+		writeFile(t, next, invalid)
+		replaceFile()
+		assertAddress(direct, "ip4", "192.0.2.21")
+	}
+	writeFile(t, next, `{"version":1,"records":{"service":["192.0.2.22","2001:db8::22"]}}`)
+	replaceFile()
+	assertAddress(direct, "ip4", "192.0.2.22")
+}
+
+func TestInvalidQuestionsAndTruncatedUDP(t *testing.T) {
+	clean := testQuery("service", recordAAAA)
+	invalid := slices.Clone(clean)
+	invalid[2] |= 0x80 // A response is not a query.
+	compressed := slices.Clone(clean)
+	compressed[dnsHeader] = 0xc0
+	multiple := slices.Clone(clean)
+	multiple[5] = 2
+	for _, packet := range [][]byte{invalid, compressed, multiple, clean[:13], make([]byte, maxMessage+1)} {
+		if _, ok := parseQuestion(packet); ok {
+			t.Fatalf("accepted malformed question of %d bytes", len(packet))
+		}
+	}
+
+	q, _ := parseQuestion(clean)
+	records := make([][]byte, 32)
+	for i := range records {
+		addr := netip.MustParseAddr(fmt.Sprintf("2001:db8::%x", i+1))
+		records[i] = addr.AsSlice()
+	}
+	udp := localReply(clean, q, slices.Clone(records), "udp")
+	if len(udp) > 512 || udp[2]&2 == 0 {
+		t.Fatalf("UDP reply length %d, flags %x; want TC within 512 bytes", len(udp), udp[2:4])
+	}
+	tcp := localReply(clean, q, records, "tcp")
+	if got := binary.BigEndian.Uint16(tcp[6:8]); tcp[2]&2 != 0 || got != 32 {
+		t.Fatalf("TCP flags %x, answers %d; want all 32 without TC", tcp[2:4], got)
+	}
+	var frame [2]byte
+	binary.BigEndian.PutUint16(frame[:], maxMessage+1)
+	if _, err := readTCP(bytes.NewReader(frame[:])); err == nil {
+		t.Fatal("accepted oversized TCP frame")
+	}
+}
+
+type forwarded struct {
+	packet    []byte
+	transport string
+}
+
+func assertForwarded(t *testing.T, calls <-chan forwarded, transport string, packet []byte) {
+	t.Helper()
+	select {
+	case call := <-calls:
+		if call.transport != transport || !bytes.Equal(call.packet, packet) {
+			t.Fatalf("forwarded %s %x; want unchanged %s %x", call.transport, call.packet, transport, packet)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("did not reach the explicit upstream")
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startFixture(t *testing.T, answer func([]byte, string) []byte) string {
+	t.Helper()
+	tcp, udp, err := listenDNS("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		tcp.Close()
+		udp.Close()
+	})
+	go serveUDP(udp, answer)
+	go serveTCP(tcp, answer)
+	return tcp.Addr().String()
+}
+
+func exchange(t *testing.T, address, transport string, packet []byte) []byte {
+	t.Helper()
+	response, err := forward(packet, address, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func testQuery(name string, kind uint16) []byte {
+	packet := make([]byte, dnsHeader)
+	binary.BigEndian.PutUint16(packet, 0x1234)
+	packet[2] = 1 // Recursion desired.
+	packet[5] = 1
+	for label := range strings.SplitSeq(name, ".") {
+		packet = append(packet, byte(len(label)))
+		packet = append(packet, label...)
+	}
+	packet = append(packet, 0)
+	packet = binary.BigEndian.AppendUint16(packet, kind)
+	return binary.BigEndian.AppendUint16(packet, classIN)
+}
+
+func answerData(t *testing.T, query, reply []byte) []string {
+	t.Helper()
+	q, ok := parseQuestion(query)
+	if !ok || len(reply) < q.end {
+		t.Fatalf("short response: %x", reply)
+	}
+	if !bytes.Equal(query[dnsHeader:q.end], reply[dnsHeader:q.end]) {
+		t.Fatal("response changed the question")
+	}
+	if rcode := reply[3] & 15; rcode != 0 {
+		t.Fatalf("expected successful answer, got rcode %d", rcode)
+	}
+	count := binary.BigEndian.Uint16(reply[6:8])
+	data := make([]string, 0, count)
+	offset := q.end
+	for range count {
+		if offset+12 > len(reply) {
+			t.Fatal("short answer record")
+		}
+		record := reply[offset:]
+		if record[0] != 0xc0 || record[1] != dnsHeader ||
+			binary.BigEndian.Uint16(record[2:4]) != q.kind ||
+			binary.BigEndian.Uint16(record[4:6]) != classIN ||
+			binary.BigEndian.Uint32(record[6:10]) != 600 {
+			t.Fatalf("unexpected answer header: %x", record[:12])
+		}
+		size := int(binary.BigEndian.Uint16(record[10:12]))
+		offset += 12
+		if offset+size > len(reply) {
+			t.Fatal("short record data")
+		}
+		value := reply[offset : offset+size]
+		offset += size
+		if q.kind == recordPTR {
+			data = append(data, string(value))
+		} else {
+			addr, valid := netip.AddrFromSlice(value)
+			if !valid {
+				t.Fatalf("invalid address: %x", value)
+			}
+			data = append(data, addr.String())
+		}
+	}
+	if offset != len(reply) {
+		t.Fatal("unexpected extra response data")
+	}
+	return data
+}
+
+func decodeTestName(t *testing.T, data string) string {
+	t.Helper()
+	var parts []string
+	for len(data) > 1 {
+		size := int(data[0])
+		if size == 0 || size >= len(data) {
+			t.Fatalf("invalid wire name: %x", data)
+		}
+		parts = append(parts, data[1:1+size])
+		data = data[1+size:]
+	}
+	if data != "\x00" {
+		t.Fatal("unterminated wire name")
+	}
+	return strings.Join(parts, ".")
+}
+
+func assertRecords(t *testing.T, got, want []string) {
+	t.Helper()
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("records %v ; want %v", got, want)
+	}
+}
