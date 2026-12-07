@@ -13,9 +13,9 @@ defmodule Opsmaru.Containers.Native.HealthRecord do
 
   # The stored Docker config authorizes the extra read. An unconfigured
   # container can have an obsolete health file or one supplied by its image.
-  def read(native, container, record, deadline, runtime_started_at \\ nil) do
+  def read(native, container, record, deadline, runtime \\ :observe) do
     if configured?(container) do
-      read_current(native, container, record, runtime_started_at, deadline)
+      read_current(native, container, record, runtime, deadline)
     else
       :none
     end
@@ -30,33 +30,75 @@ defmodule Opsmaru.Containers.Native.HealthRecord do
        when status not in @running,
        do: :none
 
-  defp read_current(native, container, %RunRecord{version: 2} = run, runtime_started_at, deadline) do
-    if current_run?(container, run, runtime_started_at) do
-      case native.backend.read_file(native.client, container.instance, @path, @limit, deadline) do
-        {:ok, bytes} -> parse(bytes, run.run)
-        {:error, :not_found} -> :pending
-        {:error, reason} when reason in [:too_large, :not_a_file] -> :malformed
-        {:error, _} -> :unavailable
-      end
-    else
-      :pending
-    end
+  defp read_current(
+         native,
+         %{status: status} = container,
+         %RunRecord{version: 2, finished_at: nil, pid: pid} = run,
+         runtime,
+         deadline
+       )
+       when status in @running and is_integer(pid) do
+    read_running(native, container, run, runtime, deadline)
   end
+
+  defp read_current(
+         native,
+         %{status: status} = container,
+         %RunRecord{version: 2} = run,
+         _,
+         deadline
+       )
+       when status not in @running,
+       do: read_file(native, container, run, deadline)
 
   defp read_current(_, %{status: status}, :missing, _, _) when status not in @running, do: :none
   defp read_current(_, _, _, _, _), do: :pending
 
-  defp current_run?(%{status: status}, run, runtime_started_at) when status in @running do
-    is_nil(run.finished_at) and is_integer(run.pid) and
-      started_with_runtime?(run.started_at, runtime_started_at)
+  # The guest's workload PID and the appliance's Incus init PID are in
+  # different namespaces. Compare the start times, then check the same
+  # appliance PID and start time again before reporting active health.
+  defp read_running(native, container, run, runtime, deadline) do
+    with {:ok, {_, started}} = identity <- runtime_identity(native, container, runtime, deadline),
+         true <- DateTime.compare(run.started_at, started) != :lt,
+         %{} = health <- read_file(native, container, run, deadline),
+         ^identity <- runtime_identity(native, container, :observe, deadline) do
+      health
+    else
+      result when result in [:malformed, :unavailable] -> result
+      _ -> :pending
+    end
   end
 
-  defp current_run?(_, run, _), do: is_integer(run.pid)
+  defp runtime_identity(native, container, :observe, deadline) do
+    case native.backend.instance_state(native.client, container.instance, deadline) do
+      {:ok, state} -> runtime_identity(native, container, state, deadline)
+      _ -> :pending
+    end
+  end
 
-  defp started_with_runtime?(started_at, runtime_started_at) do
-    case utc_time(runtime_started_at) do
-      {:ok, runtime} -> DateTime.compare(started_at, runtime) != :lt
-      _ -> true
+  defp runtime_identity(
+         _,
+         %{status: status},
+         %{"status" => status, "pid" => pid, "started_at" => started_at},
+         _
+       )
+       when is_integer(pid) and pid > 0 do
+    with {:ok, time, _} <- parse_time(started_at),
+         true <- time.year > 1 do
+      {:ok, {pid, time}}
+    else
+      _ -> :pending
+    end
+  end
+
+  defp runtime_identity(_, _, _, _), do: :pending
+
+  defp read_file(native, container, run, deadline) do
+    case native.backend.read_file(native.client, container.instance, @path, @limit, deadline) do
+      {:ok, bytes} -> parse(bytes, run.run)
+      {:error, :not_found} -> :pending
+      {:error, reason} when reason in [:too_large, :not_a_file] -> :malformed
+      {:error, _} -> :unavailable
     end
   end
 
@@ -101,8 +143,8 @@ defmodule Opsmaru.Containers.Native.HealthRecord do
          %{"start" => start, "end" => finish, "exit_code" => code, "output" => output} = entry
        )
        when map_size(entry) == 4 and is_integer(code) and code in -1..255 and is_binary(output) do
-    with {:ok, _} <- utc_time(start),
-         {:ok, _} <- utc_time(finish) do
+    with {:ok, _, 0} <- parse_time(start),
+         {:ok, _, 0} <- parse_time(finish) do
       {:ok, %{"Start" => start, "End" => finish, "ExitCode" => code, "Output" => output}}
     else
       _ -> :malformed
@@ -111,12 +153,8 @@ defmodule Opsmaru.Containers.Native.HealthRecord do
 
   defp log_entry(_), do: :malformed
 
-  defp utc_time(value) when is_binary(value) and byte_size(value) <= 35 do
-    case DateTime.from_iso8601(value) do
-      {:ok, time, 0} -> {:ok, time}
-      _ -> :error
-    end
-  end
+  defp parse_time(value) when is_binary(value) and byte_size(value) <= 35,
+    do: DateTime.from_iso8601(value)
 
-  defp utc_time(_), do: :error
+  defp parse_time(_), do: :error
 end

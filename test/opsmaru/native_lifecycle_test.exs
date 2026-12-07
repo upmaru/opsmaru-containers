@@ -784,11 +784,7 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       refute Map.has_key?(state, "Health")
       assert_received {:incus, {:read_file, ^web, @health}}
 
-      ScriptedIncus.update(native, fn state ->
-        ScriptedIncus.put_instance(state, web, fn row ->
-          Map.put(row, "state", %{"started_at" => DateTime.utc_now() |> DateTime.to_iso8601()})
-        end)
-      end)
+      change_runtime(native, web, %{"pid" => 72, "started_at" => ago(1)})
 
       put_health(native, web, health(3, "healthy"))
       assert {200, %{"State" => state}} = call(context, "GET", "/containers/web/json")
@@ -880,6 +876,60 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
                list_with_nested(context, engine, path <> filter.(["healthy"]))
 
       assert message =~ "health filter"
+    end
+
+    test "listing cannot publish a matching old run from a restarted runtime",
+         %{context: context, engine: engine, native: native} do
+      web = install_health_fixture(native, 3, health(3, "healthy"))
+      path = "/v1.52/containers/json"
+      change_runtime(native, web, %{"pid" => 71, "started_at" => "2026-11-30T19:00:00+07:00"})
+
+      assert {200, [%{"Health" => %{"Status" => "healthy"}}]} =
+               list_with_nested(context, engine, path)
+
+      assert_received {:incus, {:read_file, ^web, @health}}
+      change_runtime(native, web, %{"pid" => 72, "started_at" => ago(1)})
+
+      assert {200, [%{"Status" => status} = entry]} = list_with_nested(context, engine, path)
+      refute status =~ "(healthy)"
+      refute Map.has_key?(entry, "Health")
+      refute_received {:incus, {:read_file, ^web, @health}}
+
+      change_runtime(native, web, %{"pid" => 72})
+      assert {200, [entry]} = list_with_nested(context, engine, path)
+      refute Map.has_key?(entry, "Health")
+      refute_received {:incus, {:read_file, ^web, @health}}
+
+      filter = URI.encode_query(%{"filters" => Jason.encode!(%{"health" => ["healthy"]})})
+
+      assert {503,
+              %{
+                "message" =>
+                  "native engine: the health filter cannot be applied to unconfirmed state"
+              }} =
+               list_with_nested(context, engine, path <> "?" <> filter)
+    end
+
+    test "listing discards health when the runtime restarts during the health read",
+         %{context: context, engine: engine, native: native} do
+      web = install_health_fixture(native, 3, health(3, "healthy"))
+
+      ScriptedIncus.update(native, fn state ->
+        %{
+          state
+          | after_state: fn current ->
+              ScriptedIncus.put_instance(
+                current,
+                web,
+                &Map.put(&1, "state", %{"pid" => 73, "started_at" => ago(1)})
+              )
+            end
+        }
+      end)
+
+      assert {200, [entry]} = list_with_nested(context, engine, "/v1.52/containers/json")
+      assert_received {:incus, {:read_file, ^web, @health}}
+      refute Map.has_key?(entry, "Health")
     end
   end
 
@@ -1039,13 +1089,25 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       |> ScriptedIncus.put_instance(web, fn row ->
         config = Jason.decode!(row["config"][key])
         config = put_in(config["Config"]["Healthcheck"], health_config)
-        put_in(row["config"][key], Jason.encode!(config))
+
+        row
+        |> put_in(["config", key], Jason.encode!(config))
+        |> Map.put("state", %{"pid" => 71, "started_at" => ago(180)})
       end)
       |> ScriptedIncus.put_file(web, @record, run_record)
       |> ScriptedIncus.put_file(web, @health, data)
     end)
 
     web
+  end
+
+  defp change_runtime(native, name, state) do
+    ScriptedIncus.update(
+      native,
+      &ScriptedIncus.put_instance(&1, name, fn row ->
+        Map.put(row, "state", state)
+      end)
+    )
   end
 
   defp health(run, status, streak \\ 0, log \\ []) do

@@ -615,7 +615,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, record} <- record(native, container, deadline),
          :ok <- well_formed(record, container) do
       container = %{container | status: state["status"]}
-      health = HealthRecord.read(native, container, record, deadline, state["started_at"])
+      health = HealthRecord.read(native, container, record, deadline, state)
       inspect_health(container, state, record, health)
     end
   end
