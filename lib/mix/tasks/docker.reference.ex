@@ -94,8 +94,11 @@ defmodule Mix.Tasks.Docker.Reference do
 
   # Planned routes require an explicit inventory entry while their nested
   # relay remains active. A translated or refused classification needs its dispatcher.
-  defp native_scope(%{"path" => path}) when path in ["/events", "/volumes"], do: :reserved
-  defp native_scope(%{"path" => "/volumes/" <> _}), do: :reserved
+  defp native_scope(%{"path" => "/events"}), do: :reserved
+
+  defp native_scope(%{"path" => path})
+       when path in ["/volumes", "/volumes/{name:.*}", "/volumes/create", "/volumes/prune"],
+       do: :active
 
   defp native_scope(%{"path" => path}) do
     if String.starts_with?(path, "/containers") or String.starts_with?(path, "/exec/") or
