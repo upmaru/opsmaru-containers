@@ -12,6 +12,8 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
     * `:images` - image maps, as `GetImages` returns them
     * `:exec` - `fn instance, command -> result end`
     * `:import` - `fn properties, metadata, rootfs_bytes -> result end`
+    * `:before_state_change` - `fn instance, action -> :ok end`, called in the
+      request process before changing the fixture's instance status
     * `:on_state` - `fn instance, action, state -> state end`, run after a
       state change is applied, so a test can play the shim (write a run
       record, stop the instance)
@@ -45,6 +47,7 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       images: [],
       exec: nil,
       import: nil,
+      before_state_change: fn _, _ -> :ok end,
       on_state: fn _, _, state -> state end,
       start_error: nil,
       port_updates: [],
@@ -56,7 +59,8 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       delete_refusals: 0,
       read_failures: 0,
       after_state: & &1,
-      membership_results: []
+      membership_results: [],
+      dns_results: []
     }
 
     {:ok, agent} =
@@ -356,6 +360,7 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
 
   @impl true
   def update_state(client, instance, action, force, _deadline) do
+    :ok = get(client, :before_state_change).(instance, action)
     report(client, {:update_state, instance, action, force})
 
     status = %{
@@ -610,6 +615,28 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   # -- SFTP --------------------------------------------------------------------
+
+  @impl true
+  def replace_dns_records(client, instance, data, _deadline) do
+    report(client, {:replace_dns_records, instance, data})
+
+    Agent.get_and_update(client.server, fn state ->
+      case state.dns_results do
+        [:lost | rest] ->
+          {{:error, :uncertain}, %{state | dns_results: rest}}
+
+        [:lost_after_write | rest] ->
+          written = put_file(state, instance, "/.opsmaru/state/dns.json", data)
+          {{:error, :uncertain}, %{written | dns_results: rest}}
+
+        [:refused | rest] ->
+          {{:error, :dns_rename_refused}, %{state | dns_results: rest}}
+
+        _ ->
+          {:ok, put_file(state, instance, "/.opsmaru/state/dns.json", data)}
+      end
+    end)
+  end
 
   @impl true
   def sftp_open(client, instance, _deadline) do

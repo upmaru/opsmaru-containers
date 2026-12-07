@@ -109,10 +109,11 @@ For a native container on at least one user-defined network, the shim runs a DNS
 
 The library computes each container's records from the endpoints of the networks it is on: each container's Docker name, its 12-hex short ID, and each alias of its endpoint on that network. It pushes the file:
 
-- at create and before each start, as part of the existing pre-start step that closes SFTP sessions (N13);
+- at create and before each start, as part of the existing pre-start step that closes SFTP sessions (N13). A start holds that recipient's DNS lock until it confirms the new run and checks its running DNS records against current peers. This includes changes present in that inventory even if their own refresh expired waiting for the lock. An unconfirmed final publication reports that the container started and its DNS update could not be confirmed;
+- before Docker unpause, after checking the owned instance is still frozen and before resuming it;
 - to every running container on a network after a create, connect, disconnect, rename or remove changes that network's members.
 
-The shim re-reads the file when its modification time changes. A push to a running peer that fails is retried once and then logged, and never fails the request that caused it.
+The shim re-reads the file when its identity, size or modification time changes. A push to a running peer that fails is retried once and then logged, and never fails the request that caused it.
 
 The responder is standard-library Go, like the rest of the shim, and parses only the message forms it answers. Malformed queries are dropped.
 
@@ -287,7 +288,7 @@ Evidence follows N15:
 ## Risks / Trade-offs
 
 - **[The shim grows]** → It now mounts, serves DNS, runs probes and restarts its child. Each is a mode or a loop in the same binary, unit-tested, and the spike gates each before translation starts. A shim bug is still a container bug, as before.
-- **[DNS records are pushed, not served live]** → A peer that is offline when its network changes gets its records at its next start; a failed push to a running peer leaves its records stale until the next change or start. The push is retried once and logged.
+- **[DNS records are pushed, not served live]** → A stopped or paused peer gets current records at its next start or Docker unpause; a failed push to a running peer leaves its records stale until the next change or start. The push is retried once and logged.
 - **[Fan-out writes]** → A membership change writes one file per running container on the network. Compose projects are small; the cost is one files API call each.
 - **[Addresses held while stopped]** → Static addresses mean a network's address range bounds its containers, stopped ones included, as on Docker only for running ones.
 - **[Port ranges are the host's]** → The library sees only the native project's proxy devices. Ports bound by other processes on the Incus host show up as a failed start, not before.

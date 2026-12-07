@@ -27,6 +27,7 @@ defmodule Opsmaru.Containers.Native.Container do
     :base_image,
     :networks,
     :ports,
+    :dns,
     labels: %{},
     config: %{},
     autoremove: false,
@@ -40,6 +41,9 @@ defmodule Opsmaru.Containers.Native.Container do
 
   @doc "The instance config key holding the Docker name."
   def name_key, do: @prefix <> "name"
+
+  @doc false
+  def dns_key, do: @prefix <> "dns"
 
   @doc "The instance config key holding one exec record."
   def exec_key(exec_id), do: @exec_prefix <> exec_id
@@ -104,6 +108,7 @@ defmodule Opsmaru.Containers.Native.Container do
          base_image: config["volatile.base_image"],
          networks: EndpointRecords.networks(data),
          ports: Ports.read(data),
+         dns: config[dns_key()],
          execs: execs(config)
        }}
     else

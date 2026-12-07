@@ -63,6 +63,17 @@ defmodule Opsmaru.Containers.Native.Target do
                     ) || []
                   end)
 
+  @generated_file_digests for line <- String.split(File.read!(@readme), "\n"),
+                              [digest] <-
+                                [
+                                  Regex.run(
+                                    ~r/\ANative generated files V2: `([0-9a-f]{64})`\z/,
+                                    line,
+                                    capture: :all_but_first
+                                  )
+                                ],
+                              do: digest
+
   # The shim's own bounds for rotation (`priv/native_init/spec.go`).
   @min_log_size 4_096
   @max_log_files 10_000
@@ -148,6 +159,13 @@ defmodule Opsmaru.Containers.Native.Target do
 
   def healthchecks?(%{sha256: digest}), do: digest in Map.values(@digests)
   def healthchecks?(_), do: false
+
+  @doc false
+  def generated_files?(%__MODULE__{init: init}),
+    do: Enum.any?(init, fn {_, shim} -> generated_files?(shim) end)
+
+  def generated_files?(%{sha256: digest}), do: digest in @generated_file_digests
+  def generated_files?(_), do: false
 
   @doc false
   # The shipped architecture builds contain the V2 restart supervisor.
