@@ -172,6 +172,14 @@ defmodule Opsmaru.Containers.Native.Target do
   def generated_files?(_), do: false
 
   @doc false
+  # The shipped architecture builds contain the V2 restart supervisor.
+  def restart_policies?(%__MODULE__{init: init}),
+    do: Enum.any?(init, fn {_, shim} -> restart_policies?(shim) end)
+
+  def restart_policies?(%{sha256: digest}), do: digest in Map.values(@digests)
+  def restart_policies?(_), do: false
+
+  @doc false
   # Whether a rotation is one the shim accepts.
   def log?(%{max_size: size, max_files: files} = log)
       when map_size(log) == 2 and is_integer(size) and size >= @min_log_size and

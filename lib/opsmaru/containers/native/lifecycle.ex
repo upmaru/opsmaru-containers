@@ -22,6 +22,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     Networks,
     Ports,
     Resolver,
+    RestartPolicy,
     RunRecord,
     Shim,
     Signal,
@@ -69,7 +70,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
              health_version,
              mounts: Target.mounts_supported?(native),
              attach: Target.attach_configured?(native),
-             generated_files: Target.generated_files?(native)
+             generated_files: Target.generated_files?(native),
+             restart: Target.restart_policies?(native)
            ),
          :ok <- Ports.authorize(native, prepared.ports, deadline),
          {:ok, endpoints} <- Endpoints.prepare(prepared, context, body, api_version, deadline),
@@ -82,6 +84,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, prepared} <- mount_shim(prepared, shim),
          {:ok, translated} <- Translate.finish(prepared, image, native.log, shim.sha256),
          {:ok, translated} <- HealthRequest.apply(translated, prepared.health, image, shim),
+         {:ok, translated} <- RestartPolicy.apply(translated, prepared.restart, shim),
          {:ok, dns} <- DNS.plan(shim, name, prepared, endpoints, native.host_gateway),
          {:ok, fingerprint} <-
            Images.ensure_image(context, image["Id"], image["Architecture"], deadline) do
@@ -362,23 +365,35 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   defp start_selected(context, container, deadline, host) do
     native = context.target.native
 
-    with {:ok, previous} <- record(native, container, deadline),
-         :ok <- DNS.before_start(native, container, deadline),
-         {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
-         {:ok, record} <- start_run(native, container, previous, deadline, bindings),
-         {:ok, 204} = result <- start_result(record) do
+    start = fn ->
+      with {:ok, previous} <- record(native, container, deadline),
+           {:ok, bindings} when is_list(bindings) <- Ports.claim(native, container, deadline),
+           {:ok, record} <- start_run(native, container, previous, deadline, bindings),
+           {:ok, launched?} <- start_result(native, container, previous, record, deadline) do
+        restart = RestartPolicy.started(native, container, launched?, deadline)
+        {:started, {bindings, restart}}
+      end
+    end
+
+    with {:started, {bindings, restart}, dns} <- DNS.start(native, container, deadline, start) do
       Ports.notify_current(host, context, container, bindings, deadline)
-      result
+      with :ok <- restart, :ok <- dns, do: {:ok, 204}
     end
   end
 
-  defp start_result(%RunRecord{error: nil}), do: {:ok, 204}
+  defp start_result(_, _, _, %RunRecord{error: nil, version: version, pid: pid}, _),
+    do: {:ok, version == 2 and is_integer(pid)}
 
-  defp start_result(%RunRecord{error: error, exit_code: code}) when code in [126, 127],
-    do: {:error, 400, "native engine: failed to start container process: " <> error}
+  defp start_result(native, container, previous, record, deadline) do
+    if RestartPolicy.prior_child?(native, container, run(previous), record, deadline),
+      do: {:ok, true},
+      else: start_failed(record)
+  end
 
-  defp start_result(%RunRecord{error: error}),
-    do: {:error, 500, "native engine: failed to start container process: " <> error}
+  defp start_failed(%RunRecord{error: error, exit_code: code}) do
+    status = if code in [126, 127], do: 400, else: 500
+    {:error, status, "native engine: failed to start container process: " <> error}
+  end
 
   # Incus may report a failed start when the entrypoint exits at once. The
   # shim's record, when it wrote one, still says why.
@@ -789,7 +804,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
       "HostsPath" => "",
       "LogPath" => "",
       "Name" => "/" <> container.name,
-      "RestartCount" => 0,
+      "RestartCount" => restart_count(container, record),
       "Driver" => "incus",
       "Platform" => "linux",
       "MountLabel" => "",
@@ -803,6 +818,11 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
       "NetworkSettings" => network_settings(container, host_config["NetworkMode"], state)
     }
   end
+
+  defp restart_count(container, %RunRecord{version: 2, restart_count: count}),
+    do: if(RestartPolicy.active?(container), do: count, else: 0)
+
+  defp restart_count(_, _), do: 0
 
   defp docker_state(container, record) do
     summary = Listing.state(container, record, DateTime.utc_now())
@@ -818,9 +838,9 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
     %{
       "Status" => summary.state,
-      "Running" => summary.state in ["running", "paused"],
+      "Running" => summary.state in ["running", "paused", "restarting"],
       "Paused" => summary.state == "paused",
-      "Restarting" => false,
+      "Restarting" => summary.state == "restarting",
       "OOMKilled" => match?(%RunRecord{oom_killed: true}, record) and finished?,
       "Dead" => false,
       "Pid" => pid(summary.state, record),

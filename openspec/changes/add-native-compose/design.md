@@ -109,7 +109,7 @@ For a native container on at least one user-defined network, the shim runs a DNS
 
 The library computes each container's records from the endpoints of the networks it is on: each container's Docker name, its 12-hex short ID, and each alias of its endpoint on that network. It pushes the file:
 
-- at create and before each start, as part of the existing pre-start step that closes SFTP sessions (N13);
+- at create and before each start, as part of the existing pre-start step that closes SFTP sessions (N13). A start holds that recipient's DNS lock until it confirms the new run and checks its running DNS records against current peers. This includes changes present in that inventory even if their own refresh expired waiting for the lock. An unconfirmed final publication reports that the container started and its DNS update could not be confirmed;
 - before Docker unpause, after checking the owned instance is still frozen and before resuming it;
 - to every running container on a network after a create, connect, disconnect, rename or remove changes that network's members.
 

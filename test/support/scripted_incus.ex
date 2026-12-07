@@ -12,6 +12,8 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
     * `:images` - image maps, as `GetImages` returns them
     * `:exec` - `fn instance, command -> result end`
     * `:import` - `fn properties, metadata, rootfs_bytes -> result end`
+    * `:before_state_change` - `fn instance, action -> :ok end`, called in the
+      request process before changing the fixture's instance status
     * `:on_state` - `fn instance, action, state -> state end`, run after a
       state change is applied, so a test can play the shim (write a run
       record, stop the instance)
@@ -45,6 +47,7 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
       images: [],
       exec: nil,
       import: nil,
+      before_state_change: fn _, _ -> :ok end,
       on_state: fn _, _, state -> state end,
       start_error: nil,
       port_updates: [],
@@ -357,6 +360,7 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
 
   @impl true
   def update_state(client, instance, action, force, _deadline) do
+    :ok = get(client, :before_state_change).(instance, action)
     report(client, {:update_state, instance, action, force})
 
     status = %{

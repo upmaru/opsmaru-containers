@@ -531,7 +531,7 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
       assert {:ok, %{dns: "ready"} = container} = Container.from_instance(row)
 
       ScriptedIncus.update(native, &%{&1 | dns_results: [:lost_after_write]})
-      assert :ok = DNS.before_start(native, container, deadline())
+      assert :ok = DNS.start(native, container, deadline(), fn -> :ok end)
       assert_received {:incus, {:replace_dns_records, ^instance, ^records}}
       refute_received {:incus, {:replace_dns_records, ^instance, _}}
 
@@ -543,7 +543,7 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
         end)
       end)
 
-      assert {:error, 503, _} = DNS.before_start(native, container, deadline())
+      assert {:error, 503, _} = DNS.start(native, container, deadline(), fn -> :ok end)
       assert_received {:incus, {:replace_dns_records, ^instance, _}}
       refute_received {:incus, {:replace_dns_records, ^instance, _}}
 
@@ -560,25 +560,129 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
       assert Jason.decode!(updated)["records"]["renamed"] == ["10.81.0.6"]
     end
 
+    test "peer refresh waits for a stopped recipient to confirm its new run",
+         %{context: context, engine: engine, native: native} do
+      viewer = membership_container(context, engine, native, body("{}"), "Stopped")
+      peer = membership_container(context, engine, native)
+      instance = Container.instance_name(viewer)
+      peer_instance = Container.instance_name(peer)
+      install_dns(native, context, viewer)
+
+      assert_received {:incus, {:replace_dns_records, ^instance, initial}}
+      assert Jason.decode!(initial)["records"][peer_instance]
+      observer = self()
+
+      ScriptedIncus.update(native, fn state ->
+        %{
+          state
+          | before_state_change: fn ^instance, "start" ->
+              send(observer, {:start_waiting, self()})
+
+              receive do
+                :continue_start -> :ok
+              after
+                2_000 -> raise "fixture start was not released"
+              end
+            end
+        }
+      end)
+
+      start = Task.async(fn -> request(context, "POST", "/containers/#{viewer}/start", "") end)
+      assert_receive {:start_waiting, starter}, 1_000
+      assert_received {:incus, {:replace_dns_records, ^instance, ^initial}}
+
+      ScriptedIncus.update(native, fn state ->
+        ScriptedIncus.put_instance(state, peer_instance, fn row ->
+          put_in(row["config"][Container.name_key()], "renamed-during-start")
+        end)
+      end)
+
+      refresh =
+        Task.async(fn ->
+          short_deadline = System.monotonic_time(:millisecond) + 1_000
+
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert :ok = DNS.refresh_peers(native, [@primary_id], short_deadline)
+          end)
+        end)
+
+      refute Task.yield(refresh, 100)
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+
+      send(starter, :continue_start)
+      assert_receive {:incus, {:update_state, ^instance, "start", false}}, 1_000
+      refute Task.yield(refresh, 100)
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+
+      assert Task.await(refresh) =~ "DNS update could not be confirmed"
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+
+      ScriptedIncus.update(native, &put_current_run(&1, instance, "Running"))
+
+      assert {204, ""} = Task.await(start)
+      assert_received {:incus, {:replace_dns_records, ^instance, updated}}
+      assert %{"records" => names} = Jason.decode!(updated)
+      assert names["renamed-during-start"] == ["10.81.0.6"]
+      refute Map.has_key?(names, peer_instance)
+      refute_received {:incus, {:replace_dns_records, ^instance, _}}
+    end
+
+    for {scenario, final_status, expected} <- [
+          {"skips the final DNS write for an already exited workload", "Stopped", 204},
+          {"reports an uncertain final DNS write without replaying start", "Running", 503}
+        ] do
+      test "start #{scenario}",
+           %{context: context, engine: engine, native: native} do
+        final_status = unquote(final_status)
+        viewer = membership_container(context, engine, native, body("{}"), "Stopped")
+        peer = membership_container(context, engine, native)
+        instance = Container.instance_name(viewer)
+        peer_instance = Container.instance_name(peer)
+        install_dns(native, context, viewer)
+        assert_received {:incus, {:replace_dns_records, ^instance, initial}}
+
+        ScriptedIncus.update(native, fn state ->
+          %{
+            state
+            | on_state: fn ^instance, "start", state ->
+                %{state | dns_results: [:lost]}
+                |> ScriptedIncus.put_instance(peer_instance, fn row ->
+                  put_in(row["config"][Container.name_key()], "changed-peer")
+                end)
+                |> ScriptedIncus.put_status(instance, final_status)
+                |> put_current_run(instance, final_status)
+              end
+          }
+        end)
+
+        assert {unquote(expected), body} =
+                 request(context, "POST", "/containers/#{viewer}/start", "")
+
+        assert_received {:incus, {:replace_dns_records, ^instance, ^initial}}
+        assert_received {:incus, {:update_state, ^instance, "start", false}}
+
+        if final_status == "Running" do
+          assert body["message"] =~
+                   "the container started and its DNS refresh could not be confirmed"
+
+          assert_received {:incus, {:replace_dns_records, ^instance, attempted}}
+          assert Jason.decode!(attempted)["records"]["changed-peer"] == ["10.81.0.6"]
+        else
+          assert body == ""
+        end
+
+        refute_received {:incus, {:replace_dns_records, ^instance, _}}
+        refute_received {:incus, {:update_state, ^instance, _, _}}
+      end
+    end
+
     test "unpause publishes peer changes while frozen and leaves a failed recipient paused",
          %{context: context, engine: engine, native: native} do
       viewer = membership_container(context, engine, native, body("{}"), "Stopped")
       peer = membership_container(context, engine, native)
       instance = Container.instance_name(viewer)
       peer_instance = Container.instance_name(peer)
-      stage_dns(native, instance, "viewer")
-      assert {:ok, plan} = DNS.inputs("viewer", %{}, prepare(context))
-
-      assert :ok =
-               DNS.install(
-                 native,
-                 instance,
-                 viewer,
-                 native.init["aarch64"],
-                 %{"version" => 1},
-                 plan,
-                 deadline()
-               )
+      install_dns(native, context, viewer)
 
       assert_received {:incus, {:replace_dns_records, ^instance, initial}}
       assert Jason.decode!(initial)["records"][peer_instance]
@@ -933,6 +1037,27 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
     end)
 
     id
+  end
+
+  defp install_dns(native, context, id) do
+    instance = Container.instance_name(id)
+    stage_dns(native, instance, "viewer")
+    assert {:ok, plan} = DNS.inputs("viewer", %{}, prepare(context))
+
+    assert :ok =
+             DNS.install(native, instance, id, native.init["aarch64"], %{}, plan, deadline())
+  end
+
+  defp put_current_run(state, instance, status) do
+    now = DateTime.utc_now() |> DateTime.to_iso8601()
+    record = %{"version" => 2, "run" => 1, "pid" => 112, "started_at" => now}
+
+    record =
+      if status == "Stopped",
+        do: Map.merge(record, %{"finished_at" => now, "exit_code" => 0}),
+        else: record
+
+    ScriptedIncus.put_file(state, instance, "/.opsmaru/state/run.json", Jason.encode!(record))
   end
 
   defp stage_dns(native, instance, name) do
