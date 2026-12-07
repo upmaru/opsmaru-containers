@@ -38,7 +38,9 @@ assert.notEqual(listenPath, upstreamPath);
 
 const headerNames = ["upgrade", "connection", "content-type", "transfer-encoding"];
 const bodyLimit = 4 * 1024 * 1024;
+const differential = environment.OPSMARU_COMPOSE_DIFFERENTIAL === "isolated";
 let connections = 0;
+let requestOrder = 0;
 
 rmSync(listenPath, { force: true });
 // Half-open on both sides: the CLI half-closes an exec or attach without
@@ -74,6 +76,15 @@ const server = createServer({ allowHalfOpen: true }, (client) => {
         upgraded = record;
         return "raw";
       }
+      if (differential) {
+        const resource = record.path.match(/^\/(?:v\d+\.\d+\/)?(containers|networks|volumes)\/create$/)?.[1];
+        if (record.method === "POST" && message.status === 201 && resource) {
+          const field = resource === "volumes" ? "Name" : "Id";
+          const id = parseJSON(message.body.toString())?.[field];
+          if (typeof id === "string" && id.length <= 255) record.created = id;
+        }
+        recordStarts(record, message.body);
+      }
       write(record);
     },
   }, () => pending[0]?.method);
@@ -91,7 +102,8 @@ const server = createServer({ allowHalfOpen: true }, (client) => {
 
   const finish = () => {
     if (upgraded) write({ ...upgraded, raw: rawBytes });
-    for (const record of pending) {
+    for (const [index, record] of pending.entries()) {
+      if (differential && index === 0) recordStarts(record, responses.body());
       if (record.status === undefined) write({ ...record, status: null, note: "no response before close" });
       else write({ ...record, note: "response unfinished at close" });
     }
@@ -136,6 +148,7 @@ function request(connection, sequence, message) {
     query,
     headers: pick(message.headers, headerNames),
   };
+  if (differential) record.order = ++requestOrder;
 
   if (message.body.length > 0) {
     const text = message.body.toString();
@@ -152,6 +165,20 @@ function request(connection, sequence, message) {
 
 function write(record) {
   appendFileSync(outPath, JSON.stringify(record) + "\n", { mode: 0o600 });
+}
+
+// Preserve only complete start-event IDs in the bounded response prefix.
+// No event attributes or body bytes leave the recorder.
+function recordStarts(record, body) {
+  if (record.method !== "GET" || record.status !== 200 || !/^\/(?:v\d+\.\d+\/)?events$/.test(record.path)) return;
+  record.eventStarts = [];
+  const lines = body.toString().split("\n");
+  lines.pop();
+  for (const line of lines) {
+    const event = parseJSON(line);
+    const id = event?.Actor?.ID;
+    if (event?.Action === "start" && /^[0-9a-f]{64}$/.test(id)) record.eventStarts.push(id);
+  }
 }
 
 // An incremental HTTP/1.1 parser for one direction of a connection. It finds
@@ -256,6 +283,9 @@ function parser(kind, callbacks, requestMethod = () => null) {
       const bytes = leftover;
       leftover = 0;
       return bytes;
+    },
+    body() {
+      return state.message?.body ?? Buffer.alloc(0);
     },
     end() {
       if (mode !== "http" || state.phase !== "close") return;
