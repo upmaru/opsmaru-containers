@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/upmaru/opsmaru-containers/native_init/internal/dns"
 )
 
 // TestMain lets exec-mode tests run runExec in a child copy of the test
@@ -144,6 +147,63 @@ func TestInitCarriesArgvExactly(t *testing.T) {
 	stdout, _, _ := output(t, root)
 	if want := strings.Join(args, "|") + "|"; stdout != want {
 		t.Fatalf("got %q want %q", stdout, want)
+	}
+}
+
+func TestInitOnlyStartsConfiguredV2DNS(t *testing.T) {
+	for _, version := range []int{formatV1, formatV2} {
+		root := shortRoot(t)
+		writeSpec(t, root, map[string]any{"version": version, "argv": []string{"/bin/sh", "-c", "exit 0"}})
+		if code := runInitWithDNS(testPaths(root), hostSystem{}, func(string, []netip.AddrPort) (*dns.Server, error) {
+			t.Fatal("init invoked DNS without a DNS configuration")
+			return nil, nil
+		}); code != 0 {
+			t.Fatalf("unconfigured DNS under spec %d: exit %d", version, code)
+		}
+	}
+	root := shortRoot(t)
+	paths := testPaths(root)
+	records := filepath.Join(paths.State, "dns.json")
+	mustWrite(t, records, `{"version":1,"records":{}}`)
+	writeSpec(t, root, map[string]any{
+		"version": formatV2, "cwd": root, "dns": map[string]any{"upstreams": []string{}},
+		"argv": []string{"/bin/sh", "-c", "touch child-started"},
+	})
+	called := false
+	if code := runInitWithDNS(paths, hostSystem{}, func(path string, upstreams []netip.AddrPort) (*dns.Server, error) {
+		called = true
+		if path != records || len(upstreams) != 0 {
+			t.Fatalf("start DNS with %s and upstreams %v", path, upstreams)
+		}
+		if _, err := os.Stat(filepath.Join(root, "child-started")); !os.IsNotExist(err) {
+			t.Fatalf("application started before DNS setup: %v", err)
+		}
+		return dns.Start(netip.MustParseAddrPort("127.0.0.1:0"), path, upstreams)
+	}); code != 0 || !called {
+		t.Fatalf("V2 DNS start called=%t exit=%d", called, code)
+	}
+	if _, err := os.Stat(filepath.Join(root, "child-started")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInitDNSFailurePreventsChildStart(t *testing.T) {
+	root := shortRoot(t)
+	paths := testPaths(root)
+	writeSpec(t, root, map[string]any{
+		"version": formatV2, "cwd": root, "dns": map[string]any{"upstreams": []string{}},
+		"argv": []string{"/bin/sh", "-c", "touch child-started"},
+	})
+	if code := runInit(paths, hostSystem{}); code != 128 {
+		t.Fatalf("started with missing DNS records: %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(root, "child-started")); !os.IsNotExist(err) {
+		t.Fatalf("child started despite missing DNS records: %v", err)
+	}
+	record, err := readRun(paths.Run)
+	if err != nil || record.Version != formatV2 || record.Pid != 0 || record.Error == nil ||
+		!strings.Contains(*record.Error, "start DNS: load DNS records") {
+		t.Fatalf("DNS start failure record %+v, error %v", record, err)
 	}
 }
 

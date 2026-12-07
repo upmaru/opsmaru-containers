@@ -27,6 +27,21 @@ the common process configuration, with the same defaults and validation.
 Additional version 2 fields become available as their runtime behavior is
 implemented. Unknown versions and fields fail startup.
 
+Version 2 can also include `"dns": {"upstreams": ["192.0.2.1"]}`. Init then
+reads `state/dns.json` and listens on `127.0.0.11:53` over UDP and TCP before
+launching the child. `upstreams` is an ordered array of up to three numeric IP
+addresses, using port 53. An empty array serves local records and returns
+SERVFAIL for other queries. Omit `dns` to keep the container's current resolver
+behavior.
+
+The record file is a JSON object of the form
+`{"version":1,"records":{"service":["192.0.2.20","2001:db8::20"]}}`.
+Lookups use the last valid snapshot and pick up an atomically replaced file
+while init is running. The responder answers A, AAAA and PTR records and
+forwards other queries to the configured upstreams. Generated resolver-file
+mounting and writing this configuration from Docker requests are separate
+Native Compose tasks.
+
 ```json
 {
   "version": 1,
@@ -135,8 +150,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `c910167880334c54018eea5fc818096d5e3454287ec82dc8c9f10482fb65eee2` |
-| linux/arm64 | `b9a26333737f2d3b580dc70f289e9fa23068cbdf09d9767db72c9e6ff8cf68df` |
+| linux/amd64 | `6bec98350d92573d8db9f715a8a0d8fc514a3a5b59dae89b499a5ef025c5ee4d` |
+| linux/arm64 | `7974cb254e05eab227ce87a487a71e1185f5899dacd9b342de042178c2808db8` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 

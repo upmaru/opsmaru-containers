@@ -3,10 +3,14 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/upmaru/opsmaru-containers/native_init/internal/dns"
 )
 
 const drainTimeout = time.Second
@@ -25,6 +29,12 @@ type child struct {
 }
 
 func runInit(paths Paths, system System) int {
+	return runInitWithDNS(paths, system, func(path string, upstreams []netip.AddrPort) (*dns.Server, error) {
+		return dns.Start(dnsListen, path, upstreams)
+	})
+}
+
+func runInitWithDNS(paths Paths, system System, startDNS func(string, []netip.AddrPort) (*dns.Server, error)) int {
 	signals := make(chan os.Signal, 16)
 	signal.Notify(signals, syscall.SIGCHLD, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP,
 		syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH)
@@ -102,6 +112,13 @@ func runInit(paths Paths, system System) int {
 	credential, err := credentialFor(identity)
 	if err != nil {
 		return fail(&startError{128, err.Error()})
+	}
+	if spec.DNS != nil {
+		resolver, err := startDNS(filepath.Join(paths.State, "dns.json"), spec.DNS.Upstreams)
+		if err != nil {
+			return fail(&startError{128, fmt.Sprintf("start DNS: %v", err)})
+		}
+		defer resolver.Close()
 	}
 
 	devNull, err := os.Open(os.DevNull)

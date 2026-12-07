@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -51,6 +52,38 @@ func TestSpecDefaultsAndValidation(t *testing.T) {
 	}
 	if _, err := loadSpec(path); err == nil {
 		t.Error("oversized spec accepted")
+	}
+}
+
+func TestSpecV2DNSIsExplicitAndBounded(t *testing.T) {
+	version1 := `{"version":1,"argv":["x"],"dns":null}`
+	if _, err := parseSpec([]byte(version1)); err == nil {
+		t.Fatal("version 1 accepted a DNS field")
+	}
+	version2 := `{"version":2,"argv":["x"]`
+	absent, err := parseSpec([]byte(version2 + "}"))
+	if err != nil || absent.DNS != nil {
+		t.Fatalf("absent DNS configuration: %+v, %v", absent.DNS, err)
+	}
+	localOnly, err := parseSpec([]byte(version2 + `,"dns":{"upstreams":[]}}`))
+	if err != nil || localOnly.DNS == nil || len(localOnly.DNS.Upstreams) != 0 {
+		t.Fatalf("local-only DNS configuration: %+v, %v", localOnly.DNS, err)
+	}
+	multiple, err := parseSpec([]byte(version2 + `,"dns":{"upstreams":["192.0.2.1","2001:db8::2"]}}`))
+	want := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:53"), netip.MustParseAddrPort("[2001:db8::2]:53")}
+	if err != nil || multiple.DNS == nil || !slices.Equal(multiple.DNS.Upstreams, want) {
+		t.Fatalf("ordered DNS upstreams: %+v, %v", multiple.DNS, err)
+	}
+	for _, invalid := range []string{
+		"null", "{}", `{"upstreams":null}`, `{"upstreams":[null]}`,
+		`{"upstreams":[],"listen":"0.0.0.0:53"}`, `{"upstreams":["127.0.0.11"]}`,
+		`{"upstreams":["::ffff:127.0.0.11"]}`, `{"upstreams":["::"]}`, `{"upstreams":["224.0.0.1"]}`,
+		`{"upstreams":["fe80::1%eth0"]}`, `{"upstreams":["a.example:53"]}`,
+		`{"upstreams":["192.0.2.1","192.0.2.2","192.0.2.3","192.0.2.4"]}`,
+	} {
+		if _, err := parseSpec([]byte(version2 + `,"dns":` + invalid + "}")); err == nil {
+			t.Errorf("accepted invalid V2 DNS data %s", invalid)
+		}
 	}
 }
 
