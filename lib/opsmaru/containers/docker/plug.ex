@@ -52,7 +52,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       Wait
     }
 
-    alias Opsmaru.Containers.Transport
+    alias Opsmaru.Containers.{Context, Transport}
     alias Opsmaru.Containers.Transport.Stream
 
     @chunk_bytes 65_536
@@ -813,10 +813,12 @@ if Code.ensure_loaded?(Plug.Conn) do
            %{route: %{"path" => "/networks/create"}} = admission,
            deadline
          ) do
-      if EngineSelection.selects?(host) or Networks.configured?(admission.context) do
-        with {:ok, bytes, conn} <- read_checked_body(conn) do
-          Exchange.request_bytes(current_exchange(), byte_size(bytes))
-          engine = EngineSelection.select(host, request, admission, bytes, deadline)
+      if EngineSelection.selects?(host) or Networks.configured?(admission.context) or
+           Context.compose_placement?(admission.context) do
+        with {:ok, bytes, conn} <- read_checked_body(conn),
+             _ <- Exchange.request_bytes(current_exchange(), byte_size(bytes)),
+             engine when engine in [:native, :nested] <-
+               EngineSelection.select(host, request, admission, bytes, deadline) do
           {:network_create, conn, bytes, engine}
         end
       else
@@ -866,6 +868,7 @@ if Code.ensure_loaded?(Plug.Conn) do
         case EngineSelection.select(host, request, admission, bytes, deadline) do
           :native -> {:volume_create, conn, fields}
           :nested -> {:nested_volume_create, conn, bytes, fields["name"]}
+          {:error, _, _} = error -> error
         end
       end
     end
