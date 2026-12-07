@@ -26,6 +26,7 @@ defmodule Opsmaru.Containers.Native.Translate do
   alias Opsmaru.Containers.Native.{
     EndpointRequest,
     HealthRequest,
+    HostFiles,
     MountRequest,
     PortRequest,
     Ports,
@@ -77,13 +78,14 @@ defmodule Opsmaru.Containers.Native.Translate do
       ) do
     with {:ok, normalised} <- normalise_or_400(body),
          managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
-         port_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
+         allowed_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
+         allowed_fields = allowed_host_files(allowed_fields, managed?, options),
          {:ok, translated, mount_plan} <-
            mount_plan(normalised, Keyword.get(options, :mounts, false)),
          attach_fields = if(Keyword.get(options, :attach, false), do: @attach_fields, else: []),
          :ok <-
            refused(
-             refusals(translated, managed?, port_fields, health_version != nil, attach_fields)
+             refusals(translated, managed?, allowed_fields, health_version != nil, attach_fields)
            ),
          {:ok, health} <- HealthRequest.prepare(normalised.top, health_version),
          {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, allow_managed?),
@@ -105,6 +107,12 @@ defmodule Opsmaru.Containers.Native.Translate do
          mount_plan: mount_plan
        })}
     end
+  end
+
+  defp allowed_host_files(fields, managed?, options) do
+    if managed? and Keyword.get(options, :generated_files, false),
+      do: fields ++ Enum.map(HostFiles.fields(), &("HostConfig." <> &1)),
+      else: fields
   end
 
   defp mount_plan(normalised, false), do: {:ok, normalised, nil}
@@ -800,6 +808,11 @@ defmodule Opsmaru.Containers.Native.Translate do
 
     @host_defaults
     |> Map.merge(given)
+    |> Map.merge(
+      host
+      |> Map.take(HostFiles.fields())
+      |> Map.reject(fn {_, value} -> value in [nil, []] end)
+    )
     |> Map.merge(%{
       "Binds" => host["Binds"],
       "NetworkMode" => present(host["NetworkMode"]) || "bridge",

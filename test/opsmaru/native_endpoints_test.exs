@@ -400,6 +400,76 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
   end
 
   describe "native DNS staging" do
+    test "builds generated host files from verified memberships and trusted gateway",
+         %{context: context, engine: engine, native: native} do
+      body = body(~s({"primary":{},"side":{}}))
+      endpoints = prepare(context, body)
+      gateway = "10.180.0.1"
+
+      host = %{
+        "ExtraHosts" => [
+          "upstream.reference.test:192.0.2.10",
+          "host.docker.internal:host-gateway",
+          "ipv6.example:[2001:db8::1]"
+        ],
+        "DnsOptions" => ["ndots:3", "timeout:1", "rotate"]
+      }
+
+      assert {:error, 400, "native engine: " <> _} = DNS.inputs("viewer", host, endpoints)
+
+      assert {:error, 400, "native engine: a bind mount overlaps generated native host files"} =
+               DNS.inputs("viewer", host, endpoints, gateway, [%{"Destination" => "/etc"}])
+
+      assert {:ok, plan} = DNS.inputs("viewer", host, endpoints, gateway)
+      id = membership_container(context, engine, native, body, "Stopped")
+      instance = Container.instance_name(id)
+      stage_dns(native, instance, "viewer")
+      spec = %{"hostname" => "web-01", "version" => 2, "tty" => true, "mounts" => []}
+
+      assert :ok =
+               DNS.install(native, instance, id, native.init["aarch64"], spec, plan, deadline())
+
+      assert {:ok, data} =
+               ScriptedIncus.read_file(
+                 native.client,
+                 instance,
+                 "/.opsmaru/spec.json",
+                 4096,
+                 deadline()
+               )
+
+      assert %{
+               "tty" => true,
+               "mounts" => [],
+               "files" => %{
+                 "hostname" => "web-01\n",
+                 "hosts" => hosts,
+                 "resolv_conf" => "nameserver 127.0.0.11\noptions ndots:3 timeout:1 rotate\n"
+               }
+             } = Jason.decode!(data)
+
+      assert hosts =~ "127.0.0.1\tlocalhost\n"
+      assert hosts =~ "10.81.0.4\tweb-01\n"
+      assert hosts =~ "10.82.0.2\tweb-01\n"
+      assert hosts =~ "192.0.2.10\tupstream.reference.test\n"
+      assert hosts =~ "10.180.0.1\thost.docker.internal\n"
+      assert hosts =~ "2001:db8::1\tipv6.example\n"
+
+      assert {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
+      assert {:ok, container} = Container.from_instance(row)
+      assert :ok = DNS.before_start(native, container, deadline())
+
+      for malformed <- [
+            %{"ExtraHosts" => ["bad\nname:192.0.2.1"]},
+            %{"ExtraHosts" => ["host.invalid:not-an-ip"]},
+            %{"DnsOptions" => ["ndots:3\nnameserver 192.0.2.1"]},
+            %{"DnsOptions" => false}
+          ] do
+        assert {:error, 400, "native engine: " <> _} =
+                 DNS.inputs("viewer", malformed, endpoints, gateway)
+      end
+    end
+
     test "stages verified addresses, ordered bridge DNS, and only its shared aliases",
          %{context: context, engine: engine, native: native} do
       shared = body(~s({"primary":{"Aliases":["API","api."]},"side":{"Aliases":["PRIVATE"]}}))
