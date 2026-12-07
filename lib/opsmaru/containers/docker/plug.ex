@@ -1151,8 +1151,10 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp respond(
            conn,
            %{status: 200} = response,
-           %{route: %{"path" => "/events"}, context: %{target: %{native: %{events?: true}}}} =
-             admission,
+           %{
+             route: %{"path" => "/events", "native" => %{"class" => "translated"}},
+             context: %{target: %{native: %{events?: true}}}
+           } = admission,
            monitor
          ) do
       Exchange.sent(current_exchange(), :sent)
