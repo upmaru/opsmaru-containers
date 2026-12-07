@@ -341,7 +341,9 @@ func (hub *attachHub) releaseInput(peer *attachPeer) {
 				return err
 			})
 			if enabled {
-				_ = hub.writeInput([]byte{eof})
+				// The first VEOF can deliver a pending partial line.
+				// The second makes the next read see EOF.
+				_ = hub.writeInput([]byte{eof, eof})
 			}
 		}
 	}

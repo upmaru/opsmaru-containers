@@ -111,8 +111,9 @@ Version 2 also accepts `tty`, `open_stdin` and `stdin_once` booleans.
 `tty` launches the workload on a controlling terminal and combines its output
 under stdout in the logs. `open_stdin` keeps workload input available over
 a pipe or the terminal. With `stdin_once`, ending the first input session
-closes that pipe or sends the terminal’s canonical EOF character. Raw
-terminals cannot half-close their input independently of their output.
+closes that pipe or uses the terminal’s configured canonical EOF character
+to deliver pending input and end the next read. Raw terminals cannot
+half-close their input independently of their output.
 
 ```json
 {
@@ -293,8 +294,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `7cbaf092985ef3e1849b58b6fa92c95ab948def0d9ec7152b596514c7a7df80c` |
-| linux/arm64 | `d5aa4922b13a8afaffaafb208ae483d6de95d3c9cd90ab2fc7340fb999bfcc63` |
+| linux/amd64 | `418608d44e31d7ab3905df61c13b3951ecb1073e17a3328d4ff0de44790e137a` |
+| linux/arm64 | `98ecb1d2176e38ce1d6f6f039a5ccd6d523de7f5afecf0cef5c821261e80b8a6` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 

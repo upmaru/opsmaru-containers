@@ -58,7 +58,7 @@ func relayAttach(paths Paths, input bool, run uint32, stdin, stdout, stderr *os.
 		if err != nil {
 			return err
 		}
-		restore, err := rawTerminal(terminal.Fd(), modes)
+		restore, err := relayTerminal(terminal.Fd(), modes, input)
 		if err != nil {
 			return err
 		}

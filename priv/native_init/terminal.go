@@ -57,14 +57,18 @@ func readTermios(fd uintptr) (syscall.Termios, error) {
 	return modes, err
 }
 
-func rawTerminal(fd uintptr, original syscall.Termios) (func(), error) {
+func relayTerminal(fd uintptr, original syscall.Termios, input bool) (func(), error) {
 	modes := original
-	modes.Lflag &^= syscall.ECHO | syscall.ECHONL | syscall.ICANON | syscall.ISIG | syscall.IEXTEN
-	modes.Iflag &^= syscall.IGNBRK | syscall.BRKINT | syscall.PARMRK | syscall.ISTRIP | syscall.INLCR | syscall.IGNCR | syscall.ICRNL | syscall.IXON
+	// The workload PTY already processed the output. Only an input
+	// relay needs raw input and has to disable local signal generation.
 	modes.Oflag &^= syscall.OPOST
-	modes.Cflag &^= syscall.CSIZE | syscall.PARENB
-	modes.Cflag |= syscall.CS8
-	modes.Cc[syscall.VMIN], modes.Cc[syscall.VTIME] = 1, 0
+	if input {
+		modes.Lflag &^= syscall.ECHO | syscall.ECHONL | syscall.ICANON | syscall.ISIG | syscall.IEXTEN
+		modes.Iflag &^= syscall.IGNBRK | syscall.BRKINT | syscall.PARMRK | syscall.ISTRIP | syscall.INLCR | syscall.IGNCR | syscall.ICRNL | syscall.IXON
+		modes.Cflag &^= syscall.CSIZE | syscall.PARENB
+		modes.Cflag |= syscall.CS8
+		modes.Cc[syscall.VMIN], modes.Cc[syscall.VTIME] = 1, 0
+	}
 	err := terminalIOCTL(fd, setTermios, unsafe.Pointer(&modes))
 	return func() { _ = terminalIOCTL(fd, setTermios, unsafe.Pointer(&original)) }, err
 }

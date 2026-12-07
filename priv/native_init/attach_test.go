@@ -137,6 +137,44 @@ func TestAttachTTYSizeResizeAndEOFKeepOneLogStream(t *testing.T) {
 	}
 }
 
+func TestAttachTTYStdinOnceDeliversFinalPartialLineAndEOF(t *testing.T) {
+	root := shortRoot(t)
+	paths := testPaths(root)
+	script := `/bin/stty -echo eof '^E' || exit 80; printf 'READY\n'; /bin/cat; printf '<EOF>\n'; exit 17`
+	writeSpec(t, root, map[string]any{
+		"version": formatV2, "tty": true, "open_stdin": true, "stdin_once": true,
+		"argv": []string{"/bin/sh", "-c", script},
+	})
+	writeAttachFixtureDirective(t, paths, "{\"await_attach\":true}")
+	cmd := attachFixtureCommand(t, root, "init")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	helper := attachFixtureCommand(t, root, "attach-stdin")
+	stdin, err := helper.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := helper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(stdout)
+	assertTerminalLine(t, reader, "READY")
+	if _, err := io.WriteString(stdin, "final partial line"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertTerminalLine(t, reader, "final partial line<EOF>")
+	waitAttachCommand(t, helper, 0)
+	waitAttachCommand(t, cmd, 17)
+}
+
 func TestAttachDetachLeavesWorkloadAndAllowsNewInput(t *testing.T) {
 	root := shortRoot(t)
 	paths := testPaths(root)
@@ -201,7 +239,7 @@ func TestAttachOutputOnlyDoesNotReleaseInputLatchAndStopCancelsStart(t *testing.
 	}
 }
 
-func TestAttachOutputOnlyTTYHelperCanDetachWhileWorkloadLives(t *testing.T) {
+func TestAttachOutputOnlyTTYPreservesTerminalSignalsAndDetaches(t *testing.T) {
 	root := shortRoot(t)
 	paths := testPaths(root)
 	script := `
@@ -223,18 +261,59 @@ exit 17
 	}
 	awaitAttachFile(t, attachPath(paths))
 	record := awaitAttachRun(t, paths.Run)
-	helper := attachFixtureCommand(t, root, "attach")
-	stream, err := helper.StdoutPipe()
+	master, slave, err := openPTY()
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer master.Close()
+	defer slave.Close()
+	modes := func() syscall.Termios {
+		t.Helper()
+		var current syscall.Termios
+		if err := onTerminal(master, func(fd uintptr) error {
+			var err error
+			current, err = readTermios(fd)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	original := modes()
+	if original.Lflag&syscall.ISIG == 0 {
+		t.Fatal("fixture terminal signals are disabled")
+	}
+	helper := attachFixtureCommand(t, root, "attach")
+	helper.Stdin, helper.Stdout, helper.Stderr = slave, slave, slave
+	helper.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err := helper.Start(); err != nil {
 		t.Fatal(err)
 	}
-	assertTerminalLine(t, bufio.NewReader(stream), "alive")
-	if err := helper.Process.Signal(syscall.SIGTERM); err != nil {
+	slave.Close()
+	if err := master.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	reader := bufio.NewReader(master)
+	if line, err := reader.ReadString('\n'); line != "alive\r\n" || err != nil {
+		t.Fatalf("TTY output changed in the relay: %q (%v)", line, err)
+	}
+	during := modes()
+	if during.Iflag != original.Iflag || during.Lflag != original.Lflag ||
+		during.Cflag != original.Cflag || during.Cc != original.Cc {
+		t.Fatalf("output-only attach changed input or signal settings: before=%+v during=%+v", original, during)
+	}
+
+	// Use the foreground terminal's interrupt key. The kernel should
+	// signal this output-only helper and leave the separate workload alive.
+	if _, err := master.Write([]byte{original.Cc[syscall.VINTR]}); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the PTY before waiting on its session leader. Darwin waits for
+	// unread terminal output during exit; Linux can report EIO at EOF.
+	if _, err := io.Copy(io.Discard, reader); err != nil && !errors.Is(err, syscall.EIO) {
+		t.Fatalf("foreground interrupt did not end the attach relay: %v", err)
+	}
+	master.Close()
 	waitAttachCommand(t, helper, 0)
 	if err := syscall.Kill(record.Pid, 0); err != nil {
 		t.Fatalf("workload ended when output-only helper detached: %v", err)
