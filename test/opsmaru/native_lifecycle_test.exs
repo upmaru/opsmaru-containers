@@ -5,7 +5,7 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
 
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.Plug
-  alias Opsmaru.Containers.Native.{Container, Images, Lifecycle, LogRecord, RunRecord}
+  alias Opsmaru.Containers.Native.{Container, Images, Lifecycle, LogRecord, RunRecord, Target}
   alias Opsmaru.Containers.TestSupport.{EngineFixture, ScriptedIncus}
 
   @web "aaaa1111" <> String.duplicate("1", 56)
@@ -358,6 +358,77 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       assert_received {:incus, {:create_instance, %{"name" => instance}}}
       assert_received {:incus, {:delete_instance, ^instance}}
       assert length(instances(native)) == 2
+    end
+  end
+
+  describe "healthcheck create" do
+    test "rejects malformed health input on the normal create route before image work",
+         %{context: context} do
+      result = health_create_conn(context, "/v1.44/containers/create", %{"StartInterval" => 1})
+      assert result.status == 400
+      assert Jason.decode!(result.resp_body)["message"] =~ "StartInterval must be at least 1 ms"
+      refute_received {:incus, {:create_instance, _}}
+    end
+
+    test "a legacy shim leaves image health checks inactive",
+         %{engine: engine, create_context: context, native: native} do
+      task = create(context, "", ~s({"Image":"nginx"}))
+      serve(engine, 200, Jason.encode!(health_image()))
+      assert {:ok, 201, %{"Id" => id}} = Task.await(task)
+      instance = Container.instance_name(id)
+
+      assert_received {:incus, {:push_file, ^instance, "/.opsmaru/spec.json", 0o600, bytes}}
+      assert %{"version" => 1} = Jason.decode!(bytes)
+      refute Map.has_key?(Jason.decode!(bytes), "healthcheck")
+      {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
+      {:ok, container} = Container.from_instance(row)
+      refute Map.has_key?(container.config["Config"], "Healthcheck")
+    end
+
+    unless System.get_env("OPSMARU_TEST_HEALTH_SHIM") do
+      @tag skip: "requires the exact Linux arm64 shim artifact in OPSMARU_TEST_HEALTH_SHIM"
+    end
+
+    test "the verified shim receives inherited health and inspect exposes its Docker shape",
+         %{context: context, engine: engine, native: native} do
+      path = System.fetch_env!("OPSMARU_TEST_HEALTH_SHIM")
+      {:ok, verified} = Target.new(native.client, %{"aarch64" => path})
+      context = with_native(context, %{verified | backend: ScriptedIncus})
+
+      for {health, expected, version} <- [
+            {%{"StartInterval" => 1, "Retries" => 2}, %{"Retries" => 2}, 2},
+            {%{"Test" => ["NONE"]}, %{"Test" => ["NONE"]}, 1}
+          ] do
+        task =
+          Task.async(fn -> health_create_conn(context, "/v1.43/containers/create", health) end)
+
+        {head, ""} = serve(engine, 200, Jason.encode!(health_image()))
+        assert head =~ "GET /v1.57/images/nginx/json HTTP/1.1"
+        response = Task.await(task)
+        assert response.status == 201
+        id = Jason.decode!(response.resp_body)["Id"]
+        instance = Container.instance_name(id)
+
+        assert_received {:incus, {:push_file, ^instance, "/.opsmaru/spec.json", 0o600, bytes}}
+        spec = Jason.decode!(bytes)
+        assert spec["version"] == version
+
+        if version == 2 do
+          assert spec["healthcheck"] == %{
+                   "test" => ["CMD-SHELL", "/check"],
+                   "interval" => 2_000_000,
+                   "start_interval" => 3_000_000,
+                   "retries" => 2
+                 }
+        else
+          refute Map.has_key?(spec, "healthcheck")
+        end
+
+        assert {200, body} = call(context, "GET", "/containers/#{id}/json")
+        config = Map.merge(health_image()["Config"]["Healthcheck"], expected)
+        assert body["Config"]["Healthcheck"] == config
+        refute Map.has_key?(body["State"], "Health")
+      end
     end
   end
 
@@ -1025,6 +1096,24 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
 
     :gen_tcp.close(socket)
     {head, request_body}
+  end
+
+  defp health_create_conn(context, path, health) do
+    body = Jason.encode!(%{"Image" => "nginx", "Healthcheck" => health})
+
+    "POST"
+    |> Test.conn(path, body)
+    |> Conn.put_req_header("content-type", "application/json")
+    |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
+    |> Plug.call(Plug.init(host: NativeHost))
+  end
+
+  defp health_image do
+    put_in(image()["Config"]["Healthcheck"], %{
+      "Test" => ["CMD-SHELL", "/check"],
+      "Interval" => 2_000_000,
+      "StartInterval" => 3_000_000
+    })
   end
 
   defp image do

@@ -23,7 +23,14 @@ defmodule Opsmaru.Containers.Native.Translate do
             fn field -> field |> String.split(".") |> List.last() end
           )
 
-  alias Opsmaru.Containers.Native.{EndpointRequest, PortRequest, Ports, Signal, Target}
+  alias Opsmaru.Containers.Native.{
+    EndpointRequest,
+    HealthRequest,
+    PortRequest,
+    Ports,
+    Signal,
+    Target
+  }
 
   @init "/.opsmaru/init"
   @reserved "/.opsmaru"
@@ -59,11 +66,12 @@ defmodule Opsmaru.Containers.Native.Translate do
   lifecycle allows named networks only with an explicit registry and checks
   the endpoints separately before image handoff.
   """
-  def prepare(body, map_source, allow_managed? \\ false) do
+  def prepare(body, map_source, allow_managed? \\ false, health_version \\ nil) do
     with {:ok, normalised} <- normalise_or_400(body),
          managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
          port_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
-         :ok <- refused(refusals(normalised, managed?, port_fields)),
+         :ok <- refused(refusals(normalised, managed?, port_fields, health_version != nil)),
+         {:ok, health} <- HealthRequest.prepare(normalised.top, health_version),
          {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, allow_managed?),
          :ok <- image_given(normalised.top["Image"]),
          {:ok, devices, mounts} <- binds(normalised.host, map_source) do
@@ -75,7 +83,8 @@ defmodule Opsmaru.Containers.Native.Translate do
          binds: devices,
          mounts: mounts,
          managed?: managed?,
-         ports: ports
+         ports: ports,
+         health: health
        })}
     end
   end
@@ -194,17 +203,24 @@ defmodule Opsmaru.Containers.Native.Translate do
   defp refusals(
          %{top: top, host: host, net: net, unknown: unknown},
          managed? \\ false,
-         port_fields \\ []
+         port_fields \\ [],
+         health? \\ false
        ) do
     fields =
       by_class(top, "") ++
         by_class(host, "HostConfig.", port_fields) ++
         by_class(net, "NetworkingConfig.") ++
         for({field, value} <- unknown, not default?(field, value), do: field) ++
-        values(top, host, net, managed?)
+        values(top, host, net, managed?) ++ health_refusal(top, health?)
 
     fields |> Enum.uniq() |> Enum.sort()
   end
+
+  defp health_refusal(top, false) do
+    if default?("Healthcheck", top["Healthcheck"]), do: [], else: ["Healthcheck"]
+  end
+
+  defp health_refusal(_, true), do: []
 
   defp by_class(object, prefix, permitted \\ []) do
     for {name, value} <- object,

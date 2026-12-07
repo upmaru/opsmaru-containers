@@ -12,6 +12,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
     Endpoints,
     Events,
     HealthRecord,
+    HealthRequest,
     Images,
     Listing,
     Names,
@@ -45,11 +46,14 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   Body and network admission precede image handoff. Managed endpoints are
   checked again and their addresses claimed with the stopped instance write.
   """
-  def create(%{target: %{native: nil}}, _, _, _, _, _),
+  def create(context, host, query, body, api_version, deadline, request_version \\ nil)
+
+  def create(%{target: %{native: nil}}, _, _, _, _, _, _),
     do: {:error, 501, "native engine: the target has no native project"}
 
-  def create(context, host, query, body, api_version, deadline) do
+  def create(context, host, query, body, api_version, deadline, request_version) do
     native = context.target.native
+    health_version = if Target.healthchecks?(native), do: request_version || api_version
 
     with {:ok, decoded} <- decode(body),
          {:ok, name} <- create_name(query["name"]),
@@ -57,7 +61,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
            Translate.prepare(
              decoded,
              mapper(host, context, deadline),
-             Networks.configured?(context)
+             Networks.configured?(context),
+             health_version
            ),
          :ok <- Ports.authorize(native, prepared.ports, deadline),
          {:ok, endpoints} <- Endpoints.prepare(prepared, context, body, api_version, deadline),
@@ -67,7 +72,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, %{fingerprint: fingerprint, image: image}} <-
            Images.ensure(context, Translate.image(prepared), api_version, deadline),
          {:ok, shim} <- shim(native, image["Architecture"]),
-         {:ok, translated} <- Translate.finish(prepared, image, native.log) do
+         {:ok, translated} <- Translate.finish(prepared, image, native.log),
+         {:ok, translated} <- HealthRequest.apply(translated, prepared.health, image, shim) do
       attributes = %{
         name: name,
         fingerprint: fingerprint,
