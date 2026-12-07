@@ -5,8 +5,8 @@ defmodule Mix.Tasks.Docker.Reference do
   Run `mix docker.reference --check` for a read-only consistency check.
 
   Both modes also check `priv/docker/native-create.json` against the create
-  body fields of the pinned OpenAPI description. Routes reserved for native
-  translation continue to use the nested relay and have no native evidence.
+  body fields of the pinned OpenAPI description. Route evidence records native
+  coverage separately from the nested relay.
   """
   use Mix.Task
 
@@ -86,18 +86,19 @@ defmodule Mix.Tasks.Docker.Reference do
 
   defp validate_route!(%{"class" => "unsupported", "reason" => reason} = route)
        when is_binary(reason) and byte_size(reason) > 0 do
-    if Map.has_key?(route, "native") or native_scope(route) == :reserved,
-      do: invalid_route!(route)
+    if Map.has_key?(route, "native"), do: invalid_route!(route)
   end
 
   defp validate_route!(route), do: invalid_route!(route)
 
-  # Planned routes require an explicit inventory entry while their nested
-  # relay remains active. A translated or refused classification needs its dispatcher.
-  defp native_scope(%{"path" => "/events"}), do: :reserved
-
   defp native_scope(%{"path" => path})
-       when path in ["/volumes", "/volumes/{name:.*}", "/volumes/create", "/volumes/prune"],
+       when path in [
+              "/events",
+              "/volumes",
+              "/volumes/{name:.*}",
+              "/volumes/create",
+              "/volumes/prune"
+            ],
        do: :active
 
   defp native_scope(%{"path" => path}) do
@@ -120,9 +121,6 @@ defmodule Mix.Tasks.Docker.Reference do
   defp valid_native?(:active, %{"class" => "translated"} = native), do: map_size(native) == 1
 
   defp valid_native?(:active, %{"class" => "refused", "reason" => reason} = native),
-    do: text?(reason) and map_size(native) == 2
-
-  defp valid_native?(:reserved, %{"class" => "reserved", "reason" => reason} = native),
     do: text?(reason) and map_size(native) == 2
 
   defp valid_native?(_, _), do: false
@@ -157,9 +155,6 @@ defmodule Mix.Tasks.Docker.Reference do
       is_list(records) and Enum.all?(records, &(is_binary(&1) and &1 != ""))
     end)
   end
-
-  defp native_evidence?({%{"native" => %{"class" => "reserved"}}, entry}),
-    do: entry["native"] == Map.new(@evidence_fields, &{&1, []})
 
   # Native route evidence is kept apart from nested passthrough evidence.
   defp native_evidence?({route, entry}) do

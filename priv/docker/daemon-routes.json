@@ -48,7 +48,7 @@
   {"method": "OPTIONS", "path": "/{anyroute:.*}", "class": "unsupported", "reason": "Browser preflight is outside the Unix socket profile"},
   {"method": "GET", "path": "/_ping", "class": "nested"},
   {"method": "HEAD", "path": "/_ping", "class": "nested"},
-  {"method": "GET", "path": "/events", "class": "nested", "native": {"class": "reserved", "reason": "native event stream merging is pending"}},
+  {"method": "GET", "path": "/events", "class": "nested", "native": {"class": "translated"}},
   {"method": "GET", "path": "/info", "class": "nested"},
   {"method": "GET", "path": "/version", "class": "nested"},
   {"method": "GET", "path": "/system/df", "class": "nested"},
