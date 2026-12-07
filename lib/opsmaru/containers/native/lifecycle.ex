@@ -10,6 +10,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   alias Opsmaru.Containers.Native.{
     Container,
     Endpoints,
+    HealthRecord,
     Images,
     Listing,
     Names,
@@ -614,7 +615,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, record} <- record(native, container, deadline),
          :ok <- well_formed(record, container) do
       container = %{container | status: state["status"]}
-      {:ok, 200, inspect_body(container, state, record)}
+      health = HealthRecord.read(native, container, record, deadline, state["started_at"])
+      inspect_health(container, state, record, health)
     end
   end
 
@@ -624,9 +626,23 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
   defp well_formed(_, _), do: :ok
 
-  defp inspect_body(container, state, record) do
+  defp inspect_health(container, _, _, :malformed),
+    do:
+      {:error, 500, "native engine: the health record of container #{container.id} is malformed"}
+
+  defp inspect_health(_, _, _, :unavailable),
+    do: {:error, 503, "native engine: Incus health records are not available"}
+
+  defp inspect_health(container, state, record, health),
+    do: {:ok, 200, inspect_body(container, state, record, health)}
+
+  defp inspect_body(container, state, record, health) do
     config = container.config
     docker_state = docker_state(container, record)
+
+    docker_state =
+      if is_map(health), do: Map.put(docker_state, "Health", health), else: docker_state
+
     host_config = config["HostConfig"] || %{}
 
     %{

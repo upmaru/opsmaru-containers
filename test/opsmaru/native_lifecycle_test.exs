@@ -11,6 +11,11 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
   @web "aaaa1111" <> String.duplicate("1", 56)
   @old "bbbb2222" <> String.duplicate("2", 56)
   @record "/.opsmaru/state/run.json"
+  @health "/.opsmaru/state/health.json"
+  @health_config %{"Test" => ["CMD", "/health"], "Retries" => 2}
+  @probe_start "2026-11-30T12:00:00.123456789Z"
+  @probe_end "2026-11-30T12:00:01.987654321Z"
+  @probe %{"start" => @probe_start, "end" => @probe_end, "exit_code" => -1, "output" => "timeout"}
   @image_id "sha256:" <> String.duplicate("b", 64)
   @init "/.opsmaru/init"
 
@@ -751,6 +756,133 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
     end
   end
 
+  describe "health projection" do
+    test "inspect shows only the current run's recorded health and the stored configuration",
+         %{context: context, native: native} do
+      web = install_health_fixture(native, 3, health(3, "unhealthy", 2, [@probe]))
+
+      assert {200, body} = call(context, "GET", "/containers/web/json")
+      assert body["Config"]["Healthcheck"] == @health_config
+
+      assert body["State"]["Health"] == %{
+               "Status" => "unhealthy",
+               "FailingStreak" => 2,
+               "Log" => [
+                 %{
+                   "Start" => @probe_start,
+                   "End" => @probe_end,
+                   "ExitCode" => -1,
+                   "Output" => "timeout"
+                 }
+               ]
+             }
+
+      assert_received {:incus, {:read_file, ^web, @health}}
+
+      put_health(native, web, health(2, "healthy"))
+      assert {200, %{"State" => state}} = call(context, "GET", "/containers/web/json")
+      refute Map.has_key?(state, "Health")
+      assert_received {:incus, {:read_file, ^web, @health}}
+
+      ScriptedIncus.update(native, fn state ->
+        ScriptedIncus.put_instance(state, web, fn row ->
+          Map.put(row, "state", %{"started_at" => DateTime.utc_now() |> DateTime.to_iso8601()})
+        end)
+      end)
+
+      put_health(native, web, health(3, "healthy"))
+      assert {200, %{"State" => state}} = call(context, "GET", "/containers/web/json")
+      refute Map.has_key?(state, "Health")
+      refute_received {:incus, {:read_file, ^web, @health}}
+    end
+
+    test "unconfigured and disabled checks never read a legacy container's health file",
+         %{context: context, native: native} do
+      web = Container.instance_name(@web)
+      put_health(native, web, health(1, "healthy"))
+      assert {200, %{"State" => state}} = call(context, "GET", "/containers/web/json")
+      refute Map.has_key?(state, "Health")
+      refute_received {:incus, {:read_file, ^web, @health}}
+
+      install_health_fixture(native, 3, health(3, "healthy"), %{"Test" => ["NONE"]})
+      assert {200, body} = call(context, "GET", "/containers/web/json")
+      assert body["Config"]["Healthcheck"] == %{"Test" => ["NONE"]}
+      refute Map.has_key?(body["State"], "Health")
+      refute_received {:incus, {:read_file, ^web, @health}}
+    end
+
+    test "inspect bounds health bytes, event count and probe contents",
+         %{context: context, native: native} do
+      web = install_health_fixture(native, 3, health(3, "starting"))
+
+      for data <- [
+            health(3, "unhealthy", 5, List.duplicate(@probe, 6)),
+            health(3, "healthy", 0, [%{@probe | "end" => "invalid time"}]),
+            String.duplicate(" ", 128 * 1024 + 1)
+          ] do
+        put_health(native, web, data)
+        assert {500, %{"message" => error}} = call(context, "GET", "/containers/web/json")
+        assert error =~ "health record of container"
+      end
+    end
+
+    test "listing uses the request version for health summaries and preserves status wording",
+         %{context: context, engine: engine, native: native} do
+      web = install_health_fixture(native, 3, health(3, "starting"))
+
+      assert {200, [%{"Id" => @web, "Status" => status} = entry]} =
+               list_with_nested(context, engine, "/v1.51/containers/json")
+
+      assert status =~ "(health: starting)"
+      refute Map.has_key?(entry, "Health")
+
+      put_health(native, web, health(3, "healthy"))
+      assert {200, entries} = list_with_nested(context, engine, "/v1.52/containers/json?all=1")
+      healthy = Enum.find(entries, &(&1["Id"] == @web))
+      assert healthy["Status"] =~ "(healthy)"
+      assert healthy["Health"] == %{"Status" => "healthy", "FailingStreak" => 0}
+
+      inactive = Enum.find(entries, &(&1["Id"] == @old))
+      assert inactive["Health"] == %{"Status" => "none", "FailingStreak" => 0}
+      refute_received {:incus, {:read_file, "oc-bbbb22222222", @health}}
+
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, web, "Frozen"))
+
+      assert {200, [%{"Status" => paused, "Health" => %{"Status" => "healthy"}}]} =
+               list_with_nested(context, engine, "/v1.52/containers/json")
+
+      assert paused =~ "(Paused)"
+    end
+
+    test "health filters work for old APIs and fail when a matching candidate is unconfirmed",
+         %{context: context, engine: engine, native: native} do
+      web = install_health_fixture(native, 3, health(3, "healthy"))
+
+      filter = fn values ->
+        URI.encode_query(%{"filters" => Jason.encode!(%{"health" => values})})
+      end
+
+      path = "/v1.51/containers/json?"
+
+      assert {200, [%{"Id" => @web} = entry]} =
+               list_with_nested(context, engine, path <> filter.(["healthy", "starting"]))
+
+      refute Map.has_key?(entry, "Health")
+      assert {200, []} = list_with_nested(context, engine, path <> filter.(["unhealthy"]))
+      assert {200, []} = list_with_nested(context, engine, path <> filter.(["none"]))
+
+      assert {200, [%{"Id" => @old}]} =
+               list_with_nested(context, engine, path <> "all=1&" <> filter.(["none"]))
+
+      put_health(native, web, health(2, "healthy"))
+
+      assert {503, %{"message" => message}} =
+               list_with_nested(context, engine, path <> filter.(["healthy"]))
+
+      assert message =~ "health filter"
+    end
+  end
+
   # -- Helpers -------------------------------------------------------------------
 
   # Plays the shim's start: the instance runs and writes a new run record.
@@ -892,6 +1024,48 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       "oom_killed" => false,
       "error" => Keyword.get(extra, :error)
     })
+  end
+
+  defp install_health_fixture(native, run, data, health_config \\ @health_config) do
+    web = Container.instance_name(@web)
+
+    run_record =
+      record(run, nil, nil) |> Jason.decode!() |> Map.put("version", 2) |> Jason.encode!()
+
+    key = "user.opsmaru.containers.config"
+
+    ScriptedIncus.update(native, fn state ->
+      state
+      |> ScriptedIncus.put_instance(web, fn row ->
+        config = Jason.decode!(row["config"][key])
+        config = put_in(config["Config"]["Healthcheck"], health_config)
+        put_in(row["config"][key], Jason.encode!(config))
+      end)
+      |> ScriptedIncus.put_file(web, @record, run_record)
+      |> ScriptedIncus.put_file(web, @health, data)
+    end)
+
+    web
+  end
+
+  defp health(run, status, streak \\ 0, log \\ []) do
+    Jason.encode!(%{
+      "version" => 2,
+      "run" => run,
+      "status" => status,
+      "failing_streak" => streak,
+      "log" => log
+    })
+  end
+
+  defp put_health(native, instance, data),
+    do: ScriptedIncus.update(native, &ScriptedIncus.put_file(&1, instance, @health, data))
+
+  defp list_with_nested(context, engine, path) do
+    task = Task.async(fn -> call(context, "GET", path) end)
+    {head, ""} = serve(engine, 200, "[]")
+    assert head =~ "GET #{path} HTTP/1.1"
+    Task.await(task)
   end
 
   defp ago(seconds), do: DateTime.utc_now() |> DateTime.add(-seconds) |> DateTime.to_iso8601()
