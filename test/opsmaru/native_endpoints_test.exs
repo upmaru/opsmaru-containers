@@ -457,7 +457,9 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
 
       assert {:ok, row, _} = ScriptedIncus.get_instance(native.client, instance, deadline())
       assert {:ok, container} = Container.from_instance(row)
-      assert :ok = DNS.before_start(native, container, deadline())
+
+      assert {:started, :fixture, :ok} =
+               DNS.start(native, container, deadline(), fn -> {:started, :fixture} end)
 
       for malformed <- [
             %{"ExtraHosts" => ["bad\nname:192.0.2.1"]},
