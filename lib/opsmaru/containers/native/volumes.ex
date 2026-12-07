@@ -16,10 +16,15 @@ defmodule Opsmaru.Containers.Native.Volumes do
     with :ok <- local_driver(fields),
          {:ok, volume} <- prepare(fields) do
       serialize(context, volume.name, deadline, fn ->
-        provision(context, volume, maximum, deadline)
+        context
+        |> provision(volume, maximum, deadline, :create)
+        |> create_response(context)
       end)
     end
   end
+
+  defp create_response({:ok, observed, _}, context), do: {:ok, 201, describe(context, observed)}
+  defp create_response(error, _), do: error
 
   def check_nested(context, name, fun, deadline) when is_binary(name) and name != "" do
     if configured?(context) and Volume.name?(name) do
@@ -48,6 +53,23 @@ defmodule Opsmaru.Containers.Native.Volumes do
     end)
   end
 
+  def with_names(context, names, deadline, fun) do
+    lock_names(context, names |> Enum.uniq() |> Enum.sort(), deadline, fun)
+  end
+
+  defp lock_names(_, [], _, fun), do: fun.()
+
+  defp lock_names(context, [name | names], deadline, fun) do
+    serialize(context, name, deadline, fn -> lock_names(context, names, deadline, fun) end)
+  end
+
+  # The caller holds these same name locks while resolving volumes and
+  # submitting the instance that will reference them.
+  def prepare_mount(context, volume, maximum, deadline),
+    do: observe_existing(context, volume, maximum, deadline, :mount)
+
+  def create_mount(context, volume, deadline), do: submit(context, volume, deadline)
+
   def list(%{target: %{native: target}}, deadline) do
     case target.backend.list_volumes(target.client, target.storage_pool, deadline) do
       {:ok, volumes} -> {:ok, volumes}
@@ -65,7 +87,7 @@ defmodule Opsmaru.Containers.Native.Volumes do
 
   def remove(context, volume, deadline, force? \\ false) do
     serialize(context, volume.name, deadline, fn ->
-      case delete(context, volume, deadline) do
+      case delete_owned(context, volume, deadline) do
         :ok -> {:ok, 204}
         {:error, :in_use} -> {:error, 409, "remove #{volume.name}: volume is in use"}
         {:error, :not_found} when force? -> {:ok, 204}
@@ -169,18 +191,32 @@ defmodule Opsmaru.Containers.Native.Volumes do
     end
   end
 
-  defp provision(context, volume, maximum, deadline) do
+  defp provision(context, volume, maximum, deadline, action) do
+    case observe_existing(context, volume, maximum, deadline, action) do
+      {:ok, nil} -> submit(context, volume, deadline)
+      result -> result
+    end
+  end
+
+  defp observe_existing(context, volume, maximum, deadline, action) do
     with {:ok, existing} <- lookup(context, volume.name, deadline),
-         :ok <- nested_available(context, volume.name, maximum, deadline) do
-      if existing,
-        do: observed_response(context, existing, deadline),
-        else: submit(context, volume, deadline)
+         :ok <- nested_available(context, volume.name, maximum, deadline, action) do
+      case existing do
+        nil ->
+          {:ok, nil}
+
+        _ when action == :mount and volume.anonymous ->
+          conflict(volume.name, "its generated name is already in use")
+
+        existing ->
+          backed(context, existing, deadline, :reused)
+      end
     end
   end
 
   defp submit(%{target: %{native: target}} = context, volume, deadline) do
     case target.backend.create_volume(target.client, target.storage_pool, volume, deadline) do
-      :ok -> {:ok, 201, describe(context, volume)}
+      :ok -> {:ok, volume, :created}
       {:error, :conflict} -> observe_create(context, volume, deadline, :conflict)
       {:error, :uncertain} -> observe_create(context, volume, deadline, :uncertain)
       {:error, _} -> unavailable()
@@ -190,14 +226,10 @@ defmodule Opsmaru.Containers.Native.Volumes do
   defp observe_create(context, volume, deadline, outcome) do
     case fetch(context, volume.name, deadline) do
       {:ok, %Volume{} = observed} ->
-        if outcome == :conflict or Volume.same_identity?(volume, observed),
-          do: observed_response(context, observed, deadline),
-          else: unconfirmed()
+        conclude_create(context, volume, observed, deadline, outcome)
 
-      {:ok, nil} ->
-        if outcome == :conflict,
-          do: conflict(volume.name, "its Incus key is already in use"),
-          else: unconfirmed()
+      {:ok, nil} when outcome == :conflict ->
+        conflict(volume.name, "its Incus key is already in use")
 
       {:error, 409, _} = error ->
         error
@@ -207,14 +239,26 @@ defmodule Opsmaru.Containers.Native.Volumes do
     end
   end
 
-  defp observed_response(%{target: %{native: target}} = context, volume, deadline) do
+  defp conclude_create(context, %{anonymous: false}, observed, deadline, :conflict),
+    do: backed(context, observed, deadline, :reused)
+
+  defp conclude_create(_, %{name: name}, _, _, :conflict),
+    do: conflict(name, "its generated name is already in use")
+
+  defp conclude_create(context, requested, observed, deadline, :uncertain) do
+    if Volume.same_identity?(requested, observed),
+      do: backed(context, observed, deadline, :created),
+      else: unconfirmed()
+  end
+
+  defp backed(%{target: %{native: target}}, volume, deadline, result) do
     if target.backend.volume_backed?(
          target.client,
          target.storage_pool,
          volume.incus_name,
          deadline
        ),
-       do: {:ok, 201, describe(context, volume)},
+       do: {:ok, volume, result},
        else: unconfirmed()
   end
 
@@ -231,19 +275,27 @@ defmodule Opsmaru.Containers.Native.Volumes do
     end
   end
 
-  defp delete(%{target: %{native: target}}, volume, deadline),
+  def delete_owned(%{target: %{native: target}}, volume, deadline),
     do: target.backend.delete_volume(target.client, target.storage_pool, volume, deadline)
 
   defp describe(%{target: %{native: target}}, volume),
     do: Volume.response(volume, target.storage_pool, target.client.connection.project)
 
-  defp nested_available(context, name, maximum, deadline) do
+  defp nested_available(context, name, maximum, deadline, action) do
     target = "/v#{maximum}/volumes/" <> URI.encode(name, &URI.char_unreserved?/1)
 
     case EngineRequest.json(context, "GET", target, nil, deadline) do
-      {:ok, 200, %{"Name" => ^name}} -> conflict(name, "belongs to the nested engine")
-      {:ok, 404, _} -> :ok
-      _ -> {:error, 503, "Docker engine is not ready to verify volume ownership"}
+      {:ok, 200, %{"Name" => ^name}} when action == :mount ->
+        {:error, 400, "volume #{name} belongs to the nested engine"}
+
+      {:ok, 200, %{"Name" => ^name}} ->
+        conflict(name, "belongs to the nested engine")
+
+      {:ok, 404, _} ->
+        :ok
+
+      _ ->
+        {:error, 503, "Docker engine is not ready to verify volume ownership"}
     end
   end
 

@@ -43,6 +43,17 @@ defmodule Opsmaru.Containers.Native.Target do
   if map_size(@digests) != map_size(@architectures),
     do: raise("priv/native_init/README.md must list one digest per architecture")
 
+  # A digest is eligible for mounts only after the associated shim and
+  # appliance have completed the production mount qualification. The digest
+  # is still checked against the normal architecture pin and loaded bytes.
+  @mount_digests File.read!(@readme)
+                 |> String.split("\n")
+                 |> Enum.flat_map(fn line ->
+                   Regex.run(~r/\ANative mounts V2: `([0-9a-f]{64})`\z/, line,
+                     capture: :all_but_first
+                   ) || []
+                 end)
+
   # The shim's own bounds for rotation (`priv/native_init/spec.go`).
   @min_log_size 4_096
   @max_log_files 10_000
@@ -99,6 +110,13 @@ defmodule Opsmaru.Containers.Native.Target do
 
   @doc false
   def digests, do: @digests
+
+  @doc false
+  def mounts_supported?(%__MODULE__{storage_pool: pool, init: init}) when is_binary(pool),
+    do: Enum.any?(init, fn {_, shim} -> mounts_supported?(shim) end)
+
+  def mounts_supported?(%{sha256: digest}), do: digest in @mount_digests
+  def mounts_supported?(_), do: false
 
   @doc false
   def default_log, do: @default_log
