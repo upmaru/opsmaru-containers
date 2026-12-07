@@ -13,17 +13,24 @@ import (
 )
 
 const (
-	maxFile      = 256 << 10
-	maxNames     = 512
-	maxAddresses = 32
+	maxFile  = 256 << 10
+	maxNames = 512
 )
 
 type recordFile struct {
-	path string
+	path   string
+	report func(error)
 
 	mutex   sync.Mutex
 	stamp   os.FileInfo
 	current *recordSet
+	failed  rejectedRecords
+}
+
+type rejectedRecords struct {
+	stamp     os.FileInfo
+	message   string
+	unchanged bool
 }
 
 type recordSet struct {
@@ -40,38 +47,59 @@ func (f *recordFile) reload() (*recordSet, error) {
 
 	info, err := os.Lstat(f.path)
 	if err != nil {
-		return f.current, err
+		return f.reject(nil, err, false)
 	}
-	if f.stamp != nil && os.SameFile(info, f.stamp) &&
-		info.Size() == f.stamp.Size() && info.ModTime().Equal(f.stamp.ModTime()) {
+	if sameVersion(info, f.stamp) {
+		f.failed = rejectedRecords{}
+		return f.current, nil
+	}
+	if f.failed.unchanged && sameVersion(info, f.failed.stamp) {
 		return f.current, nil
 	}
 
 	file, err := os.OpenFile(f.path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return f.current, err
+		return f.reject(info, err, false)
 	}
 	defer file.Close()
-	info, err = file.Stat()
+	opened, err := file.Stat()
 	if err != nil {
-		return f.current, err
+		return f.reject(info, err, false)
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxFile {
-		return f.current, fmt.Errorf("DNS records must be a regular file no larger than %d bytes", maxFile)
+	if !opened.Mode().IsRegular() || opened.Size() > maxFile {
+		return f.reject(opened, fmt.Errorf("DNS records must be a regular file no larger than %d bytes", maxFile), true)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxFile+1))
 	if err != nil {
-		return f.current, err
+		return f.reject(opened, err, false)
 	}
 	if len(data) > maxFile {
-		return f.current, fmt.Errorf("DNS records exceed %d bytes", maxFile)
+		return f.reject(opened, fmt.Errorf("DNS records exceed %d bytes", maxFile), true)
 	}
-	f.stamp = info
 	loaded, err := parseRecords(data)
-	if err == nil {
-		f.current = loaded
+	if err != nil {
+		return f.reject(opened, err, true)
 	}
+	f.current, f.stamp = loaded, opened
+	f.failed = rejectedRecords{}
+	return loaded, nil
+}
+
+func (f *recordFile) reject(stamp os.FileInfo, err error, unchanged bool) (*recordSet, error) {
+	message := err.Error()
+	if f.current != nil && f.report != nil &&
+		(message != f.failed.message || !sameVersion(stamp, f.failed.stamp)) {
+		f.report(err)
+	}
+	f.failed = rejectedRecords{stamp: stamp, message: message, unchanged: unchanged}
 	return f.current, err
+}
+
+func sameVersion(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 func parseRecords(data []byte) (*recordSet, error) {
@@ -92,10 +120,12 @@ func parseRecords(data []byte) (*recordSet, error) {
 		if err != nil {
 			return nil, fmt.Errorf("record %q: %w", spelling, err)
 		}
-		if _, duplicate := loaded.names[name]; duplicate || len(addresses) == 0 || len(addresses) > maxAddresses {
+		if _, duplicate := loaded.names[name]; duplicate || len(addresses) == 0 {
 			return nil, fmt.Errorf("record %q: duplicate name or invalid address count", spelling)
 		}
 		seen := make(map[netip.Addr]bool)
+		replyA := dnsHeader + len(wire) + 4
+		replyAAAA := replyA
 		for _, address := range addresses {
 			addr, err := netip.ParseAddr(address)
 			if err != nil || addr.Zone() != "" {
@@ -104,6 +134,14 @@ func parseRecords(data []byte) (*recordSet, error) {
 			addr = addr.Unmap()
 			if !seen[addr] {
 				seen[addr] = true
+				if addr.Is4() {
+					replyA += recordHeader + 4
+				} else {
+					replyAAAA += recordHeader + 16
+				}
+				if replyA > maxTCPMessage || replyAAAA > maxTCPMessage {
+					return nil, fmt.Errorf("address response for %s exceeds the DNS TCP message limit", name)
+				}
 				loaded.names[name] = append(loaded.names[name], addr)
 				reverse := reverseName(addr)
 				loaded.reverse[reverse] = append(loaded.reverse[reverse], wire)

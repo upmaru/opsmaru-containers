@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -37,7 +38,9 @@ func Start(address netip.AddrPort, path string, upstreams []netip.AddrPort) (*Se
 	if !address.Addr().Is4() || !address.Addr().IsLoopback() {
 		return nil, errors.New("DNS listen address must be IPv4 loopback")
 	}
-	file := &recordFile{path: path}
+	file := &recordFile{path: path, report: func(err error) {
+		fmt.Fprintf(os.Stderr, "opsmaru-init: rejected DNS records, keeping last valid snapshot: %v\n", err)
+	}}
 	if _, err := file.reload(); err != nil {
 		return nil, fmt.Errorf("load DNS records: %w", err)
 	}
@@ -191,9 +194,19 @@ func forward(ctx context.Context, packet []byte, address netip.AddrPort, transpo
 	if err != nil {
 		return nil, err
 	}
-	if len(response) < dnsHeader || len(response) > limit ||
+	if len(response) < dnsHeader ||
 		response[0] != packet[0] || response[1] != packet[1] || response[2]&0x80 == 0 {
 		return nil, errors.New("invalid upstream DNS reply")
+	}
+	if len(response) > limit {
+		// The UDP read may contain only part of a record. Return an intact
+		// question with TC so the client retries the unchanged query over TCP.
+		q, ok := parseQuestion(packet)
+		if !ok {
+			return nil, errors.New("invalid DNS question for truncated upstream reply")
+		}
+		response = responseHeader(packet, q, 0)
+		response[2] |= 2
 	}
 	return response, nil
 }

@@ -133,6 +133,137 @@ func TestGoResolverAndAtomicReload(t *testing.T) {
 	assertAddress(direct, "ip4", "192.0.2.22")
 }
 
+func TestScaledAliasesLoadAndReload(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dns.json")
+	records := map[string][]string{"ipv4": {}, "dual": {}}
+	for i := 1; i <= 33; i++ {
+		records["ipv4"] = append(records["ipv4"], fmt.Sprintf("192.0.2.%d", i))
+	}
+	for i := 1; i <= 17; i++ {
+		records["dual"] = append(records["dual"], fmt.Sprintf("198.51.100.%d", i), fmt.Sprintf("2001:db8::%x", i))
+	}
+	writeSnapshot := func(path string, names map[string][]string) {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{"version": 1, "records": names})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, path, string(data))
+	}
+	writeSnapshot(path, records)
+	gate := startResolver(t, path)
+	query := testQuery("ipv4", recordA)
+	udp := exchange(t, gate, "udp", query)
+	if udp[2]&2 == 0 {
+		t.Fatal("scaled IPv4 alias did not offer TCP fallback")
+	}
+	assertRecords(t, answerData(t, query, exchange(t, gate, "tcp", query)), slices.Clone(records["ipv4"]))
+
+	records["ipv4"] = append(records["ipv4"], "192.0.2.34")
+	updated := filepath.Join(dir, "new.json")
+	writeSnapshot(updated, records)
+	if err := os.Rename(updated, path); err != nil {
+		t.Fatal(err)
+	}
+	assertRecords(t, answerData(t, query, exchange(t, gate, "tcp", query)), slices.Clone(records["ipv4"]))
+	for _, family := range []uint16{recordA, recordAAAA} {
+		query := testQuery("dual", family)
+		var expected []string
+		for _, address := range records["dual"] {
+			if netip.MustParseAddr(address).Is4() == (family == recordA) {
+				expected = append(expected, address)
+			}
+		}
+		assertRecords(t, answerData(t, query, exchange(t, gate, "tcp", query)), expected)
+	}
+}
+
+func TestOversizedUpstreamUDPEnablesTCPRetry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dns.json")
+	writeFile(t, path, `{"version":1,"records":{}}`)
+	var data [][]byte
+	for i := 1; i <= 200; i++ {
+		data = append(data, netip.MustParseAddr(fmt.Sprintf("2001:db8::%x", i)).AsSlice())
+	}
+	received := make(chan forwarded, 2)
+	upstream := startFixture(t, func(packet []byte, transport string) []byte {
+		received <- forwarded{packet: packet, transport: transport}
+		q, _ := parseQuestion(packet)
+		return localReply(packet, q, slices.Clone(data), "tcp")
+	})
+	gate := startResolver(t, path, netip.MustParseAddrPort(upstream))
+	packet := testQuery("large", recordAAAA)
+	binary.BigEndian.PutUint16(packet[10:12], 1)
+	// An EDNS OPT record advertising 8192 bytes.
+	packet = append(packet, 0, 0, 41, 32, 0, 0, 0, 0, 0, 0, 0)
+	response := exchange(t, gate, "udp", packet)
+	q, _ := parseQuestion(packet)
+	if len(response) != q.end || response[2]&2 == 0 || response[3]&15 != 0 ||
+		binary.BigEndian.Uint16(response[6:8]) != 0 || !bytes.Equal(response[12:], packet[12:q.end]) {
+		t.Fatalf("expected an intact TC response with no answer records, got %x", response)
+	}
+	assertForwarded(t, received, "udp", packet)
+	response = exchange(t, gate, "tcp", packet)
+	if len(response) <= maxUDPMessage || response[2]&2 != 0 || len(answerData(t, packet, response)) != len(data) {
+		t.Fatalf("TCP did not return the complete upstream reply: length=%d", len(response))
+	}
+	assertForwarded(t, received, "tcp", packet)
+}
+
+func TestRejectedReplacementsReportOnceAndPreserveSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dns.json")
+	writeFile(t, path, `{"version":1,"records":{"service":["192.0.2.20"]}}`)
+	var warnings []string
+	file := &recordFile{path: path, report: func(err error) { warnings = append(warnings, err.Error()) }}
+	initial, err := file.reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replace := func(contents string) {
+		t.Helper()
+		next := filepath.Join(dir, "candidate.json")
+		writeFile(t, next, contents)
+		if err := os.Rename(next, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove := func() {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rejected := func(want int, snapshot *recordSet) {
+		t.Helper()
+		for range 3 {
+			current, _ := file.reload()
+			if current != snapshot {
+				t.Fatal("invalid replacement displaced last valid snapshot")
+			}
+		}
+		if len(warnings) != want {
+			t.Fatalf("got %d warnings, want %d: %v", len(warnings), want, warnings)
+		}
+	}
+	replace("{")
+	rejected(1, initial)
+	replace("{")
+	rejected(2, initial)
+	remove()
+	rejected(3, initial)
+	replace(strings.Repeat(" ", maxFile+1))
+	rejected(4, initial)
+	replace(`{"version":1,"records":{"service":["192.0.2.21"]}}`)
+	current, err := file.reload()
+	if err != nil || initial == current || len(warnings) != 4 {
+		t.Fatalf("valid recovery failed: records=%v, warnings=%v, err=%v", current, warnings, err)
+	}
+	remove()
+	rejected(5, current)
+}
+
 func TestInvalidQuestionsAndTruncatedUDP(t *testing.T) {
 	clean := testQuery("service", recordAAAA)
 	invalid := slices.Clone(clean)
