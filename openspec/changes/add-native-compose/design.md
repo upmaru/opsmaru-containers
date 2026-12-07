@@ -127,10 +127,10 @@ The responder is standard-library Go, like the rest of the shim, and parses only
 Today a native container keeps its image's or Incus's `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` (a recorded difference of the native change). In this change the library generates them as dockerd does, in the spec's new `files` field, and the shim bind-mounts them over the image's paths before starting the child:
 
 - `/etc/hostname`: the spec hostname.
-- `/etc/hosts`: localhost entries, the container's addresses with its hostname, and `HostConfig.ExtraHosts`, which therefore moves from refused to translated (`host-gateway` resolves to the default network's gateway).
+- `/etc/hosts`: localhost entries, the container's verified managed-network addresses with its hostname, and `HostConfig.ExtraHosts`. The trusted native target supplies the IPv4 address of the inherited default bridge for `host-gateway`. A missing address refuses the alias before container creation.
 - `/etc/resolv.conf`: `nameserver 127.0.0.11` and `options ndots:0` on a user-defined network, otherwise the resolvers Incus wrote, with `HostConfig.Dns`, `DnsSearch` and `DnsOptions` applied as dockerd applies them.
 
-The files live under `/.opsmaru/state/` and are rewritten in place, so a running process sees changes after a connect or disconnect.
+The files live under `/.opsmaru/state/`. Generated host files and custom resolver options require a qualified shim and a managed network. Live membership changes for a container with generated files remain gated until in-place updates are verified.
 
 ### 6. A Docker volume is an Incus custom volume
 
