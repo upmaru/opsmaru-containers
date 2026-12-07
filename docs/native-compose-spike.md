@@ -4,7 +4,7 @@ The Alpine reference run on 2026-12-06 used a fresh Apple Silicon Macus VM, Incu
 
 ## Verdict
 
-**The original project-owned bridge failed.** Incus refused a managed bridge in `macus-docker-spike` with `features.networks=true`. The revised [Native Compose change](../openspec/changes/add-native-compose/design.md) adopts host-owned managed bridges and Incus IPv4 ACLs. Gate 2.3 remains open for the revised model's production integration and acceptance. The DNS and mount tests below isolate their own prerequisites.
+**The original project-owned bridge failed.** Incus refused a managed bridge in `macus-docker-spike` with `features.networks=true`. The revised [Native Compose change](../openspec/changes/add-native-compose/design.md) adopts host-owned managed bridges and Incus IPv4 ACLs. The table below records the initial reference run. The [exOS LTS registry probe](#docker-registry-lifecycle-on-published-exos-lts) later qualified the revised bridge policy. The [remaining exOS LTS probes](#volume-port-restart-event-and-attach-probes-on-exos-lts) recorded the volume, port, restart, event, and terminal results.
 
 | Task | Result | Observation |
 | --- | --- | --- |
@@ -183,6 +183,61 @@ After exact-ID Docker removal, both lookups returned 404 and Docker and
 Incus inventory matched the baseline. The scoped fixture resources were
 removed. Endpoint allocation and Docker live connect and disconnect
 remain task 5.2.
+
+## Volume, port, restart, event and attach probes on exOS LTS
+
+The owner authorized these probes on a disposable Apple Silicon Macus VM running the published `exos-26.05-lts-2` with Incus 7.0.2, Linux 6.18.65, ZFS 2.4.4-1 and `instance_oci`. The appliance archive SHA-256 was `03a98e9e1faf1a1bf0a9b90c1cb2b5863bd49efdbe4fd6d7cbc5e84ebaab298a`. The Macus launcher revision was `7f7050edc98ad8bf7c9b9cca20eb17095fefeb00`, with `opsmaru_incus` 0.2.11. The probes used the VM's owner-only Incus socket, the restricted `macus-docker-spike` project, and a separate nested Docker control in `native-accept`. Two temporary managed bridges were created in the VM's default network registry.
+
+### ZFS volume lifecycle
+
+Incus created a custom filesystem volume in 113.86 ms and added it to a created, never-started OCI instance in 96.60 ms. These are individual elapsed times, including the Incus requests. The volume's `used_by` listed the instance and its project. Deletion while attached returned `The storage volume is still in use`. Removing the disk device allowed deletion.
+
+### Published IPv4 ports
+
+Non-NAT `bind=host` proxies transferred TCP and UDP from a routed peer. After changing the listener port before the instance's first start, the new port served the sentinel and the old port refused the connection. A duplicate non-NAT TCP listener caused Incus start to fail with `bind: address already in use`. The receiver saw the proxy's `127.0.0.1` source address.
+
+Concrete and wildcard `nat=true` proxies retained the routed client's IPv4 address for TCP and UDP with a static destination. Incus also accepted a NAT rule over an already working host proxy socket, and the new rule redirected a client reaching that endpoint. The initial native path uses non-NAT proxies so Incus claims the host socket and reports collisions. The recorded peer address difference is the proxy's loopback address inside the container. This tested guest IPv4 publishing. Macus forwarding to macOS localhost needs its own acceptance.
+
+The first run reached a missing route from the peer before the positive port control. The retry added routes for the two disposable bridge subnets only and left the peer's default route in place.
+
+### Daemon restart policies
+
+The Incus daemon was gracefully shut down and restarted through socket activation. Its PID changed from 896 to 11929. The Docker control used the pinned 29.10.0 nested engine, restarted separately with `systemctl restart docker.service` and live restore disabled. Its PID changed from 143 to 1288. Each started Docker fixture ran for more than eleven seconds before either a manual stop or the restart. In the table, the columns describe the workload immediately before its own daemon restart. `Created` means a container that had never been started.
+
+| Daemon and setting | Running | Manually stopped | Created |
+| --- | --- | --- | --- |
+| Incus `boot.autostart=true` | Running | Running | Running |
+| Incus `boot.autostart` unset | Running | Stopped | Stopped |
+| Incus `boot.autostart=false` | Stopped | Stopped | Stopped |
+| Docker `always` | Running | Running | Stopped |
+| Docker `unless-stopped` | Running | Stopped | Stopped |
+| Docker `on-failure:2` | Running | Running | Stopped |
+| Docker `no` | Stopped | Stopped | Stopped |
+
+To keep a created native `always` container stopped across host restart, leave Incus autostart disabled until the first successful Docker start. Docker 29.10.0's restore checks that a container has run before and delegates to its restart manager with the persisted exit code and elapsed run time. The control recorded the `on-failure:2` restore outcomes for this fixture. It did not capture every exit code across daemon shutdown. Native `on-failure` remains disabled across Incus host restart, a recorded difference from the two observed Docker restore cases. Its in-instance restart and retry-limit behavior is unchanged by the host restore decision. [Docker 29.10.0 restore](https://github.com/moby/moby/blob/docker-v29.10.0/daemon/daemon.go#L538-L549), [restart decision inputs](https://github.com/moby/moby/blob/docker-v29.10.0/daemon/container/container.go#L507-L515).
+
+### Lifecycle event fields
+
+The two event subscriptions were open before the mutations. Registry `network-created`, `network-updated`, and `network-deleted` came through the `default` stream with a network resource path and no `context` or event `project`. The workload stream included the following fields:
+
+| Incus action | Observed context | Correlation needed |
+| --- | --- | --- |
+| `instance-created` | `location`, `storage-pool`, `type` | Resolve Docker ownership and identity from the instance. |
+| `instance-started`, `instance-stopped`, `instance-deleted` | Empty | Use the instance's run record and retain identity across deletion. |
+| `instance-updated` after disk add or remove | Empty | Compare the previous and current devices. |
+| `instance-exec` | `command` | Use shim records for exec completion. |
+| `storage-volume-created` | `type: custom` | Scope using the subscription, project query on the source, and owned volume metadata. |
+| `storage-volume-updated`, `storage-volume-deleted` | Empty | Keep owned identity across deletion. The event project was absent. |
+
+Registry network ownership must be cached before deletion. Device events came through as instance updates, so the collector needs observed endpoint and volume state to derive Docker membership and mount events.
+
+### Main-process attach and terminal
+
+The Go 1.25.14 Linux arm64 probe had SHA-256 `60dd895ba62ef5e4abb6cefe43dcf74e49031fec65a2ffbf22226af00915407a`. It served a guest-local attach socket and delegated a terminal to the child after the first attachment. The client buffered text before the instance start. An Incus exec relay connected to the socket after start and received the child's first output before the buffered text echo. The control channel changed the terminal from 40×100 to 30×90. The child reported stdin EOF. One child printed its first output and exited with code 17 in 960 µs. Detaching a separate relay left the same child PID alive while its heartbeat advanced. When no attach connected, the child started after 10,007 ms with the timeout flag set.
+
+The corrected relay probe used Alpine's BusyBox `test` applet to check socket readiness after the direct `/bin/test` path returned 127. The Alpine image was an OCI test workload inside exOS LTS. The probe covered the terminal, guest control socket and Incus exec channel. Docker `/attach` and `/resize` routing, its detach-key handling, and the production shim remain part of implementation acceptance.
+
+The runner removed its containers, volume and temporary bridges, restored the fixture projects' settings, and verified the original bridge was unchanged. It stopped the disposable VM, unloaded the scoped launch jobs, and retained the private logs. The installed Macus instance and OrbStack were untouched.
 
 ## Network options considered
 
