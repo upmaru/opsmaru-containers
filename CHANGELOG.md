@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.0 — 2026-12-07
+
+- Add opt-in native Docker Compose for exact host-selected projects on
+  qualified ARM64 exOS LTS. The native lane supports managed IPv4 networks
+  with per-bridge ACLs, service DNS and generated host files, shifted ZFS
+  volumes, and guest TCP and UDP port bindings. Existing and unregistered
+  Compose projects use the nested engine. Native request errors preserve
+  the chosen project placement.
+- Add qualified V2 mounts, copy-up and main-process attach. Newly created
+  volumes keep copy-up metadata outside the mounted data directory.
+  Existing volume records retain their original layout. The nested engine
+  remains the Docker image store and handles BuildKit.
+- Add native health, restart and event reporting. Configured workloads
+  report Docker's initial `starting` health before a confirmed probe.
+  Native event readers use a separate bounded lease. Mutations can wait
+  for reader recovery within the existing startup budget, and replay
+  reports actual coverage gaps.
+- Qualify the exact ARM64 shim on published exOS LTS with Incus 7.0.2.
+  Both 42-step Compose workflows and the corrected archived traces passed.
+  Dual-stack, AMD64 appliance support and macOS localhost forwarding
+  require separate qualification. See the
+  [native Compose acceptance report](https://github.com/upmaru/opsmaru-containers/blob/34cab392972eebf80d63e2ce1758320b969d9842/docs/native-compose-acceptance.md).
+
 ## 0.4.0 — 2026-12-06
 
 - Add opt-in native Incus OCI support for eligible Docker containers.
