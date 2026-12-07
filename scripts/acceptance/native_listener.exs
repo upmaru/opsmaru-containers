@@ -36,6 +36,8 @@ alias Opsmaru.Containers.Nested
 alias Opsmaru.Containers.Transport.ExecBridge
 alias Opsmaru.Incus
 
+Code.require_file("compose_ownership.exs", __DIR__)
+
 defmodule Opsmaru.Containers.Acceptance.NativeHost do
   @moduledoc false
   @behaviour Opsmaru.Containers.Host
@@ -56,13 +58,31 @@ end
 
 defmodule Opsmaru.Containers.Acceptance.NativeRouter do
   @moduledoc false
+  alias Opsmaru.Containers.Acceptance.ComposeOwnership
+
   def init(options), do: Opsmaru.Containers.Docker.Plug.init(options)
 
-  def call(conn, {peer, options}) do
+  def call(conn, {peer, options, ownership}) do
     conn
     |> Plug.Conn.put_private(:opsmaru_containers_peer, peer)
+    |> record_ownership(ownership)
     |> Opsmaru.Containers.Docker.Plug.call(options)
   end
+
+  defp record_ownership(conn, nil), do: conn
+  defp record_ownership(conn, {target, path}), do: ComposeOwnership.register(conn, target, path)
+end
+
+defmodule Opsmaru.Containers.Acceptance.PassiveHost do
+  @moduledoc false
+  @behaviour Opsmaru.Containers.Host
+  alias Opsmaru.Containers.Acceptance.NativeHost
+
+  @impl true
+  defdelegate context(request), to: NativeHost
+
+  @impl true
+  defdelegate authorize(request, context), to: NativeHost
 end
 
 environment = System.get_env()
@@ -116,6 +136,33 @@ registry? =
       raise "Set OPSMARU_NATIVE_NETWORK_REGISTRY=isolated to opt in"
   end
 
+differential? =
+  case environment["OPSMARU_COMPOSE_DIFFERENTIAL"] do
+    nil ->
+      false
+
+    "isolated" ->
+      unless registry? and environment["OPSMARU_DOCKER_ACCEPTANCE"] == "isolated" do
+        raise "Compose differential requires the isolated Docker and network registry opt-ins"
+      end
+
+      true
+
+    _ ->
+      raise "Set OPSMARU_COMPOSE_DIFFERENTIAL=isolated to opt in"
+  end
+
+compose_projects =
+  if differential? do
+    nonce = fetch!.("OPSMARU_COMPOSE_NONCE")
+
+    unless Regex.match?(~r/\A[a-z0-9]{8,24}\z/, nonce) do
+      raise "Compose differential requires an unused 8–24 character lowercase alphanumeric nonce"
+    end
+
+    %{nested: "ocref-n-" <> nonce, native: "ocref-i-" <> nonce}
+  end
+
 [{_, der, _}] =
   :public_key.pem_decode(File.read!(Path.join(conf, "servercerts/#{remote}.crt")))
 
@@ -141,8 +188,52 @@ end
 
 native_options = if registry?, do: [network_registry: connect.("default")], else: []
 
+native_options =
+  if differential? do
+    options =
+      [events: true, storage_pool: fetch!.("OPSMARU_NATIVE_STORAGE_POOL")] ++ native_options
+
+    case environment["OPSMARU_NATIVE_HOST_GATEWAY"] do
+      nil ->
+        options
+
+      gateway ->
+        case :inet.parse_ipv4strict_address(String.to_charlist(gateway)) do
+          {:ok, {first, _, _, _}} when first in 1..223 and first != 127 ->
+            Keyword.put(options, :host_gateway, gateway)
+
+          _ ->
+            raise "OPSMARU_NATIVE_HOST_GATEWAY must be the inherited fixture bridge unicast IPv4 address"
+        end
+    end
+  else
+    native_options
+  end
+
 {:ok, native} =
   Native.Target.new(connect.(native_project), %{"aarch64" => shim}, native_options)
+
+if differential? do
+  unless Native.Target.attach_configured?(native) and Native.Target.healthchecks?(native) do
+    raise "Compose differential requires a verified arm64 shim with enabled attach and health"
+  end
+
+  if gateway = environment["OPSMARU_NATIVE_HOST_GATEWAY"] do
+    unless Map.get(native, :host_gateway) == gateway do
+      raise "Compose differential requires production host-gateway support"
+    end
+  end
+
+  %Native.NetworkRegistry{} = registry = native.network_registry
+  deadline = System.monotonic_time(:millisecond) + 5_000
+
+  unless match?(
+           {:ok, %{"features.storage.volumes" => "true", "restricted.devices.proxy" => "allow"}},
+           Native.NetworkRegistry.workload(registry, deadline)
+         ) do
+    raise "Compose differential requires restricted workload access, proxy devices and project-local volumes"
+  end
+end
 
 target = %Nested.Target{client: connect.(engine_project), instance: instance, native: native}
 
@@ -201,9 +292,29 @@ context = %Context{
 
 :persistent_term.put({Opsmaru.Containers.Acceptance.NativeHost, :bind_source}, bind_source)
 
-File.mkdir_p!(directory)
+if differential? do
+  # The fixture never reuses an existing listener directory or unlinks its sockets.
+  File.mkdir!(directory)
+else
+  File.mkdir_p!(directory)
+end
+
 File.chmod!(directory, 0o700)
 telemetry = Path.join(directory, "telemetry.jsonl")
+
+if differential? do
+  manifest = %{
+    version: 1,
+    nested_project: engine_project,
+    native_project: native_project,
+    compose_projects: compose_projects,
+    shim: native.init["aarch64"].sha256
+  }
+
+  File.write!(Path.join(directory, "compose-differential.json"), Jason.encode!(manifest), [
+    :exclusive
+  ])
+end
 
 :telemetry.attach(
   "native-acceptance",
@@ -223,20 +334,44 @@ telemetry = Path.join(directory, "telemetry.jsonl")
   telemetry
 )
 
-options = [host: Opsmaru.Containers.Acceptance.NativeHost, admission_timeout: 5_000]
+native_host = Opsmaru.Containers.Acceptance.NativeHost
+passive_host = Opsmaru.Containers.Acceptance.PassiveHost
+ownership_path = Path.join(directory, "compose-ownership.jsonl")
 
 for engine <- [:nested, :native] do
   path = Path.join(directory, "#{engine}.sock")
-  File.rm(path)
-  peer = {context, engine}
+  unless differential?, do: File.rm(path)
+
+  {host, peer, ownership} =
+    case {differential?, engine} do
+      {true, :nested} ->
+        nested = %{target | native: nil}
+
+        passive = %{
+          context
+          | target: nested,
+            capabilities: %{context.capabilities | target: nested}
+        }
+
+        {passive_host, {passive, engine}, nil}
+
+      {true, :native} ->
+        placed = %{context | compose_placements: %{compose_projects.native => :native}}
+        {native_host, {placed, engine}, {native, ownership_path}}
+
+      {false, _} ->
+        {native_host, {context, engine}, nil}
+    end
+
+  options = [host: host, admission_timeout: 5_000]
 
   handler = %{
-    host: Opsmaru.Containers.Acceptance.NativeHost,
+    host: host,
     host_peer: peer,
     fallback:
       {Plug.Cowboy.Handler,
        {Opsmaru.Containers.Acceptance.NativeRouter,
-        {peer, Opsmaru.Containers.Acceptance.NativeRouter.init(options)}}}
+        {peer, Opsmaru.Containers.Acceptance.NativeRouter.init(options), ownership}}}
   }
 
   dispatch = :cowboy_router.compile([{:_, [{:_, CowboyHandler, handler}]}])

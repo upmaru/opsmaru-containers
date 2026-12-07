@@ -61,3 +61,99 @@ one automatic ordinary network and one explicit internal network through
 Compare the Incus bridge, ACL and project allowlist before and after the
 workflow. Record registry API results separately from traffic and endpoint
 qualification.
+
+## Native Compose differential
+
+Task 9.1 compares the reference workflow on two sockets of one disposable
+listener. The nested socket uses a host without an engine selector and a
+target without native capabilities. The native socket uses the configured
+native workload project, network registry, storage pool and event collector.
+Image pulls use the pinned nested engine in both runs.
+
+Before a real run, obtain explicit approval for the disposable exOS LTS VM.
+Use distinct `macus-docker-spike` and `native-accept` projects, private Incus
+credentials, and the pinned loopback HTTPS server certificate. Use the
+pinned Docker 29.10.0 CLI and engine (API 1.57), Compose 5.8.0, fresh workload
+projects, an unused VM port 18080 and a listener directory that does not
+exist yet. Configure the native workload project before starting the listener.
+
+- `features.networks=false`, `restricted=true`, and `restricted.devices.nic=managed`
+- A nonempty `restricted.networks.access` including the disposable VM's inherited bridge
+- `restricted.devices.proxy=allow` and `features.storage.volumes=true`
+- A ZFS pool supporting shifted custom filesystem volumes
+
+Run [the listener](../../../scripts/acceptance/native_listener.exs) with its
+documented environment and these additional variables. Set
+`OPSMARU_COMPOSE_NONCE` to the same unused 8–24 character lowercase
+alphanumeric nonce in both shells. The native socket uses that exact Compose
+project in the library's trusted placement map. The reference project
+uses `host-gateway`, so supply the observed IPv4 address of the inherited
+bridge to its native target.
+
+```sh
+export OPSMARU_NATIVE_NETWORK_REGISTRY=isolated OPSMARU_DOCKER_ACCEPTANCE=isolated
+export OPSMARU_COMPOSE_DIFFERENTIAL=isolated OPSMARU_NATIVE_STORAGE_POOL="$FIXTURE_ZFS_POOL"
+export OPSMARU_NATIVE_HOST_GATEWAY="$FIXTURE_INHERITED_BRIDGE_IPV4"
+MIX_ENV=test mise exec -- mix run --no-halt scripts/acceptance/native_listener.exs
+```
+
+The listener checks the pinned arm64 shim and the existing attach and health
+capabilities. Full verification also needs mount and copy-up support,
+generated files and service DNS, restart policies, and the Compose event
+path enabled for that exact build. A missing production capability is a
+failed prerequisite. The fixture uses the product's digest allowlist.
+
+From another shell with the same isolated flags and listener directory, set
+`OPSMARU_DOCKER_CLI` and `OPSMARU_DOCKER_PLUGIN_DIR` to the independent pinned
+binaries and `OPSMARU_COMPOSE_OUT` to a new absolute directory.
+Run a nonce-scoped temporary HTTP responder on the inherited IPv4 NIC of the
+owned nested engine instance, outside both Compose bridge subnets. Set
+`OPSMARU_COMPOSE_EGRESS_HOST`, `OPSMARU_COMPOSE_EGRESS_PORT` and
+`OPSMARU_COMPOSE_EGRESS_TOKEN` to its address, port and nonce. It must return
+that nonce on a request to the path named by the nonce. Remove the responder
+before disposing of the engine.
+
+```sh
+mise exec -- sh test/acceptance/compose/differential.sh --dry-run
+mise exec -- sh test/acceptance/compose/differential.sh
+```
+
+The runner uses the nested control first so both runs can use port 18080.
+Each lane gets a fresh private Docker configuration. The ownership ledger
+joins each Docker container, network and volume create response to the full
+identity read from the correct Incus project before sending the response.
+This observes short-lived `--rm` containers before they can disappear. The
+evidence includes the exact OCI shim, ready managed networks and their
+workload grants, and shifted volume identities and backing. Missing or
+uncertain ownership fails the comparison.
+
+The egress probe confirms the responder is outside both Compose subnets. The
+ordinary-only control reaches it before and after the internal-only cache's
+attempt, which must fail at the network layer. The comparison checks service counts, health and exits,
+the fixed port, distinct ephemeral TCP allocations and the UDP allocation,
+DNS names, mount paths and sizes, SQL data across `down` and a second
+`up`, attach output, one-off removal, and the retry limit. Generated IDs,
+hostnames, addresses, timestamps, output order, ephemeral port numbers and
+the attached interrupt's 0/130 status can vary. The recorded Compose
+subscription must replay a start whose successful response completed before
+the event request. The recorder orders these observations across all connections.
+Mixed replay chronology, explicit
+TTY resize, UDP datagram delivery and macOS forwarding require independent
+tests.
+
+After the workflow, `down -v` must remove the second-cycle anonymous
+volumes and the labelled objects. The script removes a first-cycle cache
+or migration anonymous volume only if its saved identity matches and it
+has no container reference. The native lane also requires the matching
+Incus attachment evidence. Keep the private evidence on failure and
+reconcile exact IDs before removing ambiguous resources. Compare the Incus
+instances, volumes, bridges, ACLs and allowlist with the isolated VM's
+baseline before disposing of the two test projects.
+
+Run the dry-run and ownership parser checks offline.
+
+```sh
+sh -n test/acceptance/compose/workflow.sh
+sh -n test/acceptance/compose/differential.sh
+mise exec -- node --test test/acceptance/compose/compare.test.mjs
+```
