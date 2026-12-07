@@ -4,7 +4,16 @@ defmodule Opsmaru.Containers.Native.EventsTest do
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.{Admission, EventsStream}
   alias Opsmaru.Containers.Docker.Plug, as: DockerPlug
-  alias Opsmaru.Containers.Native.{Container, EventHistory, Events, NetworkRegistry, Volume}
+
+  alias Opsmaru.Containers.Native.{
+    Container,
+    EventHistory,
+    Events,
+    ExitHistory,
+    NetworkRegistry,
+    Volume
+  }
+
   alias Opsmaru.Containers.TestSupport.{EngineFixture, ScriptedIncus}
   alias Opsmaru.Incus
 
@@ -14,6 +23,9 @@ defmodule Opsmaru.Containers.Native.EventsTest do
   @utc_ns 1_800_000_000_000_000_000
   @stamp "2027-01-15T08:00:00.000000123Z"
   @date "Fri, 15 Jan 2027 08:00:00 GMT"
+  @run_path "/.opsmaru/state/run.json"
+  @exits "/.opsmaru/state/exits.log"
+  @health "/.opsmaru/state/health.json"
 
   defmodule Backend do
     def subscribe(client, deadline) do
@@ -45,7 +57,26 @@ defmodule Opsmaru.Containers.Native.EventsTest do
       :ok
     end
 
-    def read_file(client, name, "/.opsmaru/state/run.json", _, _) do
+    def read_file(client, name, path, limit, _) do
+      send(observer(client), {:sample_file, name, path, limit})
+
+      case Map.fetch(get(client, :run_files), {name, path}) do
+        {:ok, bytes} -> {:ok, bytes}
+        :error -> legacy_file(client, name, path)
+      end
+    end
+
+    def instance_state(client, name, _) do
+      case get(client, :instances)[name] do
+        %{"status" => status, "runtime" => runtime} ->
+          {:ok, Map.put(runtime, "status", status)}
+
+        _ ->
+          {:error, :not_found}
+      end
+    end
+
+    defp legacy_file(client, name, "/.opsmaru/state/run.json") do
       case get(client, :instances)[name] do
         %{"status" => "Running"} ->
           {:ok, ~s({"version":1,"run":1,"pid":2,"started_at":"2027-01-15T08:00:00Z"})}
@@ -54,6 +85,8 @@ defmodule Opsmaru.Containers.Native.EventsTest do
           {:error, :not_found}
       end
     end
+
+    defp legacy_file(_, _, _), do: {:error, :not_found}
 
     def update_state(client, name, "start", false, _) do
       project = client.connection.project
@@ -162,6 +195,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
              ownership_gate: nil,
              readers: %{},
              instances: %{},
+             run_files: %{},
              networks: %{},
              volumes: %{},
              allowlist: ["incusbr0"],
@@ -754,6 +788,236 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert {:error, 502, _} =
              EventsStream.appliance_time(query, headers, {900_000_000, 800_000_000})
   end
+
+  test "one sample retains every completed restart between reads and emits no duplicate starts",
+       fixture do
+    {collector, name} = watched(fixture, restart_config())
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+    assert {:ok, []} = Events.next(collector, live, deadline())
+
+    put_run_files(fixture.agent, name, %{
+      @run_path => active_run(4, 6),
+      @exits => exit_line(1, 0, 1, 7) <> exit_line(2, 2, 3, 9) <> exit_line(3, 4, 5, 11)
+    })
+
+    sample(collector, name, fn sample -> sample.run == 4 end)
+
+    assert {:ok, records} = Events.next(collector, live, deadline())
+    assert Enum.map(records, & &1["Action"]) == ~w(die start die start die start)
+
+    assert Enum.map(records, & &1["timeNano"]) ==
+             for(sec <- 1..6, do: @utc_ns + sec * 1_000_000_000)
+
+    assert [{"7", "true"}, {"9", "true"}, {"11", "true"}] =
+             for(
+               %{"Action" => "die", "Actor" => %{"Attributes" => attrs}} <- records,
+               do: {attrs["exitCode"], attrs["restarting"]}
+             )
+
+    sample(collector, name, fn sample -> sample.run == 4 end)
+    assert {:ok, []} = Events.next(collector, live, deadline())
+  end
+
+  test "a journal gap stays visible while later proven runs remain replayable", fixture do
+    {collector, name} = watched(fixture, restart_config())
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    put_run_files(fixture.agent, name, %{
+      @run_path => active_run(4, 6),
+      @exits => exit_line(1, 0, 1, 7) <> exit_line(3, 4, 5, 11)
+    })
+
+    sample(collector, name, fn sample -> sample.run == 4 end)
+    assert {:error, :event_gap} = Events.next(collector, live, deadline())
+
+    history = :sys.get_state(collector).history
+    now = System.monotonic_time(:millisecond)
+    clock = @utc_ns + 10_000_000_000
+
+    assert {:error, :event_gap} =
+             EventHistory.replay(
+               history,
+               @utc_ns + 2_000_000_000,
+               @utc_ns + 3_000_000_000,
+               clock,
+               now
+             )
+
+    assert {:ok, _, later} =
+             EventHistory.replay(
+               history,
+               @utc_ns + 4_000_000_000,
+               @utc_ns + 6_000_000_000,
+               clock,
+               now
+             )
+
+    assert Enum.map(later, & &1["Action"]) == ~w(start die start)
+  end
+
+  test "a backward appliance timestamp leaves a replay gap despite contiguous run numbers",
+       fixture do
+    {collector, name} = watched(fixture, restart_config())
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    put_run_files(fixture.agent, name, %{
+      @run_path => active_run(3, 7),
+      @exits => exit_line(1, 0, 5, 7) <> exit_line(2, 4, 6, 9)
+    })
+
+    sample(collector, name, fn sample -> sample.run == 3 end)
+    assert {:error, :event_gap} = Events.next(collector, live, deadline())
+  end
+
+  test "only transitions in current run health are emitted, with the probe timestamp", fixture do
+    configured = %{"Config" => %{"Healthcheck" => %{"Test" => ["CMD", "true"]}}}
+    {collector, name} = watched(fixture, configured, %{@health => probe("starting", 1)})
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    put_run_files(fixture.agent, name, %{@health => probe("healthy", 1)})
+    sample(collector, name, fn sample -> sample.health == "healthy" end)
+
+    assert {:ok, [%{"Action" => "health_status: healthy", "timeNano" => first}]} =
+             Events.next(collector, live, deadline())
+
+    assert first == @utc_ns + 1_000_000_129
+
+    put_run_files(fixture.agent, name, %{@health => probe("unhealthy", 2)})
+    sample(collector, name, fn sample -> sample.health == "healthy" end)
+    assert {:ok, []} = Events.next(collector, live, deadline())
+
+    put_run_files(fixture.agent, name, %{@health => probe("unhealthy", 1)})
+    sample(collector, name, fn sample -> sample.health == "unhealthy" end)
+
+    assert {:ok, [%{"Action" => "health_status: unhealthy", "timeNano" => second}]} =
+             Events.next(collector, live, deadline())
+
+    assert second == @utc_ns + 2_000_000_129
+  end
+
+  test "a stale watched key never reads files from a replaced owner identity", fixture do
+    {collector, name} = watched(fixture, restart_config())
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    Agent.update(fixture.agent, fn state ->
+      put_in(
+        state.instances[name]["config"]["user.opsmaru.containers.id"],
+        String.duplicate("a", 12) <> String.duplicate("b", 52)
+      )
+    end)
+
+    send(collector, :tick)
+    assert wait_for(collector, &(&1.history.seq == 1))
+    assert {:error, :event_gap} = Events.next(collector, live, deadline())
+    refute_received {:sample_file, ^name, @run_path, _}
+  end
+
+  test "passive targets and enabled targets without watched running workloads do not poll",
+       fixture do
+    data = instance("without-checks", "Running")
+    Agent.update(fixture.agent, &%{&1 | instances: %{data["name"] => data}})
+
+    disabled = with_native(fixture.context, &%{&1 | events?: false})
+    assert :disabled = Events.ensure(disabled, deadline())
+    refute_received {:subscribed, _, _, _}
+
+    {collector, _, _} = open(fixture.context)
+    send(collector, :tick)
+    assert %{sampler: nil, run_samples: %{}} = :sys.get_state(collector)
+    refute_received {:sample_file, _, _, _}
+  end
+
+  test "exit records have strict byte, sequence and committed line boundaries" do
+    committed = exit_line(1, 0, 1, 7)
+    assert {:ok, [%{run: 1, code: 7}]} = ExitHistory.parse(committed <> ~s({"run":2))
+    assert {:error, :exit_history} = ExitHistory.parse(committed <> committed)
+    assert {:error, :exit_history} = ExitHistory.parse(exit_line(1, 1, 0, 7))
+    assert {:error, :exit_history} = ExitHistory.parse(String.duplicate("a", 1_024))
+  end
+
+  defp watched(fixture, config, extra \\ %{}) do
+    data = instance("watched", "Running")
+    name = data["name"]
+    data = put_in(data["config"]["user.opsmaru.containers.config"], Jason.encode!(config))
+    data = Map.put(data, "runtime", %{"pid" => 96, "started_at" => stamp(-1)})
+    Agent.update(fixture.agent, &%{&1 | instances: %{name => data}})
+    put_run_files(fixture.agent, name, Map.put(extra, @run_path, active_run(1, 0)))
+    {collector, _, _} = open(fixture.context)
+    sample(collector, name, fn sample -> sample.run == 1 end)
+    {collector, name}
+  end
+
+  defp sample(collector, name, predicate) do
+    send(collector, :tick)
+    assert_receive {:sample_file, ^name, @run_path, 65_536}, 1_000
+
+    assert wait_for(collector, fn state ->
+             case {state.sampler, state.run_samples[{:container, name}]} do
+               {nil, {_, current}} when is_map(current) -> predicate.(current)
+               _ -> false
+             end
+           end)
+  end
+
+  defp put_run_files(agent, name, files) do
+    Agent.update(agent, fn state ->
+      records = Map.new(files, fn {path, bytes} -> {{name, path}, bytes} end)
+      %{state | run_files: Map.merge(state.run_files, records)}
+    end)
+  end
+
+  defp restart_config, do: %{"HostConfig" => %{"RestartPolicy" => %{"Name" => "always"}}}
+
+  defp active_run(run, second),
+    do:
+      Jason.encode!(%{
+        "version" => 2,
+        "run" => run,
+        "pid" => run + 10,
+        "started_at" => stamp(second)
+      })
+
+  defp exit_line(run, started, finished, code) do
+    Jason.encode!(%{
+      "version" => 2,
+      "run" => run,
+      "started_at" => stamp(started),
+      "finished_at" => stamp(finished),
+      "exit_code" => code,
+      "signal" => nil,
+      "oom_killed" => false
+    }) <> "\n"
+  end
+
+  defp probe("starting", run) do
+    Jason.encode!(%{
+      "version" => 2,
+      "run" => run,
+      "status" => "starting",
+      "failing_streak" => 0,
+      "log" => []
+    })
+  end
+
+  defp probe(status, run) do
+    healthy? = status == "healthy"
+    seconds = if healthy?, do: 1, else: 2
+    code = if healthy?, do: 0, else: 1
+    end_stamp = String.replace_suffix(stamp(seconds), "Z", ".000000129Z")
+
+    Jason.encode!(%{
+      "version" => 2,
+      "run" => run,
+      "status" => status,
+      "failing_streak" => code,
+      "log" => [
+        %{"start" => stamp(seconds), "end" => end_stamp, "exit_code" => code, "output" => ""}
+      ]
+    })
+  end
+
+  defp stamp(second),
+    do: DateTime.to_iso8601(DateTime.from_unix!(div(@utc_ns, 1_000_000_000) + second))
 
   defp docker_request(fixture, path) do
     observer = self()

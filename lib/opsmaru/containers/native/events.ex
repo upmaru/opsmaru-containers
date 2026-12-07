@@ -4,11 +4,14 @@ defmodule Opsmaru.Containers.Native.Events do
   use GenServer
 
   alias Opsmaru.Containers.Context
-  alias Opsmaru.Containers.Native.{EventHistory, EventOwnership, Target}
+  alias Opsmaru.Containers.Native.{EventHistory, EventOwnership, RunEvents, Target}
 
   @startup 5_000
   @lookup 500
   @poll 100
+  @sample_budget 800
+  @sample_batch 8
+  @sample_concurrency 4
   @idle 60_000
   @max_followers 128
   @recover_delays [250, 1_000, 2_000]
@@ -105,7 +108,10 @@ defmodule Opsmaru.Containers.Native.Events do
           history: EventHistory.new(began),
           followers: %{},
           idle_since: began,
-          recovery: @recover_delays
+          recovery: @recover_delays,
+          run_samples: %{},
+          sampler: nil,
+          sample_after: nil
         }
 
         {:ok, tick(state)}
@@ -198,9 +204,25 @@ defmodule Opsmaru.Containers.Native.Events do
     end
   end
 
+  def handle_info({:run_samples, worker, results}, %{sampler: worker} = state) do
+    state = Enum.reduce(results, %{state | sampler: nil}, &record_sample/2)
+    {:noreply, state}
+  end
+
+  def handle_info({:EXIT, worker, reason}, %{sampler: worker} = state) do
+    history =
+      if reason == :normal, do: state.history, else: EventHistory.gap(state.history, now())
+
+    {:noreply, %{state | sampler: nil, history: history}}
+  end
+
   def handle_info(:tick, state) do
     time = now()
-    state = %{state | history: EventHistory.expire(state.history, time)}
+
+    state =
+      %{state | history: EventHistory.expire(state.history, time)}
+      |> prune_run_samples()
+      |> sample_runs(time)
 
     cond do
       map_size(state.followers) > 0 or EventOwnership.running?(state.objects) ->
@@ -217,7 +239,10 @@ defmodule Opsmaru.Containers.Native.Events do
   def handle_info(_, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_, state), do: close_readers(state.readers)
+  def terminate(_, state) do
+    close_readers(state.readers)
+    stop_sampler(state.sampler)
+  end
 
   # Keep host credentials and resource names out of crash reports.
   @impl true
@@ -336,9 +361,102 @@ defmodule Opsmaru.Containers.Native.Events do
 
   defp outage(state, observed) do
     close_readers(state.readers)
+    stop_sampler(state.sampler)
     history = EventHistory.open_outage(state.history, observed)
-    schedule_recovery(%{state | readers: %{}, history: history})
+    schedule_recovery(%{state | readers: %{}, sampler: nil, history: history})
   end
+
+  defp stop_sampler(nil), do: :ok
+  defp stop_sampler(worker), do: Process.exit(worker, :shutdown)
+
+  defp prune_run_samples(state) do
+    retained =
+      Map.filter(state.run_samples, fn {key, {id, _}} ->
+        match?(%{id: ^id}, Map.get(state.objects, key))
+      end)
+
+    %{state | run_samples: retained}
+  end
+
+  # File reads can take appreciable time. Keep them off the lifecycle ingest
+  # process and rotate a small batch when many active workloads share a target.
+  defp sample_runs(%{sampler: nil, readers: readers} = state, time) when map_size(readers) > 0 do
+    candidates =
+      state.objects
+      |> Map.values()
+      |> Enum.filter(&EventOwnership.pollable?/1)
+      |> Enum.sort_by(& &1.key)
+
+    {prior, next} = Enum.split_while(candidates, &(&1.key <= state.sample_after))
+    batch = Enum.take(next ++ prior, @sample_batch)
+
+    case List.last(batch) do
+      nil ->
+        state
+
+      last ->
+        collector = self()
+        worker = spawn_link(fn -> run_samples(collector, state.native, batch, time) end)
+        %{state | sampler: worker, sample_after: last.key}
+    end
+  end
+
+  defp sample_runs(state, _), do: state
+
+  defp run_samples(collector, native, batch, time) do
+    results =
+      batch
+      |> Task.async_stream(
+        fn actor ->
+          deadline = time + @sample_budget
+
+          result =
+            if remaining(deadline) > 0,
+              do: RunEvents.read(native, actor, deadline),
+              else: :deferred
+
+          {actor, result, now()}
+        end,
+        max_concurrency: @sample_concurrency,
+        timeout: @sample_budget,
+        on_timeout: :kill_task
+      )
+      |> Enum.zip(batch)
+      |> Enum.map(fn
+        {{:ok, result}, _} -> result
+        {{:exit, _}, actor} -> {actor, :gap, now()}
+      end)
+
+    send(collector, {:run_samples, self(), results})
+  end
+
+  defp record_sample({_, :deferred, _}, state), do: state
+
+  defp record_sample({actor, result, observed}, state) do
+    if state.objects[actor.key] == actor do
+      previous =
+        case state.run_samples[actor.key] do
+          {id, prior} when id == actor.id -> prior
+          _ -> nil
+        end
+
+      {position, events} = RunEvents.reconcile(previous, result, actor, observed)
+      received = now()
+      history = Enum.reduce(events, state.history, &append_sample(&2, &1, received))
+      samples = Map.put(state.run_samples, actor.key, {actor.id, position})
+      %{state | history: history, run_samples: samples}
+    else
+      state
+    end
+  end
+
+  defp append_sample(history, {:monotonic_gap, first, last}, _),
+    do: EventHistory.gap(history, first, last)
+
+  defp append_sample(history, {:appliance_gap, first, last}, _),
+    do: EventHistory.event_gap(history, first, last)
+
+  defp append_sample(history, event, observed), do: EventHistory.append(history, event, observed)
 
   defp schedule_recovery(%{recovery: [delay | rest]} = state) do
     Process.send_after(self(), :recover, delay)
