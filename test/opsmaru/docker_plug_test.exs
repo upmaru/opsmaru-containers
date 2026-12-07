@@ -353,7 +353,7 @@ defmodule Opsmaru.Containers.Docker.PlugTest do
     end
   end
 
-  test "selection runs only for container creates with a JSON object body" do
+  test "selection skips a container create without a JSON object body" do
     context = engine([])
 
     assert {400, %{"message" => _}} =
@@ -361,6 +361,23 @@ defmodule Opsmaru.Containers.Docker.PlugTest do
 
     refute_received {:selected, _}
     refute_received :dialed
+  end
+
+  test "volume creation keeps its nested validation and body without invoking selection" do
+    body = ~s( {"Name":"data","Labels":{"engine":"native"}} )
+    context = engine({:after_write, body, fixed_response(201, "{}")})
+
+    assert {201, %{}} = response(select("/volumes/create", context, body))
+    assert_received {:wire, wire}
+    assert body_of(wire) == body
+    refute_received {:selected, _}
+
+    invalid = ~s({"DriverOpts":{"o":"bind"},"Labels":{"engine":"native"}})
+
+    assert {400, %{"message" => "Custom volume driver options are unsupported"}} =
+             response(select("/volumes/create", engine([]), invalid))
+
+    refute_received {:selected, _}
   end
 
   test "an upstream disconnect after a mutation attempt is reported without replay" do

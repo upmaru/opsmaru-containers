@@ -717,7 +717,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     end
 
     defp checked_body(conn, host, request, admission, bytes, deadline) do
-      case engine_for(admission.route["path"], host, request, admission, bytes, deadline) do
+      case EngineSelection.select(host, request, admission, bytes, deadline) do
         :native ->
           {:native_create, conn, bytes}
 
@@ -726,12 +726,6 @@ if Code.ensure_loaded?(Plug.Conn) do
                do: {:ok, conn, bytes, {:length, byte_size(bytes)}}
       end
     end
-
-    # A create the host routes to native is never sent to nested instead.
-    defp engine_for("/containers/create", host, request, admission, bytes, deadline),
-      do: EngineSelection.select(host, request, admission, bytes, deadline)
-
-    defp engine_for(_, _, _, _, _, _), do: :nested
 
     defp detached_exec("/exec/{name:.*}/start", bytes) do
       case Jason.decode(bytes, objects: :ordered_objects) do

@@ -2,8 +2,8 @@ defmodule Opsmaru.Containers.Host do
   @moduledoc """
   Host-owned Docker request policy. Both listener adapters call the same policy.
 
-  Implementations perform local admission only. Backend access begins after
-  admission. The deadline is shared by context, authorization and bind mapping.
+  Admission callbacks perform local policy checks only. Backend access begins
+  after admission. Context, authorization and bind mapping share a deadline.
   """
 
   alias Opsmaru.Containers.Context
@@ -21,7 +21,16 @@ defmodule Opsmaru.Containers.Host do
   selects `:nested`.
   """
   @callback select_engine(Context.t(), create_request :: map()) :: :nested | :native
-  @optional_callbacks map_bind_source: 2, select_engine: 2
+
+  @doc """
+  Receives the bound ports for a native container after a lifecycle change.
+
+  The list is empty when the container has no bound ports. The callback's
+  result does not change the Docker response.
+  """
+  @callback ports_changed(Context.t(), container_id :: String.t(), ports :: list()) :: term()
+
+  @optional_callbacks map_bind_source: 2, select_engine: 2, ports_changed: 3
 
   @doc false
   def decide(module, function, args, deadline) do
