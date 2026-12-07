@@ -859,6 +859,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     terminal_hint(collector, workload, name, "instance-stopped", stamp(3))
     sample_terminal(collector, name)
     assert {:error, :event_gap} = Events.next(collector, live, deadline())
+    assert {:error, :event_gap} = replay(collector, 2, 2)
   end
 
   test "a terminal read rejects the record if Incus starts another cycle during the read",
@@ -896,6 +897,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert wait_for(collector, fn state -> not Map.has_key?(state.objects, key) end)
     assert {:error, :event_gap} = Events.next(collector, live, deadline())
     refute_received {:sample_file, ^name, @run_path, _}
+    assert {:error, :event_gap} = replay(collector, 0, 1)
 
     history = :sys.get_state(collector).history
     now = System.monotonic_time(:millisecond)
@@ -908,6 +910,16 @@ defmodule Opsmaru.Containers.Native.EventsTest do
                @utc_ns + 4_000_000_000,
                now
              )
+  end
+
+  test "an uncertain terminal exit marks the interval after the last proven sample", fixture do
+    {collector, name} = watched(fixture, restart_config())
+    put_run_files(fixture.agent, name, %{@run_path => "incomplete record"})
+    stop_and_sample(fixture, collector, name, stamp(3))
+
+    assert {:ok, _, []} = replay(collector, -1, -1)
+    assert {:error, :event_gap} = replay(collector, 1, 2)
+    assert {:ok, _, []} = replay(collector, 4, 5)
   end
 
   test "the terminal hint does not duplicate an exit already emitted by the sampler", fixture do
@@ -923,6 +935,81 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     workload = Agent.get(fixture.agent, & &1.readers[@workload])
     terminal_hint(collector, workload, name, "instance-shutdown", stamp(2))
     sample_terminal(collector, name)
+    assert {:ok, []} = Events.next(collector, live, deadline())
+  end
+
+  test "a terminal sample replays completed retries before the final child exit", fixture do
+    {collector, name} = watched(fixture, restart_config())
+    assert_received {:sample_file, ^name, @exits, 524_288}
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    put_run_files(fixture.agent, name, %{
+      @run_path => finished_run(3, stamp(4), stamp(5), 11),
+      @exits => exit_line(1, 0, 1, 7) <> exit_line(2, 2, 3, 9) <> exit_line(3, 4, 5, 11)
+    })
+
+    stop_and_sample(fixture, collector, name, stamp(6))
+    assert_receive {:sample_file, ^name, @exits, 524_288}
+
+    assert {:ok, events} = Events.next(collector, live, deadline())
+    assert Enum.map(events, & &1["Action"]) == ~w(die start die start die)
+
+    assert Enum.map(events, & &1["timeNano"]) ==
+             for(sec <- 1..5, do: @utc_ns + sec * 1_000_000_000)
+
+    assert [{"7", "true"}, {"9", "true"}, {"11", nil}] =
+             for(
+               %{"Action" => "die", "Actor" => %{"Attributes" => attrs}} <- events,
+               do: {attrs["exitCode"], attrs["restarting"]}
+             )
+
+    stop_and_sample(fixture, collector, name, stamp(7))
+    assert {:ok, []} = Events.next(collector, live, deadline())
+  end
+
+  test "a missing terminal retry journal leaves a gap while the proven exit is retained",
+       fixture do
+    {collector, name} = watched(fixture, restart_config())
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+
+    put_run_files(fixture.agent, name, %{
+      @run_path => finished_run(3, stamp(4), stamp(5), 11),
+      @exits => exit_line(1, 0, 1, 7)
+    })
+
+    stop_and_sample(fixture, collector, name, stamp(6))
+    assert {:error, :event_gap} = Events.next(collector, live, deadline())
+    assert {:error, :event_gap} = replay(collector, 2, 3)
+    assert {:ok, _, [%{"Action" => "start"}, %{"Action" => "die"}]} = replay(collector, 4, 5)
+  end
+
+  test "a terminal exit stays replayable when its earlier retries were never sampled", fixture do
+    data = terminal_instance("no-cursor", "Stopped")
+    name = data["name"]
+    Agent.update(fixture.agent, &put_in(&1.instances[name], data))
+    {collector, _, _} = open(fixture.context)
+
+    put_run_files(fixture.agent, name, %{
+      @run_path => finished_run(3, stamp(4), stamp(5), 11, %{"restart_count" => 2})
+    })
+
+    stop_and_sample(fixture, collector, name, stamp(6))
+    assert {:error, :event_gap} = replay(collector, 0, 3)
+    assert {:ok, _, [%{"Action" => "die"}]} = replay(collector, 5, 5)
+  end
+
+  test "a finished baseline does not suppress the later terminal die", fixture do
+    record = finished_run(1, stamp(0), stamp(1), 17)
+    {collector, name} = watched(fixture, restart_config(), %{@run_path => record})
+    assert {:ok, live, :live_only, []} = Events.follow(collector, nil, nil, 0, deadline())
+    assert {:ok, []} = Events.next(collector, live, deadline())
+
+    stop_and_sample(fixture, collector, name, stamp(2))
+
+    assert [%{"Action" => "die", "Actor" => %{"Attributes" => %{"exitCode" => "17"}}}] =
+             next_event(collector, live)
+
+    stop_and_sample(fixture, collector, name, stamp(3))
     assert {:ok, []} = Events.next(collector, live, deadline())
   end
 
@@ -1119,7 +1206,7 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     data = put_in(data["config"]["user.opsmaru.containers.config"], Jason.encode!(config))
     data = Map.put(data, "runtime", %{"pid" => 96, "started_at" => stamp(-1)})
     Agent.update(fixture.agent, &%{&1 | instances: %{name => data}})
-    put_run_files(fixture.agent, name, Map.put(extra, @run_path, active_run(1, 0)))
+    put_run_files(fixture.agent, name, Map.put_new(extra, @run_path, active_run(1, 0)))
     {collector, _, _} = open(fixture.context)
     sample(collector, name, fn sample -> sample.run == 1 end)
     {collector, name}
@@ -1139,6 +1226,26 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert wait_for(collector, fn state ->
              match?(%{terminal: %{}}, state.objects[{:container, name}])
            end)
+  end
+
+  defp stop_and_sample(fixture, collector, name, timestamp) do
+    Agent.update(fixture.agent, &put_in(&1.instances[name]["status"], "Stopped"))
+    workload = Agent.get(fixture.agent, & &1.readers[@workload])
+    terminal_hint(collector, workload, name, "instance-stopped", timestamp)
+    sample_terminal(collector, name)
+  end
+
+  defp replay(collector, first, last) do
+    history = :sys.get_state(collector).history
+    now = System.monotonic_time(:millisecond)
+
+    EventHistory.replay(
+      history,
+      @utc_ns + first * 1_000_000_000,
+      @utc_ns + last * 1_000_000_000,
+      @utc_ns + 10_000_000_000,
+      now
+    )
   end
 
   defp sample_terminal(collector, name) do

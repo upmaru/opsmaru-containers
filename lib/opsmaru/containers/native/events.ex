@@ -461,6 +461,9 @@ defmodule Opsmaru.Containers.Native.Events do
   defp append_event(history, {:appliance_gap, first, last}, _),
     do: EventHistory.event_gap(history, first, last)
 
+  defp append_event(history, :unknown_terminal_gap, observed),
+    do: EventHistory.gap(history, history.started, observed)
+
   defp append_event(history, event, observed), do: EventHistory.append(history, event, observed)
 
   defp schedule_recovery(%{recovery: [delay | rest]} = state) do

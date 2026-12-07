@@ -17,8 +17,9 @@ defmodule Opsmaru.Containers.Native.RunEvents do
            {:ok, container} <- stopped_cycle(native, actor, deadline),
            {:ok, %RunRecord{} = run} <- RunRecord.read(native, container, deadline),
            {:ok, record} <- terminal_exit(run, epoch, time),
+           exits = terminal_history(native, container, run, deadline),
            {:ok, _} <- stopped_cycle(native, actor, deadline) do
-        record
+        %{exit: record, exits: exits}
       else
         :pending -> :pending
         _ -> :gap
@@ -43,7 +44,15 @@ defmodule Opsmaru.Containers.Native.RunEvents do
          health = normalize_health(health, started),
          {:ok, ^runtime, _} <- runtime(native, instance, deadline) do
       {:ok,
-       %{runtime: runtime, run: run, started: started, exits: exits, health: health, watch: watch}}
+       %{
+         runtime: runtime,
+         epoch: EventOwnership.start_epoch(instance_data),
+         run: run,
+         started: started,
+         exits: exits,
+         health: health,
+         watch: watch
+       }}
     else
       {:ok, :malformed} -> :gap
       {:ok, %Container{id: ^id, status: status}} when status != "Running" -> :inactive
@@ -73,16 +82,28 @@ defmodule Opsmaru.Containers.Native.RunEvents do
            run: run,
            started_ns: started,
            finished_ns: finished,
-           exit_code: code
+           exit_code: code,
+           restart_count: retries
          },
          epoch,
          event_time
        )
        when is_integer(pid) and is_integer(code) and is_integer(finished) and
               epoch <= started and started <= finished and finished <= event_time,
-       do: {:ok, %{run: run, started: started, finished: finished, code: code}}
+       do: {:ok, %{run: run, started: started, finished: finished, code: code, retries: retries}}
 
   defp terminal_exit(_, _, _), do: :gap
+
+  # The final run has independent proof in run.json. Missing or unreadable
+  # history must not discard that exit, but any skipped runs still leave gaps.
+  defp terminal_history(native, container, %RunRecord{version: 2}, deadline) do
+    case exit_history(native, container.instance, EventOwnership.watched(container), deadline) do
+      {:ok, exits} -> exits
+      _ -> []
+    end
+  end
+
+  defp terminal_history(_, _, _, _), do: []
 
   defp runtime(native, instance, deadline) do
     case native.backend.instance_state(native.client, instance, deadline) do
@@ -127,31 +148,16 @@ defmodule Opsmaru.Containers.Native.RunEvents do
 
   defp normalize_health(other, _), do: other
 
-  def reconcile(previous, {:terminal, %{run: run, started: started} = record}, actor, observed) do
-    case previous do
-      %{run: ^run, started: ^started, died?: true} ->
-        {previous, []}
-
-      _ ->
-        position = %{
-          runtime: nil,
-          run: run,
-          started: started,
-          died?: false,
-          time: started,
-          health: nil,
-          observed: observed
-        }
-
-        finish_run(position, record, actor, false)
-    end
+  def reconcile(previous, {:terminal, %{exit: exit, exits: exits}}, actor, observed) do
+    {position, events} = reconcile_terminal(previous, exit, exits, actor, observed)
+    {%{position | runtime: nil, observed: observed}, events}
   end
 
-  def reconcile(previous, _, %{terminal: %{time: time}}, _),
-    do: {previous, [{:appliance_gap, time, time}]}
+  def reconcile(previous, _, %{terminal: %{}} = actor, _),
+    do: {previous, [terminal_gap(previous, actor)]}
 
   def reconcile(previous, {:ok, sample}, actor, observed) do
-    if previous && previous.runtime == sample.runtime do
+    if previous && previous.runtime == sample.runtime && previous.epoch == sample.epoch do
       advance(previous, sample, actor, observed)
     else
       baseline(sample, observed)
@@ -167,22 +173,90 @@ defmodule Opsmaru.Containers.Native.RunEvents do
     {previous, [{:monotonic_gap, from, observed}]}
   end
 
+  defp reconcile_terminal(
+         %{epoch: epoch, run: run, started: started} = previous,
+         %{run: run, started: started} = exit,
+         _,
+         %{epoch: epoch} = actor,
+         _
+       ) do
+    if previous.die_published?,
+      do: {previous, []},
+      else: finish_run(%{previous | died?: false}, exit, actor, false)
+  end
+
+  defp reconcile_terminal(
+         %{epoch: epoch, run: run, started: started} = previous,
+         exit,
+         exits,
+         %{epoch: epoch} = actor,
+         _
+       )
+       when run < exit.run and started <= exit.started do
+    exits = Enum.filter(exits, &terminal_retry?(&1, previous, exit))
+    position = %{previous | died?: previous.die_published?}
+    apply_runs(exits ++ [exit], position, nil, actor)
+  end
+
+  defp reconcile_terminal(%{epoch: epoch} = previous, _, _, %{epoch: epoch} = actor, _),
+    do: {previous, [terminal_gap(previous, actor)]}
+
+  defp reconcile_terminal(_, exit, exits, actor, observed) do
+    # Without a verified cursor for this Incus cycle, the final child is
+    # known but the collector has no preceding run from which to replay.
+    position = position(nil, actor.epoch, exit.run, exit.started, observed)
+    {position, events} = finish_run(position, exit, actor, false)
+    earlier? = Enum.any?(exits, &earlier_in_cycle?(&1, actor.epoch, exit))
+
+    gap =
+      if exit.retries > 0 or earlier?,
+        do: [{:appliance_gap, actor.epoch, max(actor.epoch, exit.started - 1)}],
+        else: []
+
+    {position, gap ++ events}
+  end
+
+  defp terminal_retry?(entry, previous, exit) do
+    earlier_in_cycle?(entry, previous.epoch, exit) and
+      (entry.run > previous.run or
+         (entry.run == previous.run and entry.started == previous.started))
+  end
+
+  defp earlier_in_cycle?(entry, epoch, exit),
+    do: entry.run < exit.run and entry.started >= epoch and entry.finished <= exit.started
+
+  defp terminal_gap(%{epoch: epoch, time: time}, %{epoch: epoch} = actor)
+       when is_integer(epoch),
+       do: EventOwnership.terminal_gap(actor, time)
+
+  defp terminal_gap(_, actor), do: EventOwnership.terminal_gap(actor)
+
   # The first stable observation establishes a baseline. Incus already
   # supplies the outer start, and records predating collection are not replayed.
   defp baseline(sample, observed) do
-    status = health_status(sample.health)
+    position = position(sample.runtime, sample.epoch, sample.run.run, sample.started, observed)
 
     position = %{
-      runtime: sample.runtime,
-      run: sample.run.run,
-      started: sample.started,
-      died?: sample.run.finished_at != nil,
-      time: sample.started,
-      health: status,
-      observed: observed
+      position
+      | died?: sample.run.finished_at != nil,
+        health: health_status(sample.health)
     }
 
     {position, health_gap(sample.health, observed, observed)}
+  end
+
+  defp position(runtime, epoch, run, started, observed) do
+    %{
+      runtime: runtime,
+      epoch: epoch,
+      run: run,
+      started: started,
+      died?: false,
+      die_published?: false,
+      time: started,
+      health: nil,
+      observed: observed
+    }
   end
 
   defp advance(previous, sample, actor, observed) when sample.run.run >= previous.run do
@@ -190,7 +264,7 @@ defmodule Opsmaru.Containers.Native.RunEvents do
       if sample.watch.restart? do
         exits = visible_exits(sample, previous.run)
         runs = with_current(exits, sample)
-        apply_runs(runs, previous, sample, actor)
+        apply_runs(runs, previous, sample.run, actor)
       else
         {%{previous | run: sample.run.run}, []}
       end
@@ -236,11 +310,11 @@ defmodule Opsmaru.Containers.Native.RunEvents do
 
   defp with_current(exits, _), do: exits
 
-  defp apply_runs(runs, previous, sample, actor) do
+  defp apply_runs(runs, previous, current_run, actor) do
     runs
     |> Enum.zip(Enum.drop(runs, 1) ++ [nil])
     |> Enum.reduce({previous, []}, fn {record, next}, {cursor, events} ->
-      restarting? = (next && next.run == record.run + 1) || restart_delay?(sample.run, record)
+      restarting? = (next && next.run == record.run + 1) || restart_delay?(current_run, record)
       {cursor, added} = apply_run(cursor, record, actor, restarting?)
       {cursor, [added | events]}
     end)
@@ -265,6 +339,7 @@ defmodule Opsmaru.Containers.Native.RunEvents do
       | run: record.run,
         started: record.started,
         died?: false,
+        die_published?: false,
         time: record.started
     }
 
@@ -293,7 +368,7 @@ defmodule Opsmaru.Containers.Native.RunEvents do
     attributes = %{"exitCode" => to_string(record.code), "execDuration" => to_string(duration)}
     attributes = if restarting?, do: Map.put(attributes, "restarting", "true"), else: attributes
     event = EventOwnership.message(actor, "die", record.finished, attributes)
-    {%{cursor | died?: true, time: record.finished}, [event]}
+    {%{cursor | died?: true, die_published?: true, time: record.finished}, [event]}
   end
 
   defp health_events(previous, sample, actor) do

@@ -53,7 +53,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
         case observed(native, key, action, deadline) do
           {:ok, {:registry, ready}} -> reconcile_networks(objects, ready, time)
           {:ok, object} -> update(objects, action, Map.get(objects, key), object, time)
-          {:error, _} -> {:gap, objects, time}
+          {:error, _} -> unconfirmed(objects, action, Map.get(objects, key), time)
         end
 
       :ignore ->
@@ -200,13 +200,13 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
 
   # A delayed lifecycle event for a vanished or replaced instance has no
   # current identity proof. Keep the last verified actor for its deletion.
-  defp update(objects, action, %{key: {:container, _}}, nil, time)
+  defp update(objects, action, %{key: {:container, _}} = previous, nil, time)
        when action in ["instance-started" | @terminal_events],
-       do: {:gap, objects, time}
+       do: unconfirmed(objects, action, previous, time)
 
-  defp update(objects, action, %{id: cached}, %{id: actual}, time)
+  defp update(objects, action, %{id: cached} = previous, %{id: actual}, time)
        when action in ["instance-started" | @terminal_events] and cached != actual,
-       do: {:gap, objects, time}
+       do: unconfirmed(objects, action, previous, time)
 
   defp update(objects, action, previous, nil, time) do
     status = if previous, do: Map.delete(objects, previous.key), else: objects
@@ -242,10 +242,28 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
 
   defp lost_terminal(%{id: id, epoch: epoch}, %{id: id, epoch: epoch}), do: []
 
-  defp lost_terminal(%{terminal: %{time: time}}, _),
-    do: [{:appliance_gap, time, time}]
-
+  defp lost_terminal(%{terminal: %{}} = actor, _), do: [terminal_gap(actor)]
   defp lost_terminal(_, _), do: []
+
+  defp unconfirmed(objects, action, previous, time) when action in @terminal_events do
+    actor = %{epoch: previous && previous.epoch, terminal: %{time: time}}
+    {:ok, objects, [terminal_gap(actor)]}
+  end
+
+  defp unconfirmed(objects, _, _, time), do: {:gap, objects, time}
+
+  def terminal_gap(%{epoch: epoch, terminal: %{time: time}}, last_known \\ nil) do
+    cond do
+      is_integer(last_known) and last_known <= time ->
+        {:appliance_gap, last_known, time}
+
+      is_integer(epoch) and epoch <= time ->
+        {:appliance_gap, epoch, time}
+
+      true ->
+        :unknown_terminal_gap
+    end
+  end
 
   # A bridge becomes visible only after the project grant is confirmed.
   # Losing visibility alone is not a confirmed bridge deletion.
