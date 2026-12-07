@@ -38,9 +38,44 @@ The record file is a JSON object of the form
 `{"version":1,"records":{"service":["192.0.2.20","2001:db8::20"]}}`.
 Lookups use the last valid snapshot and pick up an atomically replaced file
 while init is running. The responder answers A, AAAA and PTR records and
-forwards other queries to the configured upstreams. Generated resolver-file
-mounting and writing this configuration from Docker requests are separate
-Native Compose tasks.
+forwards other queries to the configured upstreams. The Docker request
+producer for this configuration is a separate Native Compose task.
+
+Optional version 2 `files` and `mounts` prepare the container filesystem
+before the resolver or workload starts.
+
+- `files` accepts `hostname`, `hosts`, and `resolv_conf` text up to
+  64 KiB each. Init writes them under `state/` and bind-mounts them over
+  their counterparts in `/etc`. A later update to a bound file writes
+  the same source inode in place.
+- `mounts` is an ordered array of at most 256 entries. A `volume` entry
+  has a `source` of `/.opsmaru/mnt/<decimal index>`, an absolute `target`,
+  and optional `read_only` and `no_copy` booleans. The source must be a
+  writable Incus staging mount. `read_only` applies to the guest target.
+  An entry that copies requires `copy_owner` as `sha256:<64 lowercase
+  hex digits>` derived from the resolved image identity and target.
+- A `tmpfs` entry has a `target`, optional `size` in bytes, and optional
+  `mode` as a permission integer (1023 is octal 01777 and is the default).
+  Size zero or omitted uses the kernel default except at `/dev/shm`,
+  where it is 64 MiB. An enabled mounts array without a `/dev/shm` entry
+  adds that default. Omitting `mounts` keeps the container's existing
+  mounts.
+
+Init copies an unclaimed empty volume under a `.opsmaru-populated` flock.
+Private staging preserves regular files, directories, symlinks, hard
+links and their metadata. An already populated volume keeps its existing
+files. The same image and target can retry interrupted private staging.
+The shim holds directory handles throughout copy-up and checks the
+staging directory and locked marker identities before advancing state.
+For a hard link it reopens the recorded staged inode just long enough
+to create the link, so large image trees need no handle per inode.
+Interrupted publication or an invalid marker prevents attachment and
+leaves the volume for inspection. `no_copy` skips copy-up without
+claiming the volume or bypassing an incomplete marker. Setup errors
+are recorded in `state/run.json` before the workload starts.
+
+Overlapping targets are refused. The mount producer and hardware
+qualification of these shim paths are tracked separately.
 
 An optional version 2 `healthcheck` also accepts a Docker `test` array.
 `["CMD", "check", "arg"]` runs that command directly, and
@@ -191,8 +226,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `45e488e34ee6d508a1924e5ed1ba00b51b8e0b8aa5be57c9c5ef79fb20bfee4d` |
-| linux/arm64 | `ed8b189a75997d8855318de549887b7be77fbcb143f4aec3b491b1db1fd61a11` |
+| linux/amd64 | `0a1e8adcb16027ffcde67fe58c4c06b0accbe14a5a9466316b96ab8913f6bf2b` |
+| linux/arm64 | `2d74f62d82a418a66f4c66bab7325b41acdb15fe8ae73f60fd20bf8683056a22` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 

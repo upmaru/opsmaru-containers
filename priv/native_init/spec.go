@@ -25,17 +25,19 @@ var dnsListen = netip.MustParseAddrPort("127.0.0.11:53")
 
 // Spec is the validated configuration from /.opsmaru/spec.json.
 type Spec struct {
-	Version     int         `json:"version"`
-	Argv        []string    `json:"argv"`
-	Env         []string    `json:"env"`
-	Cwd         string      `json:"cwd"`
-	User        string      `json:"user"`
-	GroupAdd    []string    `json:"group_add"`
-	Hostname    string      `json:"hostname"`
-	StopSignal  string      `json:"stop_signal"`
-	Log         LogSpec     `json:"log"`
-	DNS         *DNSSpec    `json:"-"`
-	Healthcheck *HealthSpec `json:"-"`
+	Version     int             `json:"version"`
+	Argv        []string        `json:"argv"`
+	Env         []string        `json:"env"`
+	Cwd         string          `json:"cwd"`
+	User        string          `json:"user"`
+	GroupAdd    []string        `json:"group_add"`
+	Hostname    string          `json:"hostname"`
+	StopSignal  string          `json:"stop_signal"`
+	Log         LogSpec         `json:"log"`
+	DNS         *DNSSpec        `json:"-"`
+	Healthcheck *HealthSpec     `json:"-"`
+	Files       []generatedFile `json:"-"`
+	Mounts      []mountSpec     `json:"-"`
 }
 
 // DNSSpec contains the V2 resolver's ordered upstream endpoints.
@@ -63,6 +65,8 @@ func parseSpec(data []byte) (Spec, error) {
 		Spec
 		DNS         json.RawMessage `json:"dns"`
 		Healthcheck json.RawMessage `json:"healthcheck"`
+		Files       json.RawMessage `json:"files"`
+		Mounts      json.RawMessage `json:"mounts"`
 	}
 	if err := decodeStrict(data, &wire); err != nil {
 		return wire.Spec, fmt.Errorf("parse spec: %w", err)
@@ -88,6 +92,23 @@ func parseSpec(data []byte) (Spec, error) {
 		spec.Healthcheck, err = parseHealthSpec(wire.Healthcheck)
 		if err != nil {
 			return spec, fmt.Errorf("spec healthcheck: %w", err)
+		}
+	}
+	if wire.Files != nil || wire.Mounts != nil {
+		if spec.Version != formatV2 {
+			return spec, errors.New("spec files and mounts require version 2")
+		}
+		if wire.Files != nil {
+			spec.Files, err = parseGeneratedFiles(wire.Files)
+			if err != nil {
+				return spec, fmt.Errorf("spec files: %w", err)
+			}
+		}
+		if wire.Mounts != nil {
+			spec.Mounts, err = parseMounts(wire.Mounts)
+			if err != nil {
+				return spec, fmt.Errorf("spec mounts: %w", err)
+			}
 		}
 	}
 	return spec, nil

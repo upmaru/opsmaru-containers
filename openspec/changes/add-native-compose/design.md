@@ -145,12 +145,12 @@ The files live under `/.opsmaru/state/` and are rewritten in place, so a running
 
 Each volume mount becomes a `disk` device with `pool` and `source`, mounted by Incus at a staging path, `/.opsmaru/mnt/<n>`, not at its target. Before starting the child, the shim, for each entry of the spec's `mounts`, in order:
 
-1. unless the mount sets `NoCopy`, populates the volume once, as dockerd's copy-up does. Several containers can start on one new volume at the same time, so the shim serializes on the volume itself. It opens (creating if missing) the marker file `.opsmaru-populated` at the volume's root and takes an exclusive `flock` on it, held across the check, the copy and the marker write:
-   - if the marker says `done`, nothing is copied;
-   - otherwise, if the volume holds nothing but the marker, the image's content at the target path is copied in, keeping ownership, mode, timestamps, extended attributes and symlinks, then synced, and the marker is written as `done` and synced;
-   - otherwise (content written another way, or a copy interrupted by a crash, which is copied again over itself) the marker is written as `done` without copying, as dockerd does not copy into a volume that is not empty.
+1. takes an exclusive `flock` on the shared volume's `.opsmaru-populated` marker inode and holds it across inspection, copying and publication. Several containers can start with one volume and every participating shim observes the marker under this lock.
+   - A `done` marker permits attachment without copying. If the marker is empty and the volume already has user entries, copy-up leaves those entries intact and marks the volume `done`. `NoCopy` permits a volume with an empty marker without populating it or marking it `done`.
+   - For an unclaimed empty volume, the shim syncs a `staging` marker with the copy owner and a private directory name before it creates that directory. The owner is derived from the exact resolved image identity and target path. The shim copies and syncs the image's contents in that directory, keeping ownership, mode, timestamps, extended attributes and symlinks. Only a retry for the same owner can recreate interrupted private staging.
+   - Before exposing any copied paths in the volume's root, the shim verifies the root still contains only its copy-up files and syncs a `publishing` marker. It then moves the staged entries without replacing existing paths, syncs the result and writes and syncs `done`. An interrupted publication or malformed marker prevents startup and preserves all bytes for inspection. `NoCopy` and contenders from another image cannot bypass an incomplete marker.
 
-   A second container blocks on the lock until the first has finished, then sees `done` and starts on the complete volume;
+   A second container waits on the lock while the first copies. After a successful publication it sees `done` and uses the complete volume;
 2. bind-mounts the staging path over the target, creating the target directory if missing, read-only when `ReadOnly` is set;
 3. for a tmpfs mount (`HostConfig.Tmpfs` or `Mounts` of type `tmpfs`), mounts a tmpfs with the size and mode;
 4. mounts `/dev/shm` as a tmpfs of `ShmSize`, 64 MiB by default, as dockerd does. This removes the native change's `/dev/shm` difference.
@@ -158,7 +158,7 @@ Each volume mount becomes a `disk` device with `pool` and `source`, mounted by I
 Bind mounts mapped by `map_bind_source/2` stay Incus `disk` devices at their targets, as today.
 
 - **Why the shim:** Incus mounts a disk device over its target, so the image's content there is hidden before any process could copy it. A staging path keeps it visible to the shim.
-- **Cost:** `incus config show` lists volumes at `/.opsmaru/mnt/<n>`; the inspect `Mounts` shows Docker's view. The marker file is a recorded difference: a process listing the volume's root sees it.
+- **Cost:** `incus config show` lists volumes at `/.opsmaru/mnt/<n>`; the inspect `Mounts` shows Docker's view. A process listing the volume's root sees the marker. The private stage is removed after a completed copy and kept for inspection after a failed publication.
 - **Why a lock on the volume:** containers that share a volume share nothing else the shim can see, and the library starts no process that could coordinate them. A `flock` on a file in the shared filesystem is visible to every container that mounts it. Task 2.2 checks that it holds across two containers on idmapped mounts of one custom volume.
 - **Gate (task 2.2):** an unprivileged OCI container's root must be able to bind-mount and mount tmpfs in its own mount namespace, and custom volumes must be idmapped so copied ownership is right inside.
 

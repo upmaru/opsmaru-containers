@@ -30,6 +30,11 @@ A volume mount, an anonymous volume, and each image `VOLUME` path not covered by
 - **WHEN** a Compose service with a named volume is recreated natively
 - **THEN** the new container sees the data the old one wrote
 
+#### Scenario: Interrupted population preserves volume data
+
+- **WHEN** a container is interrupted during the copy-up of an empty native volume
+- **THEN** only the original image and target may retry private staging, and an incomplete publication prevents attachment while preserving existing volume bytes
+
 #### Scenario: Anonymous volume removed with the container
 
 - **WHEN** a client runs `docker run --rm` natively with an image that declares `VOLUME /data`
