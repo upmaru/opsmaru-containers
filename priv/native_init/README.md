@@ -1,6 +1,6 @@
 # Native init shim
 
-The init shim is the entrypoint of every native container, so it runs inside each one. It starts the Docker process exactly as specified, records each run's exit status, and writes stdout and stderr as separate, timestamped log records. The library reads those files through `opsmaru_incus`. See the [add-native-oci-engine design](../../openspec/changes/add-native-oci-engine/design.md).
+The init shim is the entrypoint of every native container, so it runs inside each one. It starts the Docker process exactly as specified, records each run's exit status, and writes the process output as timestamped log records. The library reads those files through `opsmaru_incus`. See the [add-native-oci-engine design](../../openspec/changes/add-native-oci-engine/design.md).
 
 The package ships its source only. No binary is built at compile time or included in the Hex package. A host that runs native containers builds the shim itself and passes the binaries in its context.
 
@@ -10,6 +10,7 @@ The package ships its source only. No binary is built at compile time or include
 | --- | --- | --- |
 | `init` | Incus, as `oci.entrypoint` | runs the process in `spec.json` and records it |
 | `init exec [--user U] [--cwd D] -- ARGV...` | the library, through Incus exec | sets up a Docker exec, then replaces itself with `ARGV` |
+| `init attach [--stdin] [--run N]` | an attach caller, through Incus exec | relays main-process output, optional stdin, and terminal resizing for the current run |
 | `init kill SIGNAL` | the library, through Incus exec | signals the process through the control socket |
 | `init stop [--signal S] [--timeout SECONDS]` | the library, through Incus exec | sends the stop signal, then SIGKILL after the timeout (default 10 s, negative waits forever) |
 | `init network-activate INTERFACE IPv4/PREFIX` | the qualification harness, through Incus exec | asks the running init to activate a secondary NIC that Incus has attached |
@@ -105,6 +106,14 @@ after the previous workload process group has exited. Init signals that group
 only while it still owns the unreaped group leader. If it cannot prove
 ownership or confirm exit, it suppresses the next attempt. A workload that
 leaves the group with a new session is outside this containment guarantee.
+
+Version 2 also accepts `tty`, `open_stdin` and `stdin_once` booleans.
+`tty` launches the workload on a controlling terminal and combines its output
+under stdout in the logs. `open_stdin` keeps workload input available over
+a pipe or the terminal. With `stdin_once`, ending the first input session
+closes that pipe or uses the terminal’s configured canonical EOF character
+to deliver pending input and end the next read. Raw terminals cannot
+half-close their input independently of their output.
 
 ```json
 {
@@ -218,6 +227,29 @@ Files are numbered from `0000000001.log` and never renamed. A file that reaches 
 - A write that fails is cut back to the last whole record. Records that cannot be written are counted and reported on init's stderr.
 - When init starts, it continues the newest file if that file is whole and below `max_size`.
 
+### `state/start.json` and `state/attach.sock`
+
+An input-enabled or TTY workload opens a private Unix attach socket for each
+run. The root-owned start directive is an object with one boolean,
+`{"await_attach":true}` or `{"await_attach":false}`. Init consumes it once
+before the first workload exec. When enabled with open stdin, init prepares
+the terminal or pipe, then waits for an input-bearing relay. After 10 seconds
+without one, it starts anyway and marks `attach_timeout` in `run.json`.
+Automatic restarts do not repeat that wait. A legacy workload never reads
+this directive or opens the socket.
+
+`init attach --stdin` relays input and output. Without `--stdin` it only
+relays output and, on a TTY, terminal dimensions. The attach helper relays
+initial size and `SIGWINCH` over the private socket. Use `--run N` to
+restrict a relay to a positive run number. A mismatched helper
+cannot claim input, resize, or receive output. A relay closes at the end of
+the current run, while the workload exit remains available in the run
+record. Ending a helper leaves the workload running unless its own input
+or exit behavior ends it. Init disconnects a slow helper when its output
+queue fills and continues logging. Unattached resize and pre-start
+buffering for output-only attach are outside this shim contract. Docker
+request wiring is tracked separately.
+
 ### `state/control.sock` (served by init)
 
 A Unix socket, mode 0600, open while the process runs. Each connection carries one JSON request line and gets one reply line:
@@ -262,8 +294,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `b7c0e4f3a769016e408e93b1f45451686906ec92ce7471236833498dc57decc0` |
-| linux/arm64 | `317982924b0b819d5a7585cf7760fe1c2d4095d24747d55f5f6fcf9e0206cd62` |
+| linux/amd64 | `418608d44e31d7ab3905df61c13b3951ecb1073e17a3328d4ff0de44790e137a` |
+| linux/arm64 | `98ecb1d2176e38ce1d6f6f039a5ccd6d523de7f5afecf0cef5c821261e80b8a6` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 

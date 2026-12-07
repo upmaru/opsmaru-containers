@@ -39,6 +39,8 @@ type Spec struct {
 	Restart     restartPolicy   `json:"-"`
 	Files       []generatedFile `json:"-"`
 	Mounts      []mountSpec     `json:"-"`
+
+	TTY, OpenStdin, StdinOnce bool `json:"-"`
 }
 
 // DNSSpec contains the V2 resolver's ordered upstream endpoints.
@@ -69,6 +71,9 @@ func parseSpec(data []byte) (Spec, error) {
 		Restart     json.RawMessage `json:"restart"`
 		Files       json.RawMessage `json:"files"`
 		Mounts      json.RawMessage `json:"mounts"`
+		TTY         json.RawMessage `json:"tty"`
+		OpenStdin   json.RawMessage `json:"open_stdin"`
+		StdinOnce   json.RawMessage `json:"stdin_once"`
 	}
 	if err := decodeStrict(data, &wire); err != nil {
 		return wire.Spec, fmt.Errorf("parse spec: %w", err)
@@ -76,6 +81,25 @@ func parseSpec(data []byte) (Spec, error) {
 	spec := wire.Spec
 	if err := spec.validate(); err != nil {
 		return spec, err
+	}
+	for _, field := range []struct {
+		name   string
+		value  json.RawMessage
+		target *bool
+	}{
+		{"tty", wire.TTY, &spec.TTY},
+		{"open_stdin", wire.OpenStdin, &spec.OpenStdin},
+		{"stdin_once", wire.StdinOnce, &spec.StdinOnce},
+	} {
+		if field.value == nil {
+			continue
+		}
+		if spec.Version != formatV2 {
+			return spec, fmt.Errorf("spec %s requires version 2", field.name)
+		}
+		if string(field.value) == "null" || json.Unmarshal(field.value, field.target) != nil {
+			return spec, fmt.Errorf("spec %s must be a boolean", field.name)
+		}
 	}
 	var err error
 	if wire.DNS != nil {

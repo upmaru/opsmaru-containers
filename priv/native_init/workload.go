@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -20,6 +21,7 @@ type workload struct {
 type workloadRun struct {
 	child
 	process       *os.Process
+	attach        *attachHub
 	started       time.Time
 	healthStarted time.Time
 	health        *healthMonitor
@@ -31,6 +33,31 @@ type workloadRun struct {
 func (work workload) supervise(record RunRecord, signals <-chan os.Signal, history *exitHistory) int {
 	manager := restartManager{policy: work.spec.Restart}
 	calls := make(chan controlCall)
+	useAttach := work.spec.TTY || work.spec.OpenStdin
+	var await bool
+	var control net.Listener
+	openControl := func() {
+		if listener, err := serveControl(work.paths.Control, calls); err != nil {
+			warn("control socket: %v", err)
+		} else {
+			control = listener
+		}
+	}
+	defer func() {
+		if control != nil {
+			_ = control.Close()
+			_ = os.Remove(work.paths.Control)
+		}
+	}()
+	if useAttach {
+		var err error
+		await, err = takeAttachDirective(work.paths)
+		if err != nil {
+			return writeStartFailure(work.paths.Run, record, &startError{128, err.Error()})
+		}
+		await = await && work.spec.OpenStdin
+		openControl()
+	}
 	for {
 		record = RunRecord{
 			Version: record.Version, Run: record.Run, RestartCount: manager.count, StartedAt: timestamp(time.Now()),
@@ -45,7 +72,12 @@ func (work workload) supervise(record RunRecord, signals <-chan os.Signal, histo
 			}
 			work.path = path
 		}
-		current, failure := work.launch(record.Run)
+		current, timeout, cancelled, failure := work.launch(record.Run, useAttach, await, signals, calls)
+		await = false
+		record.AttachTimeout = timeout
+		if cancelled != 0 {
+			return work.cancelBeforeLaunch(record, cancelled, history)
+		}
 		if failure != nil {
 			return writeStartFailure(work.paths.Run, record, failure)
 		}
@@ -54,20 +86,17 @@ func (work workload) supervise(record RunRecord, signals <-chan os.Signal, histo
 			current.cancelRestart = true
 		}
 		work.startHealth(current, record.Run)
-		if manager.count == 0 {
-			if listener, err := serveControl(work.paths.Control, calls); err != nil {
-				warn("control socket: %v", err)
-			} else {
-				defer listener.Close()
-				defer os.Remove(work.paths.Control)
-			}
+		if manager.count == 0 && !useAttach {
+			openControl()
 		}
 
 		finished := current.wait(work.spec, signals, calls)
 		work.finish(current, &record, finished, signals)
 		delay := work.restartDelay(&manager, current, record, finished, history)
 		record.Restarting, record.RestartCount = delay != 0, manager.count
-		if !work.writeRun(record) || !record.Restarting {
+		written := work.writeRun(record)
+		current.attach.close(time.Now().Add(drainTimeout))
+		if !written || !record.Restarting {
 			return *record.ExitCode
 		}
 		if !waitForRestart(work.spec, delay, signals, calls, current) {
@@ -79,46 +108,68 @@ func (work workload) supervise(record RunRecord, signals <-chan os.Signal, histo
 	}
 }
 
-func (work workload) launch(run uint32) (*workloadRun, *startError) {
-	devNull, err := os.Open(os.DevNull)
-	if err != nil {
-		return nil, &startError{128, err.Error()}
+func (work workload) cancelBeforeLaunch(record RunRecord, stop syscall.Signal, history *exitHistory) int {
+	record.FinishedAt = ptr(timestamp(time.Now()))
+	record.Signal = ptr(signalName(stop))
+	record.ExitCode = ptr(128 + int(stop))
+	if history != nil {
+		if err := history.append(record); err != nil {
+			warn("append cancelled run: %v", err)
+		}
 	}
-	defer devNull.Close()
-	stdoutR, stdoutW, err := os.Pipe()
+	work.writeRun(record)
+	return *record.ExitCode
+}
+
+func (work workload) launch(run uint32, useAttach, await bool, signals <-chan os.Signal, calls <-chan controlCall) (*workloadRun, bool, syscall.Signal, *startError) {
+	streams, err := openWorkloadIO(work.spec)
 	if err != nil {
-		return nil, &startError{128, err.Error()}
+		return nil, false, 0, &startError{128, err.Error()}
 	}
-	defer stdoutW.Close()
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		stdoutR.Close()
-		return nil, &startError{128, err.Error()}
+	defer streams.closeChild()
+
+	var attach *attachHub
+	var timedOut bool
+	if useAttach {
+		attach, err = openAttach(work.paths, run, work.spec, streams.input, streams.terminal)
+		if err != nil {
+			streams.closeParent()
+			return nil, false, 0, &startError{128, err.Error()}
+		}
+		if await {
+			var stop syscall.Signal
+			timedOut, stop = waitForAttach(attach, work.spec, attachWait, signals, calls)
+			if stop != 0 {
+				streams.closeParent()
+				attach.close(time.Now())
+				return nil, false, stop, nil
+			}
+		}
 	}
-	defer stderrW.Close()
 
 	oomBefore, oomKnown := readOOMKills(work.paths.CgroupEvents)
 	started := time.Now()
 	process, err := os.StartProcess(work.path, work.spec.Argv, &os.ProcAttr{
 		Dir:   work.spec.Cwd,
 		Env:   work.env,
-		Files: []*os.File{devNull, stdoutW, stderrW},
-		Sys:   &syscall.SysProcAttr{Credential: work.credential, Setpgid: work.spec.Restart.enabled()},
+		Files: streams.child[:],
+		Sys:   streams.processAttributes(work.credential, work.spec.Restart.enabled()),
 	})
 	// The probe grace period begins after the workload has exec'd.
 	healthStarted := time.Now()
 	if err != nil {
-		stdoutR.Close()
-		stderrR.Close()
-		return nil, startFailure(cwdError(work.spec.Cwd, err))
+		streams.closeParent()
+		attach.close(time.Now())
+		return nil, timedOut, 0, startFailure(cwdError(work.spec.Cwd, err))
 	}
 
 	current := &workloadRun{
-		child: child{pid: process.Pid, ownsGroup: work.spec.Restart.enabled()}, process: process, started: started, healthStarted: healthStarted,
+		child:   child{pid: process.Pid, ownsGroup: work.spec.Restart.enabled()},
+		process: process, attach: attach, started: started, healthStarted: healthStarted,
 		oomBefore: oomBefore, oomKnown: oomKnown,
-		copiers: [2]*copier{startCopier(stdoutR, streamStdout, run, work.logger), startCopier(stderrR, streamStderr, run, work.logger)},
+		copiers: streams.copiers(run, work.logger, attach),
 	}
-	return current, nil
+	return current, timedOut, 0, nil
 }
 
 // Publish run.json before generating the new health file. Readers can then
@@ -294,6 +345,10 @@ func allowRestart(spec Spec, signals <-chan os.Signal, calls <-chan controlCall,
 }
 
 func cancelBackoff(spec Spec, call controlCall) bool {
+	return cancelPendingStart(spec, call, "container is waiting to restart")
+}
+
+func cancelPendingStart(spec Spec, call controlCall, reason string) bool {
 	name := call.request.Signal
 	if call.request.Op == "stop" && name == "" {
 		name = spec.StopSignal
@@ -309,7 +364,7 @@ func cancelBackoff(spec Spec, call controlCall) bool {
 			return true
 		}
 	}
-	call.reply <- controlResponse{Error: "container is waiting to restart"}
+	call.reply <- controlResponse{Error: reason}
 	return false
 }
 
