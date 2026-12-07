@@ -143,19 +143,11 @@ services:
     networks: [back]
     command: ["sh"]
 
-  egress-sentinel:
+  egress-control:
     profiles: [differential]
     image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
     networks: [front]
-    command:
-      - sh
-      - -ec
-      - |
-        cat >/tmp/serve <<'END'
-        while read -r h; do [ "$${h%?}" ] || break; done
-        printf 'HTTP/1.0 200 OK\r\nContent-Length: 21\r\n\r\ncompose-egress-ready\n'
-        END
-        exec nc -lk -p 8080 -e sh /tmp/serve
+    command: ["sleep", "300"]
 
 networks:
   front: {}

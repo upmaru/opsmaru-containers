@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { parseJSONL, proveNativeCreates } from "./compare.mjs";
+import { parseJSONL, proveExternalEndpoint, proveNativeCreates, validateStreams } from "./compare.mjs";
 
 const project = "ocref-i-01234567";
 const incusProject = "native-accept";
@@ -48,7 +48,7 @@ function fixture() {
     }
   }
   add("volumes", "volume", "dbdata", {}, { anonymous: false });
-  for (const service of ["egress-sentinel", "flaky", "tools", "tools"]) {
+  for (const service of ["egress-control", "flaky", "tools", "tools"]) {
     add("containers", "service", service, { HostConfig: { AutoRemove: service === "tools" } },
       { shim, image: "sha256:fixture", mounts: [] });
   }
@@ -92,6 +92,16 @@ test("rejects a fallback volume attached under a different exact identity", () =
 test("strict JSONL skips blank rows and rejects malformed observations", () => {
   assert.deepEqual(parseJSONL('{"id":1}\n\n{"id":2}\n'), [{ id: 1 }, { id: 2 }]);
   assert.throws(() => parseJSONL('{"id":1}\n{"id":\n'), SyntaxError);
+});
+
+test("rejects an egress fixture in either Compose subnet", () => {
+  const networks = [
+    { Name: `${project}_front`, Internal: false, IPAM: { Config: [{ Subnet: "172.20.0.0/16" }] } },
+    { Name: `${project}_back`, Internal: true, IPAM: { Config: [{ Subnet: "172.21.0.0/24" }] } },
+  ];
+  proveExternalEndpoint("10.59.21.3", networks, project);
+  assert.throws(() => proveExternalEndpoint("172.20.40.2", networks, project), /inside a Compose bridge/);
+  assert.throws(() => proveExternalEndpoint("172.21.0.200", networks, project), /inside a Compose bridge/);
 });
 
 test("dry run prints two private lanes without touching a socket or executing Docker", () => {
@@ -155,7 +165,7 @@ test("live command preflight recognizes separate owner-private sockets", async (
   }
 });
 
-test("recorder keeps create identities and complete start IDs from an unfinished event stream", {
+test("overlapping start is excluded from replay even when its event reaches the subscriber", {
   timeout: 5_000,
 }, async () => {
   const scratch = mkdtempSync(join("/tmp", "compose-record-"));
@@ -163,14 +173,22 @@ test("recorder keeps create identities and complete start IDs from an unfinished
   const downstream = join(scratch, "record.sock");
   const output = join(scratch, "records.jsonl");
   const id = "1".repeat(64);
+  const startReached = Promise.withResolvers();
   const fixture = createServer((socket) => {
     socket.once("data", (request) => {
+      if (request.toString().includes("/start ")) {
+        startReached.resolve(socket);
+        return;
+      }
       if (request.toString().startsWith("POST ")) {
         const body = JSON.stringify({ Id: id, Warnings: ["should not be recorded"] });
         return socket.end(`HTTP/1.1 201 Created\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
       }
-      const body = JSON.stringify({ Action: "start", Actor: { ID: id, Attributes: { private: "fixture" } } }) + "\n";
-      socket.end(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${body.length.toString(16)}\r\n${body}\r\n`);
+      startReached.promise.then((startSocket) => {
+        startSocket.end("HTTP/1.1 204 No Content\r\n\r\n");
+        const body = JSON.stringify({ Action: "start", Actor: { ID: id, Attributes: { private: "fixture" } } }) + "\n";
+        socket.end(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${body.length.toString(16)}\r\n${body}\r\n`);
+      });
     });
   });
   let recorder;
@@ -183,26 +201,46 @@ test("recorder keeps create identities and complete start IDs from an unfinished
       stdio: ["ignore", "pipe", "inherit"],
     });
     await once(recorder.stdout, "data");
-    for (const line of ["POST /v1.57/containers/create", "GET /v1.57/events"]) {
+    const request = (line) => {
       const socket = connect(downstream);
       socket.resume();
       socket.write(`${line} HTTP/1.1\r\nHost: fixture\r\nContent-Length: 0\r\n\r\n`);
-      await once(socket, "close");
-    }
+      return once(socket, "close");
+    };
+    await request("POST /v1.57/containers/create");
+    const startResponse = request(`POST /v1.57/containers/${id}/start`);
+    await startReached.promise;
+    await Promise.all([startResponse, request("GET /v1.57/events")]);
     let raw, records;
     for (let attempts = 0; attempts < 100; attempts++) {
       raw = readFileSync(output, "utf8");
       records = parseJSONL(raw);
-      if (records.length >= 2) break;
+      if (records.length >= 3) break;
       await setTimeout(5);
     }
-    assert.equal(records.length, 2);
-    const [create, events] = records;
+    assert.equal(records.length, 3);
+    const create = records.find((row) => row.path.endsWith("/create"));
+    const start = records.find((row) => row.path.endsWith("/start"));
+    const events = records.find((row) => row.path.endsWith("/events"));
     assert.equal(create.created, id);
     assert.deepEqual(events.eventStarts, [id]);
     assert.ok(events.order > create.order);
+    assert.ok(start.order < events.order && events.order < start.responseOrder);
     assert.equal(events.note, "response unfinished at close");
     assert.doesNotMatch(raw, /should not be recorded|Attributes/);
+
+    const earlier = [
+      { method: "DELETE", path: "/networks/" + "a".repeat(64), status: 204, order: -5, responseOrder: -4 },
+      { method: "DELETE", path: "/networks/" + "b".repeat(64), status: 204, order: -3, responseOrder: -2 },
+      { method: "GET", path: "/info", status: 200 },
+      { method: "POST", path: "/containers/" + id + "/attach", status: 101, raw: { down: 7 } },
+      { method: "POST", path: "/containers/" + id + "/attach", status: 101, raw: { down: 8 } },
+      { ...create, body: { Labels: { [label + "project"]: project, [label + "oneoff"]: "False" } } },
+    ];
+    events.query = { since: "1", filters: { label: [label + "project=" + project] } };
+    assert.throws(() => validateStreams([...earlier, start, events], project), /completed before subscription/);
+    const completed = { ...start, order: create.responseOrder, responseOrder: start.order };
+    validateStreams([...earlier, completed, events], project);
   } finally {
     if (recorder) {
       const closed = once(recorder, "close");

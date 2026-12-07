@@ -176,34 +176,53 @@ db_marker() {
   compose exec -T db psql -U postgres -d app -At -v ON_ERROR_STOP=1 -c "$1"
 }
 
-# Prove an owned service on the front bridge responds before probing that
-# same address from the cache, which belongs only to the internal bridge.
+# Probe the same owned endpoint outside both Compose subnets from the
+# front-only control and the internal-only cache.
 internal_egress() {
-  sentinel_id=$(compose --profile differential ps -q egress-sentinel) || return 1
-  [ -n "$sentinel_id" ] || return 1
-  endpoint=$("$docker_bin" inspect "$sentinel_id" | jq -er --arg project "$project" '
-    .[0] | select(.Config.Labels["com.docker.compose.project"] == $project and
-                  .Config.Labels["com.docker.compose.service"] == "egress-sentinel")
-    | .NetworkSettings.Networks[$project + "_front"].IPAddress
-    | select(test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$"))') || return 1
-  address="http://$endpoint:8080/"
+  host=${OPSMARU_COMPOSE_EGRESS_HOST:?Supply the isolated egress fixture IP}
+  port=${OPSMARU_COMPOSE_EGRESS_PORT:?Supply the isolated egress fixture port}
+  token=${OPSMARU_COMPOSE_EGRESS_TOKEN:?Supply the isolated egress fixture token}
+  case "$port" in *[!0-9]*|??????*) return 1 ;; esac
+  [ "$port" -gt 0 ] && [ "$port" -le 65535 ] || return 1
+  case "$token" in *[!a-z0-9]*) return 1 ;; esac
+  [ "${#token}" -ge 8 ] && [ "${#token}" -le 24 ] || return 1
+  networks=$("$docker_bin" network inspect "${project}_front" "${project}_back") || return 1
+  printf '%s\n' "$networks" | node "$here/compare.mjs" egress-endpoint "$host" "$project" || return 1
+  for pair in egress-control:front cache:back; do
+    service=${pair%:*} network=${pair#*:}
+    ident=$(compose --profile differential ps -q "$service") || return 1
+    [ -n "$ident" ] || return 1
+    "$docker_bin" inspect "$ident" | jq -e --arg project "$project" \
+      --arg service "$service" --arg network "${project}_$network" '
+        .[0] | .Config.Labels["com.docker.compose.project"] == $project and
+        .Config.Labels["com.docker.compose.service"] == $service and
+        (.NetworkSettings.Networks | keys) == [$network]' >/dev/null || return 1
+  done
+  address="http://$host:$port/$token"
   tries=0
   while [ "$tries" -lt 15 ]; do
-    response=$(compose exec -T worker wget -q -T 2 -O - "$address") &&
-      [ "$response" = compose-egress-ready ] && break
+    response=$(compose --profile differential exec -T egress-control wget -q -T 2 -O - "$address") &&
+      [ "$response" = "$token" ] && break
     tries=$((tries + 1))
     sleep 1
   done
   [ "$tries" -lt 15 ] || return 1
-  printf '%s\n' 'front sentinel reachable'
+  printf '%s\n' 'ordinary control reached external fixture'
   compose exec -T cache sh -ec '
     command -v wget >/dev/null
-    if wget -q -T 3 -O /dev/null "$1"; then
+    if reply=$(wget -S -T 3 -O /dev/null "$1" 2>&1); then
       echo "internal sentinel reachable"
       exit 1
     fi
-    echo "internal sentinel blocked"
-  ' sh "$address"
+    case "$reply" in
+      *HTTP/*) exit 1 ;;
+      *"timed out"*|*"Connection refused"*|*"Network unreachable"*|*"No route to host"*|*"Host is unreachable"*)
+        echo "internal sentinel blocked" ;;
+      *) printf "%s\n" "$reply"; exit 1 ;;
+    esac
+  ' sh "$address" || return 1
+  response=$(compose --profile differential exec -T egress-control wget -q -T 2 -O - "$address") &&
+    [ "$response" = "$token" ]
 }
 
 snapshot_image_volumes() {
@@ -304,7 +323,7 @@ printed
 run dns-web 0 -- compose exec -T web sh -c 'getent hosts db upstream.reference.test host.docker.internal; cat /etc/resolv.conf'
 printed
 if [ "$differential" = isolated ]; then
-  run egress-sentinel 0 -- compose --profile differential up -d --no-deps egress-sentinel
+  run egress-control 0 -- compose --profile differential up -d --no-deps egress-control
   run internal-egress 0 -- internal_egress
 else
   run internal-egress any -- compose exec -T cache sh -c 'wget -q -T 3 -O /dev/null http://192.0.2.1/ && echo reachable || echo unreachable'

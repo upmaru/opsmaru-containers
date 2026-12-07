@@ -40,7 +40,7 @@ const headerNames = ["upgrade", "connection", "content-type", "transfer-encoding
 const bodyLimit = 4 * 1024 * 1024;
 const differential = environment.OPSMARU_COMPOSE_DIFFERENTIAL === "isolated";
 let connections = 0;
-let requestOrder = 0;
+let exchangeOrder = 0;
 
 rmSync(listenPath, { force: true });
 // Half-open on both sides: the CLI half-closes an exec or attach without
@@ -71,6 +71,7 @@ const server = createServer({ allowHalfOpen: true }, (client) => {
     message(message) {
       const record = pending.shift();
       if (!record) return;
+      if (differential) record.responseOrder = ++exchangeOrder;
       if (message.status === 101) {
         raw = true;
         upgraded = record;
@@ -148,7 +149,7 @@ function request(connection, sequence, message) {
     query,
     headers: pick(message.headers, headerNames),
   };
-  if (differential) record.order = ++requestOrder;
+  if (differential) record.order = ++exchangeOrder;
 
   if (message.body.length > 0) {
     const text = message.body.toString();

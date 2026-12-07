@@ -106,6 +106,12 @@ failed prerequisite. The fixture uses the product's digest allowlist.
 From another shell with the same isolated flags and listener directory, set
 `OPSMARU_DOCKER_CLI` and `OPSMARU_DOCKER_PLUGIN_DIR` to the independent pinned
 binaries and `OPSMARU_COMPOSE_OUT` to a new absolute directory.
+Run a nonce-scoped temporary HTTP responder on the inherited IPv4 NIC of the
+owned nested engine instance, outside both Compose bridge subnets. Set
+`OPSMARU_COMPOSE_EGRESS_HOST`, `OPSMARU_COMPOSE_EGRESS_PORT` and
+`OPSMARU_COMPOSE_EGRESS_TOKEN` to its address, port and nonce. It must return
+that nonce on a request to the path named by the nonce. Remove the responder
+before disposing of the engine.
 
 ```sh
 mise exec -- sh test/acceptance/compose/differential.sh --dry-run
@@ -121,15 +127,16 @@ evidence includes the exact OCI shim, ready managed networks and their
 workload grants, and shifted volume identities and backing. Missing or
 uncertain ownership fails the comparison.
 
-The egress probe reaches a fixture-only front-network server from the
-dual-homed worker, then checks whether the internal-only cache can reach
-the same address. The comparison checks service counts, health and exits,
+The egress probe confirms the responder is outside both Compose subnets. The
+ordinary-only control reaches it before and after the internal-only cache's
+attempt, which must fail at the network layer. The comparison checks service counts, health and exits,
 the fixed port, distinct ephemeral TCP allocations and the UDP allocation,
 DNS names, mount paths and sizes, SQL data across `down` and a second
 `up`, attach output, one-off removal, and the retry limit. Generated IDs,
 hostnames, addresses, timestamps, output order, ephemeral port numbers and
 the attached interrupt's 0/130 status can vary. The recorded Compose
-subscription must replay a prior start of a workload from that run.
+subscription must replay a start whose successful response completed before
+the event request. The recorder orders these observations across all connections.
 Mixed replay chronology, explicit
 TTY resize, UDP datagram delivery and macOS forwarding require independent
 tests.

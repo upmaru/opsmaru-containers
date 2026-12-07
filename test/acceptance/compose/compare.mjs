@@ -3,18 +3,19 @@ import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isIPv4 } from "node:net";
 
 const fullID = /^[0-9a-f]{64}$/;
 const label = "com.docker.compose.";
 const lineOf = (text, expected) => text.trim().split(/\r?\n/).includes(expected);
 const services = {
-  cache: 2, db: 2, "egress-sentinel": 1, flaky: 1, migrate: 2, tools: 2, web: 2, worker: 4,
+  cache: 2, db: 2, "egress-control": 1, flaky: 1, migrate: 2, tools: 2, web: 2, worker: 4,
 };
 
 const steps = [
   "engine-version", "fresh-project", "pull", "up-wait", "ps", "port-web",
   "port-worker-1", "port-worker-2", "port-worker-udp", "dns-worker", "dns-web",
-  "egress-sentinel", "internal-egress", "http-web", "mounts-web", "mounts-db",
+  "egress-control", "internal-egress", "http-web", "mounts-web", "mounts-db",
   "logs", "named-volume-seed", "exec-stdin", "run-oneoff", "run-tty", "oneoff-cleanup", "restart", "pause", "unpause",
   "stop", "start", "kill", "flaky-up", "flaky-settle", "flaky-inspect",
   "image-volumes-first", "down", "up-attached", "named-volume-persisted", "image-volumes-second",
@@ -154,9 +155,9 @@ function mount(text, path, sizeKiB) {
   }
 }
 
-function validateStreams(trace, project) {
+export function validateStreams(trace, project) {
   const event = trace.find((record) => pathOf(record) === "/events" && record.status === 200);
-  assert.ok(event?.query?.since, "attached up did not request event replay");
+  assert.ok(event?.query?.since && Number.isSafeInteger(event.order), "attached up did not request event replay");
   const filters = event.query.filters?.label;
   const filter = `${label}project=${project}`;
   assert.ok(Array.isArray(filters) ? filters.includes(filter) : filters?.[filter] === true,
@@ -166,16 +167,18 @@ function validateStreams(trace, project) {
   const candidates = trace.filter((record) => pathOf(record) === "/containers/create" &&
     record.body?.Labels?.[label + "project"] === project &&
     record.body.Labels[label + "oneoff"] === "False");
+  const completedBefore = (record) => Number.isSafeInteger(record.responseOrder) &&
+    record.responseOrder > record.order && record.responseOrder < event.order;
   const removed = trace.filter((record) => record.method === "DELETE" && record.status === 204 &&
-    record.order < event.order && /^\/networks\/[0-9a-f]{64}$/.test(pathOf(record)));
+    completedBefore(record) && /^\/networks\/[0-9a-f]{64}$/.test(pathOf(record)));
   assert.equal(removed.length, 2, "first down did not remove both networks before the attached up");
-  const generation = Math.max(...removed.map((record) => record.order));
+  const generation = Math.max(...removed.map((record) => record.responseOrder));
   const created = new Set(candidates.filter((record) => record.order > generation).map((record) => record.created));
   const earlier = new Set(trace.filter((record) => record.method === "POST" && record.status === 204 &&
-    record.order > generation && record.order < event.order)
+    record.order > generation && completedBefore(record))
     .map((record) => pathOf(record).match(/^\/containers\/([0-9a-f]{64})\/start$/)?.[1]));
   assert.ok(event.eventStarts?.some((id) => created.has(id) && earlier.has(id)),
-    "attached up did not replay an earlier workload start");
+    "attached up did not replay a workload start completed before subscription");
   assert.ok(trace.filter((record) => /^\/containers\/[^/]+\/attach$/.test(pathOf(record)) &&
     record.status === 101 && record.raw?.down > 0).length >= 2, "missing successful attach output");
 }
@@ -202,7 +205,7 @@ function validateLane(directory, project) {
   mount(read("mounts-web"), "/run/cache", 8 * 1024);
   mount(read("mounts-db"), "/dev/shm", 128 * 1024);
   mount(read("mounts-db"), "/var/lib/postgresql/data");
-  assert.ok(lineOf(read("internal-egress"), "front sentinel reachable"));
+  assert.ok(lineOf(read("internal-egress"), "ordinary control reached external fixture"));
   assert.ok(lineOf(read("internal-egress"), "internal sentinel blocked"));
   assert.match(read("logs"), /\bmigrated\b/);
   assert.ok(lineOf(read("exec-stdin"), "from stdin"));
@@ -232,6 +235,28 @@ function validateLane(directory, project) {
   assert.equal(new Set(names).size, names.length, "anonymous volumes shared across separate workloads");
   validateStreams(trace, project);
   return { trace, ps, imageVolumes };
+}
+
+function ipv4Number(ip) {
+  return ip.split(".").reduce((number, part) => number * 256 + Number(part), 0);
+}
+
+export function proveExternalEndpoint(host, networks, project) {
+  assert.ok(isIPv4(host), "egress fixture requires a literal IPv4 address");
+  assert.deepEqual(networks.map(({ Name, Internal }) => [Name, Internal]).sort(), [
+    [`${project}_back`, true], [`${project}_front`, false],
+  ], "expected the fixture's ordinary and internal networks");
+  for (const network of networks) {
+    const subnets = network.IPAM.Config.map(({ Subnet }) => (Subnet || "").split("/"))
+      .filter(([ip]) => isIPv4(ip));
+    assert.ok(subnets.length > 0, `missing IPv4 subnet for ${network.Name}`);
+    for (const [ip, length] of subnets) {
+      assert.ok(/^\d{1,2}$/.test(length) && Number(length) <= 32, "invalid IPv4 prefix");
+      const block = 2 ** (32 - Number(length));
+      assert.notEqual(Math.floor(ipv4Number(host) / block), Math.floor(ipv4Number(ip) / block),
+        "egress fixture is inside a Compose bridge subnet");
+    }
+  }
 }
 
 function privateFixture(path, predicate, mode) {
@@ -290,6 +315,9 @@ function verify(out, manifest, ownership, nestedProject, nativeProject) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, ...args] = process.argv.slice(2);
   if (command === "preflight" && [1, 3].includes(args.length)) preflight(...args);
+  else if (command === "egress-endpoint" && args.length === 2) {
+    proveExternalEndpoint(args[0], JSON.parse(readFileSync(0, "utf8")), args[1]);
+  }
   else if (command === "verify" && args.length === 5) verify(...args);
-  else throw new Error("Usage: compare.mjs preflight DIR [NESTED_PROJECT NATIVE_PROJECT] | verify OUT MANIFEST OWNERSHIP NESTED_PROJECT NATIVE_PROJECT");
+  else throw new Error("Usage: compare.mjs preflight DIR [NESTED_PROJECT NATIVE_PROJECT] | egress-endpoint IPV4 PROJECT | verify OUT MANIFEST OWNERSHIP NESTED_PROJECT NATIVE_PROJECT");
 }
