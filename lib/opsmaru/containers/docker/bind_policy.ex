@@ -134,6 +134,29 @@ defmodule Opsmaru.Containers.Docker.BindPolicy do
   defp list(_, _), do: invalid()
 
   @doc false
+  def decode_object(body) do
+    with {:ok, decoded} <- Jason.decode(body, objects: :ordered_objects),
+         do: object(decoded)
+  end
+
+  @doc false
+  def compose_project(object) do
+    case field(object, "labels") do
+      nil -> :unplaced
+      %OrderedObject{values: labels} -> compose_label(labels)
+      _ -> :invalid
+    end
+  end
+
+  defp compose_label(labels) do
+    case for({"com.docker.compose.project", project} <- labels, do: project) do
+      [] -> :unplaced
+      [project] when is_binary(project) and project != "" -> {:ok, project}
+      _ -> :invalid
+    end
+  end
+
+  @doc false
   def optional_object(nil), do: {:ok, nil}
   def optional_object(value), do: object(value)
 

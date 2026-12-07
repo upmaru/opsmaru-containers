@@ -20,9 +20,12 @@ defmodule Opsmaru.Containers.Host do
   resolved `t:Opsmaru.Containers.Native.create_reference/0` entries. Missing references
   have no canonical name or ID. Reference reads and selection share the
   admission deadline. The selected engine must match resolved ownership.
-  A missing
-  callback, a failing or late answer, or any value other than `:native`
-  selects `:nested`.
+
+  When the trusted context supplies Compose placement, the selector receives
+  `:compose_project` for a retained native project. It must return `:native`
+  for that create to proceed. Nested placement uses the nested engine with
+  the usual checks. For other requests, a missing callback, a failing or late
+  answer, or any value other than `:native` selects `:nested`.
   """
   @callback select_engine(Context.t(), create_request :: map()) :: :nested | :native
 
