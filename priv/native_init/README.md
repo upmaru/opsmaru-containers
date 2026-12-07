@@ -107,15 +107,21 @@ must confirm that the current run has a health check and that the numbers
 match. `status` is `starting`, `healthy` or `unhealthy`. `log` keeps the five
 most recent results in chronological order. A result has UTC `start` and
 `end`, an integer `exit_code` and combined `output`. Launch errors and
-timeouts use exit code -1. Probe output keeps the first 4,096 bytes with
-`...` for overflow. The record stays within 128 KiB even with JSON escaping.
+timeouts use exit code -1. The combined stdout and stderr capture keeps its
+first 4,096 bytes with `...` for overflow. A timeout prepends Docker's
+diagnostic to that capture, so the result's `output` can also include the
+diagnostic bytes. The entire five-result record stays within 128 KiB,
+including those diagnostics and JSON escaping.
+[Docker 29.10.0 timeout handling](https://github.com/moby/moby/blob/docker-v29.10.0/daemon/health.go#L122-L141)
 
 Probes run one at a time and the next delay starts after each result.
-`start_interval` applies while the state is `starting` and the start period
-has time remaining. A failure is ignored for the streak if it began in that
-period while still `starting`. A success resets the streak. Timeout and
+While the state is `starting`, Docker caps `start_interval` at the time
+remaining in `start_period` before returning to the regular `interval`.
+A failure is ignored for the streak if it began in the start period while
+still `starting`. A success resets the streak. Timeout and
 workload exit terminate the active probe's process group. Init bounds the
 output drain if a completed probe leaves the output pipe open.
+[Docker 29.10.0 probe scheduling](https://github.com/moby/moby/blob/docker-v29.10.0/daemon/health.go#L237-L266)
 
 The version 1 producer remains in use. Compose projection and coordination
 with Incus pause and resume are separate tasks. Custom image shells are

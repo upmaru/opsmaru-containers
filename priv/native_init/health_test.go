@@ -120,9 +120,12 @@ func TestHealthOutputBoundAndRecordEncoding(t *testing.T) {
 		t.Fatal("overflow lost the truncated-output marker")
 	}
 	path := filepath.Join(t.TempDir(), "health.json")
-	m := healthMonitor{path: path, record: healthRecord{Version: formatV2, Run: 1, Status: healthHealthy}}
+	// Bound the entire record with five maximally escaped captures and the
+	// timeout diagnostic for the largest duration representable in the spec.
+	timeoutOutput := fmt.Sprintf("Health check exceeded timeout (%v): %s", time.Duration(1<<63-1), output.String())
+	m := healthMonitor{path: path, record: healthRecord{Version: formatV2, Run: 1, Status: healthUnhealthy}}
 	for range healthHistoryLimit {
-		m.record.Log = append(m.record.Log, healthResult{Start: time.Now(), End: time.Now(), Output: output.String()})
+		m.record.Log = append(m.record.Log, healthResult{Start: time.Now(), End: time.Now(), ExitCode: -1, Output: timeoutOutput})
 	}
 	m.writeRecord()
 	data, err := readLimited(path, healthRecordLimit)
@@ -131,12 +134,26 @@ func TestHealthOutputBoundAndRecordEncoding(t *testing.T) {
 	}
 	var record healthRecord
 	if err := json.Unmarshal(data, &record); err != nil || len(record.Log) != healthHistoryLimit ||
-		record.Log[0].Output != output.String() {
+		record.Log[0].Output != timeoutOutput {
 		t.Fatalf("health record did not preserve escaped raw output: %v", err)
 	}
 	data, err = json.Marshal(healthResult{Output: "one\xfftwo"})
 	if err != nil || !bytes.Contains(data, []byte(`one\ufffdtwo`)) {
 		t.Fatalf("invalid UTF-8 encoding: %s, %v", data, err)
+	}
+}
+
+func TestHealthStartIntervalLongerThanGracePeriod(t *testing.T) {
+	spec := HealthSpec{Interval: 30 * time.Second, StartInterval: 5 * time.Second, StartPeriod: time.Second}
+	record := healthRecord{Status: healthStarting}
+	for _, check := range []struct{ elapsed, want time.Duration }{
+		{0, time.Second},
+		{950 * time.Millisecond, 50 * time.Millisecond},
+		{time.Second, 30 * time.Second},
+	} {
+		if delay := record.delay(spec, check.elapsed); delay != check.want {
+			t.Errorf("at %s got delay %s, want %s", check.elapsed, delay, check.want)
+		}
 	}
 }
 
@@ -301,6 +318,23 @@ func TestInitHealthLaunchFailureIsAProbeResult(t *testing.T) {
 	if health.Status != healthUnhealthy || health.Log[0].ExitCode != -1 ||
 		!strings.Contains(health.Log[0].Output, "executable file not found") {
 		t.Fatalf("unexpected launch failure result %+v", health)
+	}
+}
+
+func TestInitHealthTimeoutKeepsSaturatedCapture(t *testing.T) {
+	root := shortRoot(t)
+	startHealthFixture(t, root, map[string]any{
+		"healthcheck": map[string]any{"test": []string{"CMD-SHELL", `head -c 4097 /dev/zero; exec /bin/sleep 20`},
+			"interval": 25 * time.Millisecond, "timeout": 300 * time.Millisecond, "retries": 1},
+	})
+	record := awaitHealth(t, filepath.Join(testPaths(root).State, "health.json"), func(record healthRecord) bool {
+		return len(record.Log) > 0
+	})
+	got := record.Log[0]
+	want := "Health check exceeded timeout (300ms): " + strings.Repeat("\x00", 4096) + "..."
+	if got.ExitCode != -1 || record.Status != healthUnhealthy || got.Output != want {
+		t.Fatalf("timeout capture: code=%d status=%s output bytes=%d, want code=-1 status=unhealthy output bytes=%d",
+			got.ExitCode, record.Status, len(got.Output), len(want))
 	}
 }
 
