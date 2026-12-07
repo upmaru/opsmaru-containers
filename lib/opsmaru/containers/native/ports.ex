@@ -317,6 +317,9 @@ defmodule Opsmaru.Containers.Native.Ports do
   def plan(%{ports: {:ok, plan}}), do: plan
   def plan(_), do: []
 
+  def notify_stopped(host, context, container, deadline),
+    do: notify_current(host, context, container, :only_stopped, deadline)
+
   def notify_current(host, context, %{ports: {:ok, _}} = container, plan, deadline)
       when is_atom(host) and not is_nil(host) do
     if function_exported?(host, :ports_changed, 3) do
@@ -328,6 +331,10 @@ defmodule Opsmaru.Containers.Native.Ports do
              container.instance,
              min(deadline, began + @callback_timeout)
            ) do
+        {:ok, %{"status" => status}}
+        when status in ["Running", "Frozen"] and plan == :only_stopped ->
+          :ok
+
         {:ok, %{"status" => status}} when status in ["Running", "Frozen"] ->
           notify(
             host,
@@ -358,12 +365,17 @@ defmodule Opsmaru.Containers.Native.Ports do
       args = [context, container.id, list_ports(entries)]
 
       result =
-        Host.decide(host, :ports_changed, args, min(deadline, began + @callback_timeout))
+        Host.call(host, :ports_changed, args, min(deadline, began + @callback_timeout))
 
       case result do
-        {:ok, {:error, _}} -> notification_failed(began, :refused)
-        {:ok, _} -> :ok
-        :error -> notification_failed(began, :unconfirmed)
+        {:ok, {:error, _}} ->
+          notification_failed(began, :refused)
+
+        {:ok, _} ->
+          :ok
+
+        failure when failure in [:error, :callback_failed] ->
+          notification_failed(began, :unconfirmed)
       end
     end
   end

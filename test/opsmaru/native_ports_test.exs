@@ -3,12 +3,15 @@ defmodule Opsmaru.Containers.Native.PortsTest do
 
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.Plug
+  alias Opsmaru.Containers.Host, as: HostPolicy
 
   alias Opsmaru.Containers.Native.{
     Container,
     Images,
     Lifecycle,
     NetworkRegistry,
+    Ports,
+    Resolver,
     Target,
     Translate
   }
@@ -39,6 +42,11 @@ defmodule Opsmaru.Containers.Native.PortsTest do
     def authorize(_, _), do: :allow
 
     @impl true
+    def ports_changed(%{identity: {observer, callback}}, id, ports) do
+      send(observer, {:ports_changed, id, ports})
+      callback.(ports)
+    end
+
     def ports_changed(context, id, ports) do
       send(context.identity, {:ports_changed, id, ports})
       {:error, :fixture_observer_failure}
@@ -189,6 +197,83 @@ defmodule Opsmaru.Containers.Native.PortsTest do
     third = fixture_create(context, engine, body("tcp", "", ""))
     assert {204, ""} = request(context, "POST", "/containers/#{third}/start")
     assert_received {:ports_changed, ^third, [%{"PublicPort" => 52_001}]}
+  end
+
+  test "a slow stopped notification cannot consume the restart start budget",
+       %{context: context, engine: engine, native: native} do
+    id = fixture_create(context, engine, body("tcp", "", ""))
+    assert {204, ""} = request(context, "POST", "/containers/#{id}/start")
+    assert_received {:ports_changed, ^id, [_]}
+
+    {:native, container} = Resolver.resolve(context, id, "1.57", deadline())
+    tight = System.monotonic_time(:millisecond) + 600
+
+    stop = fn instance, ["/.opsmaru/init", "stop" | _] ->
+      Process.sleep(max(tight - System.monotonic_time(:millisecond) - 175, 0))
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, instance, "Stopped"))
+      {:ok, %{status: 0, stdout: "", stderr: ""}}
+    end
+
+    ScriptedIncus.update(native, &%{&1 | exec: stop})
+
+    callback = fn
+      [] -> Process.sleep(400)
+      [_] -> :ok
+    end
+
+    context = %{context | identity: {self(), callback}}
+    assert {:ok, 204} = Lifecycle.restart(context, container, %{}, tight, Host)
+    refute_received {:ports_changed, ^id, []}
+    assert_received {:ports_changed, ^id, [%{"PublicPort" => 52_001}]}
+  end
+
+  test "a failed restart reports the final verified stopped state",
+       %{context: context, engine: engine, native: native} do
+    id = fixture_create(context, engine, body("tcp", "127.0.0.1", "8280"))
+    assert {204, ""} = request(context, "POST", "/containers/#{id}/start")
+    assert_received {:ports_changed, ^id, [_]}
+
+    stop = fn instance, ["/.opsmaru/init", "stop" | _] ->
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, instance, "Stopped"))
+      {:ok, %{status: 0, stdout: "", stderr: ""}}
+    end
+
+    ScriptedIncus.update(native, &%{&1 | exec: stop, start_error: {:error, :rejected}})
+
+    assert {500, %{"message" => message}} = request(context, "POST", "/containers/#{id}/restart")
+    assert message =~ "Incus could not start"
+    assert_received {:ports_changed, ^id, []}
+    refute_received {:ports_changed, ^id, _}
+  end
+
+  test "raised and thrown port callbacks are unconfirmed while ordinary return values are valid",
+       %{context: context, engine: engine} do
+    id = fixture_create(context, engine, body("tcp", "", "8280"))
+    {:native, container} = Resolver.resolve(context, id, "1.57", deadline())
+    event = [:opsmaru_containers, :native, :ports_changed]
+    handler = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach(handler, event, &TelemetryCapture.handle/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    for callback <- [fn _ -> raise "fixture callback failure" end, fn _ -> throw(:deny) end] do
+      context = %{context | identity: {self(), callback}}
+      Ports.notify(Host, context, container, [], deadline())
+      assert_received {:ports_changed, ^id, []}
+      assert_received {:docker_event, ^event, %{duration: _}, %{reason: :unconfirmed}}
+
+      assert {:ok, :deny} =
+               HostPolicy.decide(Host, :ports_changed, [context, id, []], deadline())
+
+      assert_received {:ports_changed, ^id, []}
+      refute_received {:docker_event, ^event, _, _}
+    end
+
+    for value <- [:deny, :callback_failed] do
+      context = %{context | identity: {self(), fn _ -> value end}}
+      Ports.notify(Host, context, container, [], deadline())
+      assert_received {:ports_changed, ^id, []}
+      refute_received {:docker_event, ^event, _, _}
+    end
   end
 
   test "two concurrent starts choose different TCP listeners within the range",

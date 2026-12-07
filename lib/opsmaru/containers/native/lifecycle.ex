@@ -396,15 +396,29 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
 
   @doc "Docker restart: stop with the same rules, then start."
   def restart(context, container, query, deadline, host \\ nil) do
+    with {:ok, timeout} <- stop_timeout(query["t"], container),
+         {:ok, signal} <- optional_signal(query["signal"]) do
+      restart_run(context, container, signal, timeout, deadline, host)
+    end
+  end
+
+  defp restart_run(context, container, signal, timeout, deadline, host) do
     native = context.target.native
 
-    with {:ok, timeout} <- stop_timeout(query["t"], container),
-         {:ok, signal} <- optional_signal(query["signal"]),
-         :ok <- restart_halt(native, container, signal, timeout, deadline),
-         _ <- Ports.notify(host, context, container, [], deadline),
-         {:ok, status} when status in [204, 304] <-
-           start(context, %{container | status: "Stopped"}, deadline, host) do
-      {:ok, 204}
+    result =
+      with :ok <- restart_halt(native, container, signal, timeout, deadline),
+           {:ok, status} when status in [204, 304] <-
+             start(context, %{container | status: "Stopped"}, deadline, host) do
+        {:ok, 204}
+      end
+
+    case result do
+      {:ok, 204} ->
+        result
+
+      failure ->
+        Ports.notify_stopped(host, context, container, deadline)
+        failure
     end
   end
 
