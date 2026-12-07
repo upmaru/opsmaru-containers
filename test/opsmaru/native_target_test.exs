@@ -102,8 +102,12 @@ defmodule Opsmaru.Containers.Native.TargetTest do
     assert {:ok, %{storage_pool: nil, ports: 49_153..60_999}} =
              Native.Target.build(native, init, digests)
 
-    assert {:ok, %{storage_pool: "pool", ports: 1..65_535}} =
-             Native.Target.build(native, init, digests, storage_pool: "pool", ports: 1..65_535)
+    assert {:ok, %{storage_pool: "pool", ports: 1..65_535, host_gateway: "10.180.0.1"}} =
+             Native.Target.build(native, init, digests,
+               storage_pool: "pool",
+               ports: 1..65_535,
+               host_gateway: "10.180.0.1"
+             )
 
     for invalid <- ["", " pool", " ", :pool] do
       assert {:error, {:invalid_native_storage_pool, ^invalid}} =
@@ -113,6 +117,19 @@ defmodule Opsmaru.Containers.Native.TargetTest do
     for invalid <- [nil, [], 0..1, 65_535..65_536, 2..1//-1, 1..5//2] do
       assert {:error, {:invalid_native_ports, ^invalid}} =
                Native.Target.build(native, init, digests, ports: invalid)
+    end
+
+    for invalid <- [
+          "",
+          " 10.180.0.1",
+          "0.0.0.0",
+          "127.0.0.1",
+          "224.0.0.1",
+          "2001:db8::1",
+          <<255>>
+        ] do
+      assert {:error, {:invalid_native_host_gateway, ^invalid}} =
+               Native.Target.build(native, init, digests, host_gateway: invalid)
     end
   end
 

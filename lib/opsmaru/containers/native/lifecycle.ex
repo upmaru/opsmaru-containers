@@ -70,6 +70,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
              health_version,
              mounts: Target.mounts_supported?(native),
              attach: Target.attach_configured?(native),
+             generated_files: Target.generated_files?(native),
              restart: Target.restart_policies?(native)
            ),
          :ok <- Ports.authorize(native, prepared.ports, deadline),
@@ -84,7 +85,7 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
          {:ok, translated} <- Translate.finish(prepared, image, native.log, shim.sha256),
          {:ok, translated} <- HealthRequest.apply(translated, prepared.health, image, shim),
          {:ok, translated} <- RestartPolicy.apply(translated, prepared.restart, shim),
-         {:ok, dns} <- DNS.plan(shim, name, prepared.host, endpoints),
+         {:ok, dns} <- DNS.plan(shim, name, prepared, endpoints, native.host_gateway),
          {:ok, fingerprint} <-
            Images.ensure_image(context, image["Id"], image["Architecture"], deadline) do
       attributes = %{
