@@ -187,7 +187,8 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
   end
 
   setup tags do
-    if tags[:qualified_mount], do: qualify_mounts!(tags.tmp_dir)
+    if Map.has_key?(tags, :qualified_mount),
+      do: configure_mount_qualification!(tags.tmp_dir, tags.qualified_mount)
 
     engine = EngineFixture.start()
     context = EngineFixture.context(engine)
@@ -200,6 +201,7 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
       )
 
     {:ok, shared} = Volume.prepare("shared_data", %{"owned" => "keep"})
+    shared = %{shared | layout: nil}
     observer = self()
 
     agent =
@@ -226,7 +228,8 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     %{engine: engine, context: context, native: native, agent: agent, shared: shared}
   end
 
-  test "unqualified production retains V1 and refuses new mounts on the normal Docker route",
+  @tag qualified_mount: false, tmp_dir: true
+  test "an unqualified shim retains V1 and refuses new mounts on the normal Docker route",
        fixture do
     refute Target.mounts_supported?(fixture.native)
     refute Target.mounts_supported?(fixture.native.init["aarch64"])
@@ -380,6 +383,7 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
              "type" => "volume",
              "source" => "/.opsmaru/mnt/0",
              "target" => "/fresh",
+             "layout" => "split",
              "no_copy" => true,
              "read_only" => false
            }
@@ -388,6 +392,9 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     assert shared["target"] == "/shared"
     assert shared["read_only"]
     assert shared["copy_owner"] == copy_owner("/shared")
+    refute Map.has_key?(shared, "layout")
+    assert anonymous["layout"] == "split"
+    assert image["layout"] == "split"
     assert anonymous["copy_owner"] == copy_owner("/anon")
     assert tmpfs == %{"type" => "tmpfs", "target" => "/cache", "size" => 131_072, "mode" => 0o700}
 
@@ -678,15 +685,14 @@ defmodule Opsmaru.Containers.Native.VolumeMountsTest do
     |> Plug.call(Plug.init(host: SelectNative))
   end
 
-  defp qualify_mounts!(tmp_dir) do
+  defp configure_mount_qualification!(tmp_dir, qualified?) do
     file = Path.expand("../../lib/opsmaru/containers/native/target.ex", __DIR__)
     readme = Path.expand("../../priv/native_init/README.md", __DIR__)
     fixture_readme = Path.join(tmp_dir, "README.md")
 
-    File.write!(
-      fixture_readme,
-      File.read!(readme) <> "\nNative mounts V2: `#{Target.digests()["aarch64"]}`\n"
-    )
+    metadata = String.replace(File.read!(readme), ~r/^Native mounts V2: .*\n/m, "")
+    marker = if qualified?, do: "\nNative mounts V2: `#{Target.digests()["aarch64"]}`\n", else: ""
+    File.write!(fixture_readme, metadata <> marker)
 
     {Target, original, original_file} = :code.get_object_code(Target)
 

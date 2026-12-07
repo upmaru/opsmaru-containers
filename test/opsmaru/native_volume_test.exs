@@ -11,6 +11,7 @@ defmodule Opsmaru.Containers.Native.VolumeTest do
   @pool "default"
   @pool_path "/1.0/storage-pools/#{@pool}/volumes"
   @prefix "user.opsmaru.containers."
+  @layout @prefix <> "volume_layout"
 
   defmodule SelectHost do
     @moduledoc false
@@ -77,6 +78,7 @@ defmodule Opsmaru.Containers.Native.VolumeTest do
     assert body["type"] == "custom"
     assert body["config"]["security.shifted"] == "true"
     assert body["config"][@prefix <> "anonymous"] == "false"
+    assert body["config"][@layout] == "split"
 
     assert {:ok, observed} = Volume.observe(actual(volume, nil), @project)
     assert Volume.same_identity?(volume, observed)
@@ -84,12 +86,28 @@ defmodule Opsmaru.Containers.Native.VolumeTest do
     assert Volume.response(observed, @pool, @project) == %{
              "Name" => "App.Data_1",
              "Driver" => "local",
-             "Mountpoint" => "default/custom/#{@project}_#{volume.incus_name}",
+             "Mountpoint" => "default/custom/#{@project}_#{volume.incus_name}/data",
              "CreatedAt" => volume.created,
              "Options" => %{},
              "Labels" => %{"app" => "test"},
              "Scope" => "local"
            }
+  end
+
+  test "observes old volume roots and refuses an unrecognized layout", %{volume: volume} do
+    candidate = actual(volume, nil)
+    legacy = update_in(candidate["config"], &Map.delete(&1, @layout))
+    assert {:ok, old} = Volume.observe(legacy, @project)
+    assert old.layout == nil
+    refute Volume.same_identity?(volume, old)
+
+    assert Volume.response(old, @pool, @project)["Mountpoint"] ==
+             "default/custom/#{@project}_#{volume.incus_name}"
+
+    for value <- ["", "legacy", "unknown", nil] do
+      updated = put_in(candidate["config"][@layout], value)
+      assert {:error, :invalid_volume_identity} = Volume.observe(updated, @project)
+    end
   end
 
   test "uses the verified project and configured pool for one create and scoped list/inspect",

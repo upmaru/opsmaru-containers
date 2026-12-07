@@ -32,7 +32,7 @@ type generatedFile struct {
 
 type mountSpec struct {
 	kind, source, target, owner string
-	readOnly, noCopy            bool
+	readOnly, noCopy, splitData bool
 	size                        int64
 	mode                        uint32
 }
@@ -121,6 +121,7 @@ func parseMount(data []byte) (mountSpec, error) {
 			Owner    string `json:"copy_owner"`
 			ReadOnly bool   `json:"read_only"`
 			NoCopy   bool   `json:"no_copy"`
+			Layout   string `json:"layout"`
 		}
 		if err := decodeStrict(data, &wire); err != nil {
 			return spec, err
@@ -133,6 +134,10 @@ func parseMount(data []byte) (mountSpec, error) {
 		if (!wire.NoCopy || wire.Owner != "") && !validCopyOwner(wire.Owner) {
 			return spec, errors.New("volume copy_owner must be a lowercase sha256 digest")
 		}
+		if _, present := fields["layout"]; present && wire.Layout != "split" {
+			return spec, errors.New("volume layout must be split when supplied")
+		}
+		spec.splitData = wire.Layout == "split"
 		spec.source, spec.target, spec.owner = wire.Source, wire.Target, wire.Owner
 		spec.readOnly, spec.noCopy = wire.ReadOnly, wire.NoCopy
 	case "tmpfs":

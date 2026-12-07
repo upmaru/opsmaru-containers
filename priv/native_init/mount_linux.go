@@ -60,6 +60,12 @@ func (m hostMounts) bind(source, target string, readOnly bool) error {
 	return nil
 }
 
+func (m hostMounts) bindDirectory(source *os.File, target string, readOnly bool) error {
+	err := m.bind(fmt.Sprintf("/proc/self/fd/%d", source.Fd()), target, readOnly)
+	runtime.KeepAlive(source)
+	return err
+}
+
 func remountReadOnly(target string) error {
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(target, &stat); err != nil {

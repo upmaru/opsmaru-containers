@@ -18,9 +18,20 @@ func copyOwner(letter string) string {
 }
 
 func TestVolumeCopyUpPreservesContentAndMetadata(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { volumeCopyUpPreservesContentAndMetadata(t, false) })
+	t.Run("split", func(t *testing.T) { volumeCopyUpPreservesContentAndMetadata(t, true) })
+}
+
+func volumeCopyUpPreservesContentAndMetadata(t *testing.T, split bool) {
+	t.Helper()
 	image, volume := t.TempDir(), t.TempDir()
+	data := volume
+	if split {
+		data = filepath.Join(volume, volumeDataName)
+	}
 	src := filepath.Join(image, "dir", "payload")
 	mustWrite(t, src, "first image")
+	giveRootDistinctGroup(t, image)
 	sourceTime := time.Unix(1_650_000_000, 234000)
 	for _, name := range []string{image, filepath.Dir(src), src} {
 		if err := os.Chmod(name, 0o750); err != nil {
@@ -40,53 +51,90 @@ func TestVolumeCopyUpPreservesContentAndMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := populateVolume(volume, image, mountSpec{owner: copyOwner("a")}); err != nil {
+	first := mountSpec{owner: copyOwner("a"), splitData: split}
+	if _, err := populateVolume(volume, image, first); err != nil {
 		t.Fatal(err)
 	}
-	assertVolumeFile(t, volume, "dir/payload", "first image")
+	assertVolumeFile(t, data, "dir/payload", "first image")
 	assertVolumeFile(t, volume, copyMarker, "done\n")
 	for _, name := range []string{".", "dir", "dir/payload"} {
-		info, err := os.Stat(filepath.Join(volume, name))
-		if err != nil || info.Mode().Perm() != 0o750 || !info.ModTime().Equal(sourceTime) {
-			t.Fatalf("metadata for %s is %v, %v", name, info, err)
-		}
+		assertCopiedMetadata(t, filepath.Join(image, name), filepath.Join(data, name))
 	}
-	original, err := os.Stat(filepath.Join(volume, "dir/payload"))
+	original, err := os.Stat(filepath.Join(data, "dir/payload"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	hardlink, err := os.Stat(filepath.Join(volume, "hardlink"))
+	hardlink, err := os.Stat(filepath.Join(data, "hardlink"))
 	if err != nil || !os.SameFile(original, hardlink) {
 		t.Fatalf("hard link lost: %v", err)
 	}
-	if link, err := os.Readlink(filepath.Join(volume, "symlink")); err != nil || link != "dir/payload" {
+	if link, err := os.Readlink(filepath.Join(data, "symlink")); err != nil || link != "dir/payload" {
 		t.Fatalf("symlink got %q, %v", link, err)
 	}
 	mustWrite(t, src, "second image")
-	if err := populateVolume(volume, image, mountSpec{owner: copyOwner("b")}); err != nil {
+	second := mountSpec{owner: copyOwner("b"), splitData: split}
+	if _, err := populateVolume(volume, image, second); err != nil {
 		t.Fatal(err)
 	}
-	assertVolumeFile(t, volume, "dir/payload", "first image")
+	assertVolumeFile(t, data, "dir/payload", "first image")
+}
+
+func giveRootDistinctGroup(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	for _, group := range groups {
+		if group != int(stat.Gid) && os.Chown(path, int(stat.Uid), group) == nil {
+			return
+		}
+	}
+	t.Log("no alternative group available to the fixture user")
+}
+
+func assertCopiedMetadata(t *testing.T, source, target string) {
+	t.Helper()
+	want, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Mode().Perm() != want.Mode().Perm() || !got.ModTime().Equal(want.ModTime()) {
+		t.Fatalf("%s mode/time = %v/%v, want %v/%v", target, got.Mode(), got.ModTime(), want.Mode(), want.ModTime())
+	}
+	owner, expected := got.Sys().(*syscall.Stat_t), want.Sys().(*syscall.Stat_t)
+	if owner.Uid != expected.Uid || owner.Gid != expected.Gid {
+		t.Fatalf("%s ownership = %d:%d, want %d:%d", target, owner.Uid, owner.Gid, expected.Uid, expected.Gid)
+	}
 }
 
 func TestVolumeCopyUpPreservesExternalDataAndNoCopyDoesNotClaimVolume(t *testing.T) {
 	image, external, noCopy := t.TempDir(), t.TempDir(), t.TempDir()
 	mustWrite(t, filepath.Join(image, "data"), "image")
 	mustWrite(t, filepath.Join(external, "data"), "external")
-	if err := populateVolume(external, image, mountSpec{owner: copyOwner("a")}); err != nil {
+	if _, err := populateVolume(external, image, mountSpec{owner: copyOwner("a")}); err != nil {
 		t.Fatal(err)
 	}
 	assertVolumeFile(t, external, "data", "external")
 	assertVolumeFile(t, external, copyMarker, "done\n")
 
-	if err := populateVolume(noCopy, image, mountSpec{noCopy: true}); err != nil {
+	if _, err := populateVolume(noCopy, image, mountSpec{noCopy: true}); err != nil {
 		t.Fatal(err)
 	}
 	assertVolumeFile(t, noCopy, copyMarker, "")
 	if _, err := os.Stat(filepath.Join(noCopy, "data")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("NoCopy populated the volume: %v", err)
 	}
-	if err := populateVolume(noCopy, image, mountSpec{owner: copyOwner("b")}); err != nil {
+	if _, err := populateVolume(noCopy, image, mountSpec{owner: copyOwner("b")}); err != nil {
 		t.Fatal(err)
 	}
 	assertVolumeFile(t, noCopy, "data", "image")
@@ -101,14 +149,14 @@ func TestVolumeCopyUpRecoveryKeepsOwnerAndFailsClosedAfterPublication(t *testing
 	if err := os.Chmod(filepath.Join(private, state.Stage), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := populateVolume(private, image, mountSpec{owner: copyOwner("b")}); err == nil || !strings.Contains(err.Error(), "original image") {
+	if _, err := populateVolume(private, image, mountSpec{owner: copyOwner("b")}); err == nil || !strings.Contains(err.Error(), "original image") {
 		t.Fatalf("another image adopted staged data: %v", err)
 	}
-	if err := populateVolume(private, image, mountSpec{noCopy: true}); err == nil {
+	if _, err := populateVolume(private, image, mountSpec{noCopy: true}); err == nil {
 		t.Fatal("NoCopy allowed a mount with an outstanding staged copy")
 	}
 	assertVolumeFile(t, private, filepath.Join(state.Stage, "old"), "incomplete staging")
-	if err := populateVolume(private, image, mountSpec{owner: state.Owner}); err != nil {
+	if _, err := populateVolume(private, image, mountSpec{owner: state.Owner}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(private, state.Stage)); !errors.Is(err, os.ErrNotExist) {
@@ -123,10 +171,10 @@ func TestVolumeCopyUpRecoveryKeepsOwnerAndFailsClosedAfterPublication(t *testing
 	mustWrite(t, filepath.Join(malformed, copyMarker), "done\n{\"partial\":")
 	mustWrite(t, filepath.Join(malformed, "a"), "previous root bytes")
 	for _, candidate := range []mountSpec{{owner: state.Owner}, {owner: copyOwner("b")}, {noCopy: true}} {
-		if err := populateVolume(partial, image, candidate); err == nil || !strings.Contains(err.Error(), "interrupted publication") {
+		if _, err := populateVolume(partial, image, candidate); err == nil || !strings.Contains(err.Error(), "interrupted publication") {
 			t.Fatalf("partly published volume was accepted: %v", err)
 		}
-		if err := populateVolume(malformed, image, candidate); err == nil || !strings.Contains(err.Error(), "invalid or interrupted") {
+		if _, err := populateVolume(malformed, image, candidate); err == nil || !strings.Contains(err.Error(), "invalid or interrupted") {
 			t.Fatalf("malformed marker was accepted: %v", err)
 		}
 	}
@@ -135,7 +183,54 @@ func TestVolumeCopyUpRecoveryKeepsOwnerAndFailsClosedAfterPublication(t *testing
 	assertVolumeFile(t, malformed, "a", "previous root bytes")
 }
 
+func TestSplitVolumeNoCopyAndInterruptedCopyPreserveData(t *testing.T) {
+	image, shared, partial, unrecognized := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	mustWrite(t, filepath.Join(image, copyMarker), "ordinary image data")
+	none := mountSpec{splitData: true, noCopy: true}
+	copy := mountSpec{splitData: true, owner: copyOwner("a")}
+
+	if _, err := populateVolume(shared, image, none); err != nil {
+		t.Fatal(err)
+	}
+	assertVolumeFile(t, shared, copyMarker, "")
+	data := filepath.Join(shared, volumeDataName)
+	if entries, err := os.ReadDir(data); err != nil || len(entries) != 0 {
+		t.Fatalf("NoCopy exposed volume metadata or image bytes: %v, %v", entries, err)
+	}
+	if _, err := populateVolume(shared, image, copy); err != nil {
+		t.Fatal(err)
+	}
+	assertVolumeFile(t, data, copyMarker, "ordinary image data")
+	assertVolumeFile(t, shared, copyMarker, "done\n")
+
+	state := copyState{Phase: "publishing", Owner: copy.owner, Stage: copyStagePrefix + strings.Repeat("1", 32)}
+	writeFixtureCopyState(t, partial, state)
+	mustWrite(t, filepath.Join(partial, volumeDataName, "db"), "published data")
+	mustWrite(t, filepath.Join(partial, state.Stage, "remaining"), "unpublished data")
+	for _, candidate := range []mountSpec{none, copy} {
+		if _, err := populateVolume(partial, image, candidate); err == nil || !strings.Contains(err.Error(), "interrupted publication") {
+			t.Fatalf("mounted a partially published database: %v", err)
+		}
+	}
+	assertVolumeFile(t, partial, filepath.Join(volumeDataName, "db"), "published data")
+	assertVolumeFile(t, partial, filepath.Join(state.Stage, "remaining"), "unpublished data")
+
+	mustWrite(t, filepath.Join(unrecognized, "existing"), "external volume data")
+	if _, err := populateVolume(unrecognized, image, copy); err == nil || !strings.Contains(err.Error(), "unrecognized entries") {
+		t.Fatalf("unknown existing volume layout was accepted: %v", err)
+	}
+	assertVolumeFile(t, unrecognized, "existing", "external volume data")
+	if _, err := os.Lstat(filepath.Join(unrecognized, volumeDataName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("started a new layout beside unrelated data: %v", err)
+	}
+}
+
 func TestConcurrentVolumeCopiesWaitAndKeepOneImage(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { concurrentVolumeCopies(t, false) })
+	t.Run("split", func(t *testing.T) { concurrentVolumeCopies(t, true) })
+}
+
+func concurrentVolumeCopies(t *testing.T, split bool) {
 	volume, first, second := t.TempDir(), t.TempDir(), t.TempDir()
 	mustWrite(t, filepath.Join(first, "shared"), "first")
 	mustWrite(t, filepath.Join(first, "first-only"), "first")
@@ -156,7 +251,8 @@ func TestConcurrentVolumeCopiesWaitAndKeepOneImage(t *testing.T) {
 	for i, source := range []string{first, second} {
 		go func() {
 			started <- struct{}{}
-			done <- populateVolume(volume, source, mountSpec{owner: copyOwner([]string{"a", "b"}[i])})
+			_, err := populateVolume(volume, source, mountSpec{owner: copyOwner([]string{"a", "b"}[i]), splitData: split})
+			done <- err
 		}()
 	}
 	<-started
@@ -179,13 +275,18 @@ func TestConcurrentVolumeCopiesWaitAndKeepOneImage(t *testing.T) {
 			t.Fatal("copy did not finish after releasing the lock")
 		}
 	}
-	winner, err := os.ReadFile(filepath.Join(volume, "shared"))
+	data, count := volume, 3
+	if split {
+		data, count = filepath.Join(volume, volumeDataName), 2
+		assertVolumeFile(t, volume, copyMarker, "done\n")
+	}
+	winner, err := os.ReadFile(filepath.Join(data, "shared"))
 	if err != nil || string(winner) != "first" && string(winner) != "second" {
 		t.Fatalf("unexpected winner %q, %v", winner, err)
 	}
-	assertVolumeFile(t, volume, string(winner)+"-only", string(winner))
-	entries, err := os.ReadDir(volume)
-	if err != nil || len(entries) != 3 {
+	assertVolumeFile(t, data, string(winner)+"-only", string(winner))
+	entries, err := os.ReadDir(data)
+	if err != nil || len(entries) != count {
 		t.Fatalf("images were combined: %v, %v", entries, err)
 	}
 }
@@ -221,7 +322,7 @@ func TestVolumeCopyUpRefusesSymlinkAtStagingName(t *testing.T) {
 	if err := os.Symlink(other, filepath.Join(volume, state.Stage)); err != nil {
 		t.Fatal(err)
 	}
-	if err := populateVolume(volume, image, mountSpec{owner: state.Owner}); err == nil ||
+	if _, err := populateVolume(volume, image, mountSpec{owner: state.Owner}); err == nil ||
 		!strings.Contains(err.Error(), "without symlinks") {
 		t.Fatalf("staging symlink was accepted: %v", err)
 	}
@@ -236,7 +337,7 @@ func TestVolumeCopyUpRefusesSymbolicMarkerWithoutCreatingItsTarget(t *testing.T)
 	if err := os.Symlink("other", filepath.Join(volume, copyMarker)); err != nil {
 		t.Fatal(err)
 	}
-	if err := populateVolume(volume, image, mountSpec{noCopy: true}); err == nil {
+	if _, err := populateVolume(volume, image, mountSpec{noCopy: true}); err == nil {
 		t.Fatal("symbolic marker was accepted")
 	}
 	if _, err := os.Lstat(filepath.Join(volume, "other")); !errors.Is(err, os.ErrNotExist) {
@@ -326,7 +427,7 @@ func TestVolumeCopyUpKeepsHardLinkFileHandlesBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := populateVolume(volume, image, mountSpec{owner: copyOwner("a")}); err != nil {
+	if _, err := populateVolume(volume, image, mountSpec{owner: copyOwner("a")}); err != nil {
 		t.Fatal(err)
 	}
 	for i := range linkGroups {

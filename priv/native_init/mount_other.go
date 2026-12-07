@@ -15,10 +15,11 @@ const readCopyLink = os.O_RDONLY | syscall.O_NONBLOCK
 
 var errMountPlatform = errors.New("native mounts require Linux")
 
-func (hostMounts) staged(string) error               { return errMountPlatform }
-func (hostMounts) bind(string, string, bool) error   { return errMountPlatform }
-func (hostMounts) tmpfs(string, int64, uint32) error { return errMountPlatform }
-func (hostMounts) unmount(string) error              { return errMountPlatform }
+func (hostMounts) staged(string) error                        { return errMountPlatform }
+func (hostMounts) bind(string, string, bool) error            { return errMountPlatform }
+func (hostMounts) bindDirectory(*os.File, string, bool) error { return errMountPlatform }
+func (hostMounts) tmpfs(string, int64, uint32) error          { return errMountPlatform }
+func (hostMounts) unmount(string) error                       { return errMountPlatform }
 
 func openCopyLeaf(parent *copyDirectory, name string, flags int, mode uint32) (*os.File, error) {
 	// Local fixture builds have no native guest mounts. Check the leaf

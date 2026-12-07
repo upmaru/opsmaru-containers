@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -49,6 +50,8 @@ func TestSpecV2MountsAndFiles(t *testing.T) {
 		`,"mounts":[{"type":"tmpfs","target":"/proc/tree"}]`,
 		`,"mounts":[{"type":"tmpfs","target":"/cache"},{"type":"tmpfs","target":"/cache/child"}]`,
 		`,"mounts":[{"type":"volume","source":"/.opsmaru/mnt/0","target":"/data"}]`,
+		`,"mounts":[{"type":"volume","source":"/.opsmaru/mnt/0","target":"/data","no_copy":true,"layout":"legacy"}]`,
+		`,"mounts":[{"type":"volume","source":"/.opsmaru/mnt/0","target":"/data","no_copy":true,"layout":""}]`,
 		`,"mounts":[{"type":"volume","source":"/.opsmaru/mnt/01","target":"/data","no_copy":true}]`,
 		`,"mounts":[{"type":"volume","source":"/.opsmaru/mnt/0","target":"/dev/shm","no_copy":true}]`,
 		`,"mounts":[{"type":"volume","source":"/.opsmaru/mnt/0","target":"/data","no_copy":true},
@@ -107,6 +110,57 @@ func TestMountSetupBeforeWorkloadAndDNS(t *testing.T) {
 	assertVolumeFile(t, paths.State, "resolv.conf", "nameserver 127.0.0.11\n")
 	assertVolumeFile(t, root, "etc/hosts", "image hosts")
 	assertVolumeFile(t, root, "child-started", "")
+}
+
+func TestSplitVolumePresentsAnEmptyPGDATAAndKeepsItsMarker(t *testing.T) {
+	root := shortRoot(t)
+	paths := testPaths(root)
+	stage := filepath.Join(root, volumeStagePrefix+"0")
+	pgdata := filepath.Join(root, "var/lib/postgresql/data")
+	for _, dir := range []string{stage, pgdata} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec, err := parseSpec([]byte(fmt.Sprintf(`{"version":2,"argv":["postgres"],"mounts":[{
+		"type":"volume","source":"/.opsmaru/mnt/0","target":"/var/lib/postgresql/data",
+		"layout":"split","copy_owner":%q,"read_only":true}]}`, copyOwner("a"))))
+	if err != nil || !spec.Mounts[0].splitData {
+		t.Fatalf("split volume spec: %+v, %v", spec, err)
+	}
+	mounter := &recordingMounts{root: root}
+	cleanup, err := prepareMounts(paths, spec, mounter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if !mounter.readOnly || mounter.boundDirectory == nil {
+		t.Fatal("PGDATA did not bind from a held directory with its requested read-only mode")
+	}
+	dataPath := filepath.Join(stage, volumeDataName)
+	data, err := os.Stat(dataPath)
+	if err != nil || !os.SameFile(data, mounter.boundDirectory) {
+		t.Fatalf("PGDATA used a different inode from %s: %v", dataPath, err)
+	}
+	if len(mounter.boundEntries) != 0 {
+		t.Fatalf("initdb requires an entirely empty PGDATA, including dot files: %v", mounter.boundEntries)
+	}
+	assertVolumeFile(t, stage, copyMarker, "done\n")
+	// Files the database writes must persist across a second start, while
+	// transaction metadata stays next to the data directory.
+	mustWrite(t, filepath.Join(dataPath, "PG_VERSION"), "17\n")
+	mustWrite(t, filepath.Join(pgdata, "different-image-content"), "leave the database untouched")
+	mounter.boundEntries = nil
+	cleanup, err = prepareMounts(paths, spec, mounter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	if !slices.Equal(mounter.boundEntries, []string{"PG_VERSION"}) {
+		t.Fatalf("reused PGDATA got entries %v", mounter.boundEntries)
+	}
+	assertVolumeFile(t, dataPath, "PG_VERSION", "17\n")
+	assertVolumeFile(t, stage, copyMarker, "done\n")
 }
 
 func TestMountSetupFailureRecordsReasonAndKeepsWorkloadStopped(t *testing.T) {
@@ -192,6 +246,9 @@ func TestGeneratedFileRewritesSameInodeAndRefusesLinkedSource(t *testing.T) {
 type recordingMounts struct {
 	root, failTarget string
 	calls            []string
+	boundDirectory   os.FileInfo
+	boundEntries     []string
+	readOnly         bool
 }
 
 func (m *recordingMounts) relative(name string) string {
@@ -209,6 +266,19 @@ func (m *recordingMounts) bind(source, target string, readOnly bool) error {
 		return errors.New("fixture mount failure")
 	}
 	return nil
+}
+
+func (m *recordingMounts) bindDirectory(source *os.File, target string, readOnly bool) error {
+	info, err := source.Stat()
+	if err != nil {
+		return err
+	}
+	entries, err := source.Readdirnames(-1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	m.boundDirectory, m.boundEntries, m.readOnly = info, entries, readOnly
+	return m.bind(source.Name(), target, readOnly)
 }
 
 func (m *recordingMounts) tmpfs(target string, size int64, mode uint32) error {

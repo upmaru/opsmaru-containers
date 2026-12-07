@@ -14,6 +14,7 @@ import (
 type mountSystem interface {
 	staged(source string) error
 	bind(source, target string, readOnly bool) error
+	bindDirectory(source *os.File, target string, readOnly bool) error
 	tmpfs(target string, size int64, mode uint32) error
 	unmount(target string) error
 }
@@ -22,6 +23,7 @@ type preparedMount struct {
 	spec   mountSpec
 	source string
 	target string
+	data   os.FileInfo
 }
 
 type preparedFile struct {
@@ -36,11 +38,14 @@ func prepareMounts(paths Paths, spec Spec, system mountSystem) (func(), error) {
 	}
 	// Copy all image targets before attaching any mounts. The original image
 	// bytes, including those under symlinked targets, are still visible here.
-	for _, mount := range mounts {
+	for index := range mounts {
+		mount := &mounts[index]
 		if mount.spec.kind == "volume" {
-			if err := populateVolume(mount.source, mount.target, mount.spec); err != nil {
+			data, err := populateVolume(mount.source, mount.target, mount.spec)
+			if err != nil {
 				return nil, fmt.Errorf("volume at %s: %w", mount.spec.target, err)
 			}
+			mount.data = data
 		}
 	}
 
@@ -195,7 +200,27 @@ func attachMount(system mountSystem, mount preparedMount) error {
 	if mount.spec.kind == "tmpfs" {
 		return system.tmpfs(mount.target, mount.spec.size, mount.spec.mode)
 	}
-	return system.bind(mount.source, mount.target, mount.spec.readOnly)
+	if !mount.spec.splitData {
+		return system.bind(mount.source, mount.target, mount.spec.readOnly)
+	}
+	volume, err := openCopyDirectory(mount.source)
+	if err != nil {
+		return err
+	}
+	defer volume.close()
+	data, err := volume.open(volumeDataName)
+	if err != nil {
+		return err
+	}
+	defer data.close()
+	current, err := data.file.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(mount.data, current) {
+		return errors.New("split volume data directory changed after copy-up")
+	}
+	return system.bindDirectory(data.file, mount.target, mount.spec.readOnly)
 }
 
 func attachGeneratedFile(state string, system mountSystem, file preparedFile) error {
