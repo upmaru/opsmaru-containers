@@ -258,7 +258,7 @@ func (m *healthMonitor) complete(result healthResult) {
 	m.schedule()
 }
 
-func (m *healthMonitor) close(signals <-chan os.Signal) {
+func (m *healthMonitor) close(signals <-chan os.Signal, receive func(os.Signal)) {
 	if m == nil {
 		return
 	}
@@ -282,7 +282,8 @@ func (m *healthMonitor) close(signals <-chan os.Signal) {
 			return
 		}
 		select {
-		case <-signals:
+		case received := <-signals:
+			receive(received)
 		case <-deadline.C:
 			warn("health check process did not exit during shutdown")
 			return

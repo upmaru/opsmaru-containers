@@ -1,0 +1,310 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+type workload struct {
+	paths      Paths
+	spec       Spec
+	logger     *Logger
+	path       string
+	env        []string
+	credential *syscall.Credential
+}
+
+type workloadRun struct {
+	child
+	process       *os.Process
+	started       time.Time
+	healthStarted time.Time
+	health        *healthMonitor
+	copiers       [2]*copier
+	oomBefore     uint64
+	oomKnown      bool
+}
+
+func (work workload) supervise(record RunRecord, signals <-chan os.Signal, history *exitHistory) int {
+	manager := restartManager{policy: work.spec.Restart}
+	calls := make(chan controlCall)
+	for {
+		record = RunRecord{
+			Version: record.Version, Run: record.Run, RestartCount: manager.count, StartedAt: timestamp(time.Now()),
+		}
+		if manager.count != 0 {
+			path, err := lookPath(work.spec.Argv[0], work.env, work.spec.Cwd)
+			if err != nil {
+				return writeStartFailure(work.paths.Run, record, startFailure(err))
+			}
+			work.path = path
+		}
+		current, failure := work.launch(record.Run)
+		if failure != nil {
+			return writeStartFailure(work.paths.Run, record, failure)
+		}
+		record.Pid, record.StartedAt = current.pid, timestamp(current.started)
+		if !work.writeRun(record) {
+			current.cancelRestart = true
+		}
+		work.startHealth(current, record.Run)
+		if manager.count == 0 {
+			if listener, err := serveControl(work.paths.Control, calls); err != nil {
+				warn("control socket: %v", err)
+			} else {
+				defer listener.Close()
+				defer os.Remove(work.paths.Control)
+			}
+		}
+
+		finished := current.wait(work.spec, signals, calls)
+		work.finish(current, &record, finished, signals)
+		delay := work.restartDelay(&manager, current, record, finished, history)
+		record.Restarting, record.RestartCount = delay != 0, manager.count
+		if !work.writeRun(record) || !record.Restarting {
+			return *record.ExitCode
+		}
+		if !waitForRestart(work.spec, delay, signals, calls, current) {
+			record.Restarting = false
+			work.writeRun(record)
+			return *record.ExitCode
+		}
+		record.Run++
+	}
+}
+
+func (work workload) launch(run uint32) (*workloadRun, *startError) {
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		return nil, &startError{128, err.Error()}
+	}
+	defer devNull.Close()
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return nil, &startError{128, err.Error()}
+	}
+	defer stdoutW.Close()
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		stdoutR.Close()
+		return nil, &startError{128, err.Error()}
+	}
+	defer stderrW.Close()
+
+	oomBefore, oomKnown := readOOMKills(work.paths.CgroupEvents)
+	started := time.Now()
+	process, err := os.StartProcess(work.path, work.spec.Argv, &os.ProcAttr{
+		Dir:   work.spec.Cwd,
+		Env:   work.env,
+		Files: []*os.File{devNull, stdoutW, stderrW},
+		Sys:   &syscall.SysProcAttr{Credential: work.credential, Setpgid: work.spec.Restart.enabled()},
+	})
+	// The probe grace period begins after the workload has exec'd.
+	healthStarted := time.Now()
+	if err != nil {
+		stdoutR.Close()
+		stderrR.Close()
+		return nil, startFailure(cwdError(work.spec.Cwd, err))
+	}
+
+	current := &workloadRun{
+		child: child{pid: process.Pid}, process: process, started: started, healthStarted: healthStarted,
+		oomBefore: oomBefore, oomKnown: oomKnown,
+		copiers: [2]*copier{startCopier(stdoutR, streamStdout, run, work.logger), startCopier(stderrR, streamStderr, run, work.logger)},
+	}
+	return current, nil
+}
+
+// Publish run.json before generating the new health file. Readers can then
+// reject the old health file until the new monitor replaces it.
+func (work workload) startHealth(current *workloadRun, run uint32) {
+	if work.spec.Healthcheck != nil {
+		current.health = startHealth(*work.spec.Healthcheck, filepath.Join(work.paths.State, "health.json"), run,
+			current.healthStarted, work.spec.Cwd, work.env, work.credential)
+	}
+}
+
+func (current *workloadRun) wait(spec Spec, signals <-chan os.Signal, calls <-chan controlCall) time.Time {
+	killNow := make(chan struct{}, 1)
+	reapChildren := func() {
+		var auxiliary *child
+		if probe := current.health.activeProbe(); probe != nil {
+			auxiliary = &probe.child
+		}
+		reap(&current.child, auxiliary)
+		if !current.exited {
+			current.health.collect()
+		}
+	}
+	reapChildren()
+	for !current.exited {
+		select {
+		case received := <-signals:
+			switch received {
+			case syscall.SIGCHLD:
+				reapChildren()
+			case syscall.SIGTERM:
+				current.cancelRestart = true
+				stopSignal, _ := parseSignal(spec.StopSignal)
+				_ = syscall.Kill(current.pid, stopSignal)
+			default:
+				_ = syscall.Kill(current.pid, received.(syscall.Signal))
+			}
+		case call := <-calls:
+			call.reply <- control(&current.child, spec, call.request, killNow)
+		case <-killNow:
+			_ = syscall.Kill(current.pid, syscall.SIGKILL)
+		case <-current.health.events():
+			probe := current.health.activeProbe()
+			reapChildren()
+			if !current.exited && probe == current.health.activeProbe() {
+				current.health.tick()
+			}
+		}
+	}
+	if current.killTime != nil {
+		current.killTime.Stop()
+	}
+	return time.Now()
+}
+
+func (work workload) finish(current *workloadRun, record *RunRecord, finished time.Time, signals <-chan os.Signal) {
+	current.health.close(signals, func(received os.Signal) {
+		if received == syscall.SIGTERM {
+			current.cancelRestart = true
+		}
+	})
+
+	if work.spec.Restart.enabled() && !current.cleanProcessGroup() {
+		warn("the previous workload process group did not exit; suppressing restart")
+		current.cancelRestart = true
+	}
+	_ = current.process.Release()
+
+	deadline := time.Now().Add(drainTimeout)
+	for _, copier := range current.copiers {
+		copier.drain(deadline)
+	}
+	if err := work.logger.Flush(); err != nil {
+		warn("sync logs: %v", err)
+		current.cancelRestart = true
+	}
+
+	code, signalled := exitCode(current.status)
+	record.FinishedAt = ptr(timestamp(finished))
+	record.ExitCode = ptr(code)
+	if signalled != 0 {
+		record.Signal = ptr(signalName(signalled))
+	}
+	if oomAfter, ok := readOOMKills(work.paths.CgroupEvents); ok && current.oomKnown && oomAfter > current.oomBefore {
+		record.OOMKilled = true
+	}
+}
+
+func (current *workloadRun) cleanProcessGroup() bool {
+	group := -current.pid
+	if err := syscall.Kill(group, syscall.SIGKILL); err != nil {
+		return errors.Is(err, syscall.ESRCH)
+	}
+	deadline := time.Now().Add(drainTimeout)
+	for {
+		reap(&current.child, nil)
+		err := syscall.Kill(group, 0)
+		if err != nil || !time.Now().Before(deadline) {
+			return errors.Is(err, syscall.ESRCH)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (work workload) restartDelay(manager *restartManager, current *workloadRun, record RunRecord, finished time.Time, history *exitHistory) time.Duration {
+	if history != nil {
+		if err := history.append(record); err != nil {
+			warn("append exit history: %v", err)
+			return 0
+		}
+	}
+	if record.Run == ^uint32(0) {
+		return 0
+	}
+	return manager.next(*record.ExitCode, finished.Sub(current.started), current.cancelRestart, current.manuallyStopped)
+}
+
+func (work workload) writeRun(record RunRecord) bool {
+	if err := writeRun(work.paths.Run, record); err != nil {
+		warn("write run record: %v", err)
+		return false
+	}
+	return true
+}
+
+func waitForRestart(spec Spec, delay time.Duration, signals <-chan os.Signal, calls <-chan controlCall, previous *workloadRun) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case received := <-signals:
+			if received == syscall.SIGTERM {
+				return false
+			}
+			if received == syscall.SIGCHLD {
+				reap(&previous.child, nil)
+			}
+		case call := <-calls:
+			if cancelBackoff(spec, call) {
+				return false
+			}
+		case <-timer.C:
+			return allowRestart(spec, signals, calls, previous)
+		}
+	}
+}
+
+// Handle already waiting stops before opening the next run.
+func allowRestart(spec Spec, signals <-chan os.Signal, calls <-chan controlCall, previous *workloadRun) bool {
+	for {
+		select {
+		case received := <-signals:
+			if received == syscall.SIGTERM {
+				return false
+			}
+			if received == syscall.SIGCHLD {
+				reap(&previous.child, nil)
+			}
+		case call := <-calls:
+			if cancelBackoff(spec, call) {
+				return false
+			}
+		default:
+			return true
+		}
+	}
+}
+
+func cancelBackoff(spec Spec, call controlCall) bool {
+	name := call.request.Signal
+	if call.request.Op == "stop" && name == "" {
+		name = spec.StopSignal
+	}
+	sig, err := parseSignal(name)
+	if call.request.Op == "stop" || call.request.Op == "kill" {
+		if err != nil {
+			call.reply <- controlResponse{Error: err.Error()}
+			return false
+		}
+		if call.request.Op == "stop" || killCancelsRestart(spec, sig) {
+			call.reply <- controlResponse{OK: true}
+			return true
+		}
+	}
+	call.reply <- controlResponse{Error: "container is waiting to restart"}
+	return false
+}
+
+func killCancelsRestart(spec Spec, signal syscall.Signal) bool {
+	stop, _ := parseSignal(spec.StopSignal)
+	return signal == syscall.SIGKILL || signal == stop
+}

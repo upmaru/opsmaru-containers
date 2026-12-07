@@ -86,6 +86,21 @@ workload's user, groups, working directory and environment. `interval`,
 zero settings use Docker's defaults of 30 s, 30 s, 0 and 5 s, respectively.
 Positive durations must be at least 1 ms. The default `retries` is 3.
 
+Version 2 also accepts `restart: {"name":"on-failure","maximum_retry_count":2}`
+for an in-instance restart policy. `always` and `unless-stopped` ignore the
+exit code. `on-failure` restarts nonzero exits and a count of zero removes
+the retry limit. Empty or `no` leaves restart disabled. An intentional
+`init stop` cancels pending restarts. The 100 ms delay doubles up to a minute
+and resets after a run of at least 10 seconds. That reset preserves the
+retry count. Starting the shim again resets the count and continues the
+durable run numbers.
+
+The shim reuses its mounts, resolver and control socket during backoff.
+Every successful child launch has its own health monitor and log run.
+The next attempt starts only after the previous workload process group
+has exited. A workload can deliberately leave its group with a new
+session, which is outside this containment guarantee.
+
 ```json
 {
   "version": 1,
@@ -162,6 +177,22 @@ The version 1 producer remains in use. Compose projection and coordination
 with Incus pause and resume are separate tasks. Custom image shells are
 outside the current `/bin/sh -c` contract.
 
+
+### `state/exits.log` (written by version 2 init)
+
+The shim syncs each finished child's log records and appends one exit
+record before publishing the finished run in `run.json`. Exit records
+contain `version` (2), `run`, `started_at`, `finished_at`, `exit_code`,
+`signal` and `oom_killed`. An unsuccessful exec has no exited child and
+records its error in `run.json`. During backoff, `run.json` preserves the
+previous exit and sets `restarting` to true with the scheduled restart count.
+
+The history is mode 0600. Records are JSON lines bounded to 1,024 bytes
+including the newline. The file keeps at most 512 lines and atomically
+compacts to the most recent 256 on the next append. Startup removes a
+partial final line from an interrupted append and preserves complete
+records. A version 1 shim run does not create or update the history.
+
 ### `logs/NNNNNNNNNN.log` (written by init)
 
 Files are numbered from `0000000001.log` and never renamed. A file that reaches `max_size` is closed, and the next record starts the next file. When more than `max_files` files exist, the oldest is deleted. Each file starts with the 4 bytes `OCL1`, followed by records:
@@ -226,8 +257,8 @@ These SHA-256 digests come from that recipe with go1.25.14:
 
 | Target | SHA-256 |
 | --- | --- |
-| linux/amd64 | `0a1e8adcb16027ffcde67fe58c4c06b0accbe14a5a9466316b96ab8913f6bf2b` |
-| linux/arm64 | `2d74f62d82a418a66f4c66bab7325b41acdb15fe8ae73f60fd20bf8683056a22` |
+| linux/amd64 | `0465211964f782400901d2a824a529823ea440e04cae3398e4adaf64f29cdcee` |
+| linux/arm64 | `ff4fb1343593a774f6f5a1b0da1e8d7c7e53482b394e8ec9bc8cf47cd7db689b` |
 
 If you change the source, `go.mod` or the toolchain, update this table. The library refuses a shim binary whose digest it does not list.
 
