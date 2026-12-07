@@ -368,7 +368,10 @@ run http-web 0 -- compose exec -T worker wget -q -O - http://www/
 printed
 run mounts-web 0 -- compose exec -T web sh -c 'grep -E " /run/cache | /dev/shm " /proc/mounts'
 printed
-run mounts-db 0 -- compose exec -T db sh -c 'grep -E " /var/lib/postgresql/data | /dev/shm " /proc/mounts'
+run mounts-db 0 -- compose exec -T db sh -c '
+  grep -E " /var/lib/postgresql/data | /dev/shm " /proc/mounts &&
+    stat -f -c "shm-statfs %t %S %b" /dev/shm
+'
 printed
 run logs 0 -- compose logs --no-color --timestamps --tail 5
 printed

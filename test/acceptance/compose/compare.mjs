@@ -144,7 +144,11 @@ function ipv4name(text, name, ip) {
 }
 
 function mount(text, path, sizeKiB) {
-  const row = text.split(/\r?\n/).map((line) => line.split(/\s+/)).find(([, target]) => target === path);
+  const rows = text.split(/\r?\n/).map((line) => line.split(/\s+/));
+  const matches = ([, target]) => target === path;
+  // Archived v6.18.65 captures enumerate mounts by ascending unique mount
+  // ID. The inherited shm mount was created before the shim overmounted it.
+  const row = path === "/dev/shm" ? rows.findLast(matches) : rows.find(matches);
   assert.ok(row, `missing mount ${path}`);
   if (sizeKiB) {
     assert.equal(row[2], "tmpfs");
@@ -207,6 +211,22 @@ export function validateReplay(trace, project, clock, id) {
     "replay did not return the completed start of the exact scoped workload");
 }
 
+export function validateDbShm(text) {
+  const probes = text.split(/\r?\n/).filter((line) => line.startsWith("shm-statfs"));
+  if (probes.length === 0) {
+    mount(text, "/dev/shm", 128 * 1024);
+    return;
+  }
+
+  mount(text, "/dev/shm");
+  assert.equal(probes.length, 1, "expected one active /dev/shm filesystem measurement");
+  const fields = probes[0].match(/^shm-statfs ([0-9a-f]+) ([0-9]+) ([0-9]+)$/);
+  assert.ok(fields, "invalid active /dev/shm filesystem measurement");
+  const [, magic, blockSize, blocks] = fields;
+  assert.equal(BigInt(`0x${magic}`), 0x01021994n, "active /dev/shm is not tmpfs");
+  assert.equal(BigInt(blockSize) * BigInt(blocks), 128n * 1024n * 1024n, "active /dev/shm size differs");
+}
+
 export function validateStreams(trace, project) {
   const event = trace.find((record) => pathOf(record) === "/events" && record.status === 200 &&
     !record.query?.filters?.container);
@@ -255,7 +275,7 @@ function validateLane(directory, project) {
   ipv4name(read("dns-web"), "host.docker.internal");
   assert.match(read("http-web").trim(), /^[a-zA-Z0-9_.-]+$/, "service response did not contain a hostname");
   mount(read("mounts-web"), "/run/cache", 8 * 1024);
-  mount(read("mounts-db"), "/dev/shm", 128 * 1024);
+  validateDbShm(read("mounts-db"));
   mount(read("mounts-db"), "/var/lib/postgresql/data");
   assert.ok(lineOf(read("internal-egress"), "ordinary control reached external fixture"));
   assert.ok(lineOf(read("internal-egress"), "internal sentinel blocked"));

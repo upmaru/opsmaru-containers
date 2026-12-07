@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { daemonSince, parseJSONL, proveExternalEndpoint, proveNativeCreates, validateReplay, validateStreams } from "./compare.mjs";
+import { daemonSince, parseJSONL, proveExternalEndpoint, proveNativeCreates, validateDbShm, validateReplay, validateStreams } from "./compare.mjs";
 
 const project = "ocref-i-01234567";
 const incusProject = "native-accept";
@@ -137,6 +137,27 @@ test("natural attached up accepts overlapping starts but needs its own delivery 
   const webAttach = trace.find((row) => row.path === "/containers/" + web + "/attach");
   webAttach.raw.down = 0;
   assert.throws(() => validateStreams(trace, project), /attach output from the attached workloads/);
+});
+
+test("archived shm evidence checks the shim overmount above the inherited mount", () => {
+  const inherited = "none /dev/shm tmpfs rw,nosuid,nodev,size=65536k 0 0";
+  const shim = "tmpfs /dev/shm tmpfs rw,nosuid,nodev,size=131072k 0 0";
+  const data = "/dev/zvol /var/lib/postgresql/data zfs rw 0 0";
+  validateDbShm([inherited, data, shim].join("\n"));
+  validateDbShm(shim);
+  assert.throws(() => validateDbShm([shim, data, inherited].join("\n")), /65536/);
+});
+
+test("direct active shm measurement takes precedence over the archived mount-list convention", () => {
+  const inherited = "none /dev/shm tmpfs rw,size=65536k 0 0";
+  const shim = "tmpfs /dev/shm tmpfs rw,size=131072k 0 0";
+  const active = "shm-statfs 1021994 4096 32768";
+  validateDbShm([shim, inherited, active].join("\n"));
+  assert.throws(() => validateDbShm([inherited, shim, "shm-statfs 1021994 4096 16384"].join("\n")),
+    /active \/dev\/shm size differs/);
+  assert.throws(() => validateDbShm([shim, "shm-statfs ef53 4096 32768"].join("\n")), /not tmpfs/);
+  assert.throws(() => validateDbShm([shim, "shm-statfs incomplete"].join("\n")), /invalid active/);
+  assert.throws(() => validateDbShm([shim, active, active].join("\n")), /expected one active/);
 });
 
 test("dry run prints two private lanes without touching a socket or executing Docker", () => {
