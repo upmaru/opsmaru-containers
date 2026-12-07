@@ -21,8 +21,8 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
     "instance-paused" => "pause",
     "instance-resumed" => "unpause"
   }
-  @instance_events Map.keys(@instance_actions) ++
-                     ~w(instance-stopped instance-shutdown instance-updated)
+  @terminal_events ~w(instance-stopped instance-shutdown)
+  @instance_events Map.keys(@instance_actions) ++ @terminal_events ++ ["instance-updated"]
   @network_events ~w(network-created network-updated network-deleted)
   @volume_events ~w(storage-volume-created storage-volume-deleted)
 
@@ -32,9 +32,12 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
     with {:ok, instances} <- native.backend.list_instances(native.client, deadline),
          {:ok, networks} <- Networks.list(context, deadline),
          {:ok, volumes} <- snapshot_volumes(context, deadline) do
-      objects =
-        Enum.map(Container.from_instances(instances), &container/1) ++
-          Enum.map(networks, &network/1) ++ Enum.map(volumes, &volume/1)
+      owned =
+        for row <- instances,
+            {:ok, value} <- [Container.from_instance(row)],
+            do: container(value, row)
+
+      objects = owned ++ Enum.map(networks, &network/1) ++ Enum.map(volumes, &volume/1)
 
       if length(objects) <= @max_objects and Enum.all?(objects, &bounded?/1),
         do: {:ok, Map.new(objects, &{&1.key, &1})},
@@ -50,7 +53,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
         case observed(native, key, action, deadline) do
           {:ok, {:registry, ready}} -> reconcile_networks(objects, ready, time)
           {:ok, object} -> update(objects, action, Map.get(objects, key), object, time)
-          {:error, _} -> {:gap, objects, time}
+          {:error, _} -> unconfirmed(objects, action, Map.get(objects, key), time)
         end
 
       :ignore ->
@@ -150,7 +153,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
     case native.backend.get_instance(native.client, instance, deadline) do
       {:ok, %{"name" => ^instance} = data, _} ->
         case Container.from_instance(data) do
-          {:ok, value} -> {:ok, container(value)}
+          {:ok, value} -> {:ok, container(value, data)}
           :ignore -> {:ok, nil}
         end
 
@@ -195,25 +198,70 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
     end
   end
 
-  # A delayed start for a vanished owned instance has no current identity
-  # proof. Keep the last verified actor for a following confirmed deletion.
-  defp update(objects, "instance-started", %{key: {:container, _}}, nil, time),
-    do: {:gap, objects, time}
+  # A delayed lifecycle event for a vanished or replaced instance has no
+  # current identity proof. Keep the last verified actor for its deletion.
+  defp update(objects, action, %{key: {:container, _}} = previous, nil, time)
+       when action in ["instance-started" | @terminal_events],
+       do: unconfirmed(objects, action, previous, time)
 
-  defp update(objects, "instance-started", %{id: cached}, %{id: actual}, time)
-       when cached != actual,
-       do: {:gap, objects, time}
+  defp update(objects, action, %{id: cached} = previous, %{id: actual}, time)
+       when action in ["instance-started" | @terminal_events] and cached != actual,
+       do: unconfirmed(objects, action, previous, time)
 
   defp update(objects, action, previous, nil, time) do
     status = if previous, do: Map.delete(objects, previous.key), else: objects
-    {:ok, status, translated(action, previous, nil, time)}
+    events = lost_terminal(previous, nil) ++ translated(action, previous, nil, time)
+    {:ok, status, events}
   end
 
   defp update(objects, action, previous, object, time) do
     if bounded?(object) and (previous || map_size(objects) < @max_objects) do
-      {:ok, Map.put(objects, object.key, object), translated(action, previous, object, time)}
+      object = retain_terminal(object, previous, action, time)
+      events = lost_terminal(previous, object) ++ translated(action, previous, object, time)
+      {:ok, Map.put(objects, object.key, object), events}
     else
       {:gap, objects, time}
+    end
+  end
+
+  # Retain the first hint for this start cycle when a second lifecycle signal
+  # or an unrelated update arrives before the bounded file reader runs.
+  defp retain_terminal(
+         %{id: id, epoch: epoch} = actor,
+         %{id: id, epoch: epoch, terminal: terminal},
+         _,
+         _
+       ),
+       do: Map.put(actor, :terminal, terminal)
+
+  defp retain_terminal(%{key: {:container, _}} = actor, _, action, time)
+       when action in @terminal_events,
+       do: Map.put(actor, :terminal, %{time: time, retries: 0})
+
+  defp retain_terminal(actor, _, _, _), do: actor
+
+  defp lost_terminal(%{id: id, epoch: epoch}, %{id: id, epoch: epoch}), do: []
+
+  defp lost_terminal(%{terminal: %{}} = actor, _), do: [terminal_gap(actor)]
+  defp lost_terminal(_, _), do: []
+
+  defp unconfirmed(objects, action, previous, time) when action in @terminal_events do
+    actor = %{epoch: previous && previous.epoch, terminal: %{time: time}}
+    {:ok, objects, [terminal_gap(actor)]}
+  end
+
+  defp unconfirmed(objects, _, _, time), do: {:gap, objects, time}
+
+  def terminal_gap(%{epoch: epoch, terminal: %{time: time}}, last_known \\ nil) do
+    cond do
+      is_integer(last_known) and last_known <= time ->
+        {:appliance_gap, last_known, time}
+
+      is_integer(epoch) and epoch <= time ->
+        {:appliance_gap, epoch, time}
+
+      true ->
+        :unknown_terminal_gap
     end
   end
 
@@ -258,7 +306,7 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
 
   defp translated(_, _, _, _), do: []
 
-  defp container(container) do
+  defp container(container, row) do
     attributes = Map.put(container.labels, "name", container.name)
 
     attributes =
@@ -275,7 +323,19 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
       attributes
     )
     |> Map.put(:watch, watched(container))
+    |> Map.put(:epoch, start_epoch(row))
   end
+
+  # Incus persists this value in the LXC pre-start hook. The stopped state
+  # response lacks a process start time, so use the instance's last start.
+  def start_epoch(%{"last_used_at" => timestamp}) do
+    case EventTime.nanos(timestamp) do
+      {:ok, value} when value > 0 -> value
+      _ -> nil
+    end
+  end
+
+  def start_epoch(_), do: nil
 
   def watched(container) do
     restart = get_in(container.config, ["HostConfig", "RestartPolicy", "Name"])
@@ -285,6 +345,8 @@ defmodule Opsmaru.Containers.Native.EventOwnership do
       health?: HealthRecord.configured?(container)
     }
   end
+
+  def pollable?(%{terminal: %{}}), do: true
 
   def pollable?(%{status: "Running", watch: %{restart?: restart?, health?: health?}}),
     do: restart? or health?
