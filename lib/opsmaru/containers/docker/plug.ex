@@ -541,13 +541,22 @@ if Code.ensure_loaded?(Plug.Conn) do
           end
 
         operation ->
-          reply(
-            conn,
-            admission,
-            lifecycle(operation, context, container, query, admission, deadline)
-          )
+          result =
+            with {:ok, container} <- observe_lifecycle(operation, context, container, deadline) do
+              lifecycle(operation, context, container, query, admission, deadline)
+            end
+
+          reply(conn, admission, result)
       end
     end
+
+    # Inspect gets live state itself. Rename and resize need only metadata.
+    defp observe_lifecycle(operation, _, container, _)
+         when operation in [:inspect, :rename, :resize],
+         do: {:ok, container}
+
+    defp observe_lifecycle(_, context, container, deadline),
+      do: Lifecycle.observe_status(context.target.native, container, deadline)
 
     # A request for an exec record on a native container.
     defp native_exec(conn, admission, container, exec_id, deadline) do

@@ -37,6 +37,21 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
     def map_bind_source(_, source), do: {:ok, "/host" <> source}
   end
 
+  defmodule StopStateBackend do
+    @moduledoc false
+    alias Opsmaru.Containers.TestSupport.ScriptedIncus
+
+    defdelegate list_instances(client, deadline), to: ScriptedIncus
+
+    def instance_state(client, instance, deadline) do
+      if deadline - System.monotonic_time(:millisecond) > 1_000 do
+        ScriptedIncus.instance_state(client, instance, deadline)
+      else
+        {:error, :deadline}
+      end
+    end
+  end
+
   defmodule CreateCleanupBackend do
     @moduledoc false
     alias Opsmaru.Containers.TestSupport.ScriptedIncus
@@ -468,6 +483,64 @@ defmodule Opsmaru.Containers.Native.LifecycleTest do
       assert {200, body} = call(context, "GET", "/containers/#{id}/json")
       assert body["HostConfig"]["RestartPolicy"] == policy
       assert body["RestartCount"] == 0
+    end
+  end
+
+  describe "stop state after appliance reboot" do
+    test "the previous power marker does not hide an exited container or its next start", %{
+      context: context,
+      engine: engine,
+      native: native
+    } do
+      old = Container.instance_name(@old)
+
+      ScriptedIncus.update(native, fn state ->
+        state
+        |> ScriptedIncus.put_instance(old, fn row ->
+          row
+          |> put_in(["config", "boot.autostart"], "false")
+          |> put_in(["config", "volatile.last_state.power"], "RUNNING")
+        end)
+        |> ScriptedIncus.put_file(old, @record, record(2, nil, nil, pid: 31))
+      end)
+
+      assert {200, [%{"Id" => @web}]} =
+               list_with_nested(context, engine, "/v1.57/containers/json")
+
+      assert {200, entries} = list_with_nested(context, engine, "/v1.57/containers/json?all=1")
+      assert %{"State" => "exited"} = Enum.find(entries, &(&1["Id"] == @old))
+
+      assert {200, %{"State" => %{"Status" => "exited", "Running" => false, "Pid" => 0}}} =
+               call(context, "GET", "/containers/old/json")
+
+      play_start(native, old, record(3, nil, nil, pid: 43))
+      assert {204, ""} = call(context, "POST", "/containers/old/start")
+      assert_received {:incus, {:update_state, ^old, "start", false}}
+      refute_received {:incus, {:update_state, ^old, "start", false}}
+
+      assert {200, %{"Id" => @old, "State" => %{"Status" => "running", "Pid" => 43}}} =
+               call(context, "GET", "/containers/old/json")
+    end
+
+    test "live evidence of a stop transition suppresses another start", %{
+      context: context,
+      native: native
+    } do
+      old = Container.instance_name(@old)
+
+      ScriptedIncus.update(native, fn state ->
+        ScriptedIncus.put_instance(state, old, fn row ->
+          row
+          |> put_in(["config", "volatile.last_state.power"], "RUNNING")
+          |> Map.put("state", %{"status" => "Stopping"})
+        end)
+      end)
+
+      context = with_native(context, %{native | backend: StopStateBackend})
+
+      assert {304, ""} = call(context, "POST", "/containers/old/start")
+      assert_received {:incus, {:instance_state, ^old}}
+      refute_received {:incus, {:update_state, ^old, "start", _}}
     end
   end
 

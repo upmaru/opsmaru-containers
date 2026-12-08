@@ -24,6 +24,7 @@ defmodule Opsmaru.Containers.Native.Container do
     :image_ref,
     :init,
     :status,
+    :previous_power,
     :base_image,
     :networks,
     :ports,
@@ -104,7 +105,8 @@ defmodule Opsmaru.Containers.Native.Container do
          autoremove: config[@prefix <> "autoremove"] == "true",
          labels: labels,
          config: create_config,
-         status: status(data["status"], config),
+         status: data["status"],
+         previous_power: config["volatile.last_state.power"],
          base_image: config["volatile.base_image"],
          networks: EndpointRecords.networks(data),
          ports: Ports.read(data),
@@ -118,14 +120,12 @@ defmodule Opsmaru.Containers.Native.Container do
 
   def from_instance(_), do: :ignore
 
-  @doc """
-  The status to act on. While an OCI instance stops, Incus 7.0.1 can report
-  `Stopped` before its stop hook finishes, then `Running` again. The hook sets
-  `volatile.last_state.power` to `STOPPED` when it finishes, so a stopped
-  status with power still `RUNNING` is `Stopping`.
-  """
-  def status("Stopped", %{"volatile.last_state.power" => "RUNNING"}), do: "Stopping"
-  def status(status, _config), do: status
+  # The same combination occurs during the OCI stop hook and after an
+  # appliance reboot with autostart disabled. It needs a live observation.
+  def stop_hint?(%__MODULE__{status: status, previous_power: power}),
+    do: stop_hint?(status, power)
+
+  def stop_hint?(status, previous_power), do: status == "Stopped" and previous_power == "RUNNING"
 
   @doc "The native containers among listed instances, ignoring every other instance."
   def from_instances(instances) do

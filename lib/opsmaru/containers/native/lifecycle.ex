@@ -934,11 +934,22 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
   defp run(_), do: 0
 
   @doc false
+  def observe_status(native, container, deadline) do
+    if Container.stop_hint?(container) do
+      with {:ok, %{"status" => status}} <- instance_state(native, container, deadline) do
+        {:ok, %{container | status: status}}
+      end
+    else
+      {:ok, container}
+    end
+  end
+
+  @doc false
   def instance_state(native, container, deadline) do
     case native.backend.instance_state(native.client, container.instance, deadline) do
-      {:ok, state} -> {:ok, state}
+      {:ok, %{"status" => status} = state} when is_binary(status) -> {:ok, state}
       {:error, :not_found} -> {:error, 404, "No such container: #{container.id}"}
-      {:error, _} -> {:error, 503, "native engine: Incus is not available"}
+      _ -> {:error, 503, "native engine: Incus is not available"}
     end
   end
 

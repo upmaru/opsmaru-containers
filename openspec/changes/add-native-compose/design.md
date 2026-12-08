@@ -202,6 +202,15 @@ For restarts of the Incus host, a created `always` container starts with `boot.a
 - **Wait and attach** answer at the awaited run's exit record, from the exit history, whether or not the shim restarts. A wait on a container with a restart policy polls the exit history through the files API every second, because the instance stays running.
 - **Rejected: Incus `boot.autorestart`.** Its fixed limit is not Docker's backoff or retry count, and an OCI entrypoint's exit may not count as unexpected.
 
+Incus also restores `volatile.last_state.power=RUNNING` across host shutdown
+for an instance with `boot.autostart=false`. The saved marker can coexist with
+a stopped instance after reboot. When a stopped OCI instance still has this
+marker, corroborate its live state with a second observation after a bounded
+interval that covers the measured stop-hook flap. A live status or Incus's
+`Invalid PID` response still blocks a second start. Two stopped reads yield a
+stopped instance for Docker list, inspect and lifecycle operations. Keep the
+existing Incus stop/delete safeguards and issue a start only once.
+
 ### 11. Main-process stdin and TTY
 
 `Tty`, `OpenStdin`, `AttachStdin` and `StdinOnce` move from refused to translated. With `Tty`, the shim starts the child on a pseudo-terminal; with `OpenStdin`, it keeps a pipe (or the terminal) for its stdin. It serves `/.opsmaru/state/attach.sock`, which relays the child's stdin, output and terminal size.
