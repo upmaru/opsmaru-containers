@@ -70,7 +70,9 @@ defmodule Opsmaru.Containers.Native.RunEvents do
          true <- config["oci.entrypoint"] == Shim.init_path(),
          ^epoch <- EventOwnership.start_epoch(row),
          {:ok, %Container{id: ^id} = container} <- Container.from_instance(row) do
-      if container.status == "Stopped", do: {:ok, container}, else: :pending
+      if container.status == "Stopped" and not Container.stop_hint?(container),
+        do: {:ok, container},
+        else: :pending
     end
   end
 

@@ -58,11 +58,13 @@ defmodule Opsmaru.Containers.Native.Listing do
 
   defp listed_entry(native, container, selection, deadline) do
     with {:ok, record} <- Lifecycle.record(native, container, deadline),
+         {:ok, container} <- Lifecycle.observe_status(native, container, deadline),
          state = state(container, record, selection.now),
          true <- visible?(container, state, selection) do
       entry(native, {container, record, state}, selection.query, deadline)
     else
       false -> {:ok, nil}
+      {:error, 404, _} -> {:ok, nil}
       error -> error
     end
   end
@@ -272,7 +274,12 @@ defmodule Opsmaru.Containers.Native.Listing do
   defp states(native, containers, deadline) do
     observed(containers, deadline, fn container ->
       with {:ok, record} <- Lifecycle.record(native, container, deadline),
-           do: {:ok, {container, record}}
+           {:ok, container} <- Lifecycle.observe_status(native, container, deadline) do
+        {:ok, {container, record}}
+      else
+        {:error, 404, _} -> {:ok, nil}
+        error -> error
+      end
     end)
   end
 
