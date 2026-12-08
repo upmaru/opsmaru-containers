@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1 — 2026-12-08
+
+- Fix native Docker container state after an Incus host reboot. Docker list
+  and inspect report an instance as stopped when live Incus state confirms
+  it, even when the instance retains its previous running power marker.
+  Compose can then start the original container. Active stop transitions
+  remain protected.
+
 ## 0.5.0 — 2026-12-07
 
 - Add opt-in native Docker Compose for exact host-selected projects on
