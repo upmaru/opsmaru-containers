@@ -404,38 +404,50 @@ defmodule Opsmaru.Containers.Native.Incus do
     end
   end
 
+  # A stopped OCI instance can briefly read as Stopped before its stop
+  # hook completes (the observed Invalid PID window was about 700 ms).
+  @stop_confirmation 900
+
   @impl true
   def instance_state(client, instance, deadline) do
-    with {:ok, client} <- scope(client, deadline) do
-      case Incus.call(client, "GetInstanceState", %{"name" => instance}) do
-        {:ok, %Response{metadata: %Model{data: %{"status" => "Stopped"} = state}}} ->
-          confirm_stopped(client, instance, state)
-
-        {:ok, %Response{metadata: %Model{data: state}}} ->
-          {:ok, state}
-
-        {:error, %Error{http_status: 404}} ->
-          {:error, :not_found}
-
-        # Once an OCI instance's init exits, Incus 7.0.1 fails the state read
-        # with "Invalid PID -1" for about 700 ms, until the stop completes.
-        # The instance is stopping then. (`GetInstance` is no help: its status
-        # flips between Running and Stopped in that window.)
-        {:error, %Error{kind: :native, http_status: 500, message: "Invalid PID" <> _}} ->
-          {:ok, %{"status" => "Stopping"}}
-
-        {:error, _} = error ->
-          error
-      end
+    with {:ok, client} <- scope(client, deadline),
+         {:ok, %{"status" => "Stopped"} = state} <- read_instance_state(client, instance) do
+      confirm_stopped(client, instance, state, deadline)
     end
   end
 
-  # The state can read Stopped for a moment before the stop completes (see
-  # `Container.status/2`), so a Stopped state is confirmed by the instance.
-  defp confirm_stopped(client, instance, state) do
+  defp read_instance_state(client, instance) do
+    case Incus.call(client, "GetInstanceState", %{"name" => instance}) do
+      {:ok, %Response{metadata: %Model{data: state}}} ->
+        {:ok, state}
+
+      {:error, %Error{http_status: 404}} ->
+        {:error, :not_found}
+
+      {:error, %Error{kind: :native, http_status: 500, message: "Invalid PID" <> _}} ->
+        {:ok, %{"status" => "Stopping"}}
+
+      {:error, _} = error ->
+        error
+
+      {:ok, _} ->
+        {:error, :invalid_response}
+    end
+  end
+
+  defp confirm_stopped(client, instance, state, deadline) do
     case Incus.call(client, "GetInstance", %{"name" => instance}) do
-      {:ok, %Response{metadata: %Model{data: %{"config" => config}}}} when is_map(config) ->
-        {:ok, Map.put(state, "status", Container.status("Stopped", config))}
+      {:ok, %Response{metadata: %Model{data: %{"status" => "Stopped", "config" => config}}}}
+      when is_map(config) ->
+        if Container.stop_hint?("Stopped", config["volatile.last_state.power"]) do
+          reread_stopped(client, instance, deadline)
+        else
+          {:ok, state}
+        end
+
+      {:ok, %Response{metadata: %Model{data: %{"status" => status}}}}
+      when status in ["Running", "Starting", "Stopping", "Frozen"] ->
+        {:ok, %{"status" => "Stopping"}}
 
       {:error, %Error{http_status: 404}} ->
         {:error, :not_found}
@@ -445,6 +457,17 @@ defmodule Opsmaru.Containers.Native.Incus do
 
       {:ok, _} ->
         {:error, :invalid_response}
+    end
+  end
+
+  # Shutdown restores the previous power marker even for instances that
+  # will not autostart. Bound the ambiguity to two live state reads.
+  defp reread_stopped(client, instance, deadline) do
+    if remaining(deadline) > @stop_confirmation do
+      Process.sleep(@stop_confirmation)
+      read_instance_state(client, instance)
+    else
+      {:error, :deadline}
     end
   end
 

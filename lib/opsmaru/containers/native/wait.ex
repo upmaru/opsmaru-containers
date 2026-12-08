@@ -328,6 +328,7 @@ defmodule Opsmaru.Containers.Native.Wait do
     deleted =
       for %Container{autoremove: true, status: "Stopped"} = container <- containers,
           {:ok, %RunRecord{}} <- [RunRecord.read(native, container, deadline)],
+          {:ok, %{status: "Stopped"}} <- [Lifecycle.observe_status(native, container, deadline)],
           Lifecycle.delete(native, container, deadline) == :ok,
           do: container.id
 

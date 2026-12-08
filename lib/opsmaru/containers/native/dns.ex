@@ -93,7 +93,8 @@ defmodule Opsmaru.Containers.Native.DNS do
   def install(native, instance, id, shim, spec, plan, deadline) do
     lock(native, id, deadline, fn ->
       with {:ok, owned} <- recipient(native, instance, id, "staging", deadline),
-           true <- owned.container.status == "Stopped",
+           true <-
+             owned.container.status == "Stopped" and not Container.stop_hint?(owned.container),
            true <- owned.container.init == shim.sha256,
            {:ok, records, networks} <- verified_endpoints(native, owned.row, deadline),
            {:ok, bytes} <- record_bytes(native, owned, records, deadline),

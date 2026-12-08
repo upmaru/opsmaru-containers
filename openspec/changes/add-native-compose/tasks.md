@@ -62,6 +62,8 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 - [ ] 7.3 Restart policy translation, `boot.autostart`, and wait and logs across in-instance restarts.
 - [ ] 7.4 Main-process attach with stdin and TTY, and container resize.
 
+- [x] 7.5 Reconcile confirmed stopped state with the saved Incus power marker after a reboot. Exercise Docker list, inspect and start with a scripted stopped instance and the actual SDK's state reads with both stable stopped and transient stop-hook responses.
+
 ## 8. Events
 
 - [ ] 8.1 The merged event stream, the translation table of decision 12, the per-target workload and ownership-filtered registry collector and its 60-second replay window for `since` (started before a native create or start, stopped when idle), filters and refusals, with a scripted event source.
@@ -75,3 +77,4 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 - [x] 9.3 Document native Compose in the README and `docs/embedding.md`: network registry ownership, restricted project features, qualification per address family, storage pool, port range, `ports_changed/3`, engine choice per Compose project, and the recorded differences.
 - [x] 9.4 Run `mise run check`.
 - [ ] 9.5 Before enabling native IPv6 on an appliance backend, qualify dual-stack subnet and endpoint allocation and inspect, IPv6 live activation, same-bridge TCP, DNS and neighbor discovery, and routed ACL isolation. Verify unchanged primary routing and cleanup. Keep dual-stack Compose nested until that deployment gate passes.
+- [ ] 9.6 Verify full VM reboot recovery through Macus on disposable exOS LTS with the released library. Observe the same stopped native instances before restarting them with Compose, verify the original container and volume identities and persisted data, then tear down the fixture.

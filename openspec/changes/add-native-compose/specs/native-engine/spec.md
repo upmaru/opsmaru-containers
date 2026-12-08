@@ -40,6 +40,11 @@ The shim SHALL apply `always`, `unless-stopped` and `on-failure` with an optiona
 - **WHEN** a native container with restart policy `always` has been created and the Incus host restarts before its first successful Docker start
 - **THEN** the container stays created and its workload does not start
 
+#### Scenario: Explicit start after an Incus host reboot
+
+- **WHEN** an instance with restart policy `no` was running before its Incus host rebooted and is now confirmed stopped
+- **THEN** Docker lists it as exited, inspect reports it stopped without the old PID, and an explicit start can start the same instance even if Incus retains the previous running power marker
+
 ### Requirement: Native published ports
 
 Port bindings and publish-all on a native container SHALL become Incus proxy devices listening on the Incus host. IPv4 proxy devices SHALL claim the host socket in non-NAT mode. An empty host port SHALL be chosen at start from the host-configured range, skipping ports the native project's proxy devices use. Concurrent starts SHALL NOT be given the same ephemeral port. A start whose listen address is taken SHALL produce dockerd's port-allocated error and leave the container created. Inspect and listing SHALL report the bound ports, and an optional host callback SHALL be told the bound ports after start, stop, kill and remove without changing the response.
