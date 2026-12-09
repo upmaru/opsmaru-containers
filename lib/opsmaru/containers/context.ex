@@ -8,9 +8,10 @@ defmodule Opsmaru.Containers.Context do
 
   A host may supply `compose_placements` as a trusted map from Compose
   project names to their required engine. With the map present, unlisted
-  Compose projects use the nested engine. The map does not affect requests
-  without a Compose project label. Its default is `nil`, which leaves
-  engine selection to the existing host callback.
+  Compose projects use the nested engine unless the host implements
+  `c:Opsmaru.Containers.Host.place_compose/3`. The map does not affect
+  requests without a Compose project label. Its default is `nil`, which
+  leaves engine selection to the existing host callback.
   """
 
   alias Opsmaru.Containers.Docker.Capabilities

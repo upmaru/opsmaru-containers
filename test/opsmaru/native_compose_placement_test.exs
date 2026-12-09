@@ -9,6 +9,11 @@ defmodule Opsmaru.Containers.Native.ComposePlacementTest do
 
   @label "com.docker.compose.project"
   @paths ["/containers/create", "/networks/create", "/volumes/create"]
+  @unsupported_creates [
+    {"/containers/create", %{"HostConfig" => %{"Privileged" => true}}, "HostConfig.Privileged"},
+    {"/networks/create", %{"dRiVeR" => "overlay"}, "Unsupported network driver"},
+    {"/volumes/create", %{"Driver" => "other"}, "Unsupported volume driver"}
+  ]
 
   defmodule PlacementHost do
     @moduledoc false
@@ -32,6 +37,48 @@ defmodule Opsmaru.Containers.Native.ComposePlacementTest do
 
     @impl true
     def map_bind_source(_, "/" <> _ = source), do: {:ok, "/guest" <> source}
+  end
+
+  defmodule FirstPlacementHost do
+    @moduledoc false
+    @behaviour Opsmaru.Containers.Host
+
+    @impl true
+    defdelegate context(request), to: PlacementHost
+
+    @impl true
+    defdelegate authorize(context, request), to: PlacementHost
+
+    @impl true
+    defdelegate map_bind_source(context, source), to: PlacementHost
+
+    @impl true
+    def place_compose(%{identity: {observer, response}}, project, deadline) do
+      send(observer, {:placed, self(), project})
+
+      case response do
+        :raise ->
+          raise "private placement failure"
+
+        :late ->
+          Process.sleep(max(deadline - System.monotonic_time(:millisecond), 0))
+          {:ok, :native}
+
+        response ->
+          response
+      end
+    end
+
+    @impl true
+    def select_engine(
+          %{identity: {observer, _}, compose_placements: placements},
+          %{route: %{"path" => path}, compose_project: project}
+        ) do
+      send(observer, {:placement_selected, path, project, placements})
+      Map.fetch!(placements, project)
+    end
+
+    def select_engine(_context, _request), do: :nested
   end
 
   defmodule BackendFixture do
@@ -176,12 +223,7 @@ defmodule Opsmaru.Containers.Native.ComposePlacementTest do
   test "matching native placement goes through each route's native validation", %{
     configured: context
   } do
-    for {path, fields, error} <- [
-          {"/containers/create", %{"HostConfig" => %{"Privileged" => true}},
-           "HostConfig.Privileged"},
-          {"/networks/create", %{"dRiVeR" => "overlay"}, "Unsupported network driver"},
-          {"/volumes/create", %{"Driver" => "other"}, "Unsupported volume driver"}
-        ] do
+    for {path, fields, error} <- @unsupported_creates do
       document = body(path, "shop") |> Jason.decode!() |> Map.merge(fields) |> Jason.encode!()
 
       assert {400, %{"message" => message}} = request(context, path, document)
@@ -189,6 +231,116 @@ defmodule Opsmaru.Containers.Native.ComposePlacementTest do
       assert_received {:selected, ^path, "shop"}
     end
 
+    refute_received {:dialed, _}
+    refute_received {:incus, _}
+  end
+
+  test "first placement runs in the caller and enters each retained native create path", %{
+    configured: context
+  } do
+    caller = self()
+    placements = %{"other" => :nested}
+    context = placement_context(context, {:ok, :native}, placements)
+
+    for {path, fields, error} <- @unsupported_creates do
+      document = body(path, "shop-2") |> Jason.decode!() |> Map.merge(fields) |> Jason.encode!()
+
+      assert {400, %{"message" => message}} = plug(context, path, document, FirstPlacementHost)
+      assert message =~ error
+      assert_received {:placed, ^caller, "shop-2"}
+
+      assert_received {:placement_selected, ^path, "shop-2",
+                       %{"other" => :nested, "shop-2" => :native}}
+    end
+
+    assert context.compose_placements == placements
+    refute_received {:placed, _, _}
+    refute_received {:dialed, _}
+    refute_received {:incus, _}
+  end
+
+  test "first nested choices and retained placements use the existing nested create paths", %{
+    base: base,
+    engine: engine
+  } do
+    context = placement_context(base, {:ok, :nested}, %{"existing" => :nested})
+
+    for {path, project} <- Enum.zip(@paths, ["one", "two", "existing"]) do
+      document = body(path, project)
+      task = Task.async(fn -> plug(context, path, document, FirstPlacementHost) end)
+      {head, ^document} = serve(engine, 201, %{"fixture" => "nested"})
+
+      assert head =~ "POST /v1.57#{path} HTTP/1.1"
+      assert {201, %{"fixture" => "nested"}} = Task.await(task)
+
+      if project != "existing" do
+        caller = task.pid
+        assert_received {:placed, ^caller, ^project}
+      end
+    end
+
+    refute_received {:placed, _, _}
+    refute_received {:placement_selected, _, _, _}
+    refute_received {:incus, _}
+  end
+
+  test "placement refusal never falls through to either engine", %{configured: base} do
+    for path <- @paths do
+      context = placement_context(base, {:error, 409, "project identity could not be reserved"})
+
+      assert {409, %{"message" => "project identity could not be reserved"}} =
+               plug(context, path, body(path, "blocked"), FirstPlacementHost)
+
+      assert_received {:placed, _, "blocked"}
+    end
+
+    for response <- [
+          :raise,
+          :late,
+          :nested,
+          {:error, 201, "not an error"},
+          {:error, 400, <<255>>}
+        ] do
+      context = placement_context(base, response)
+      path = "/networks/create"
+
+      assert {503, %{"message" => "Compose project placement unavailable"}} =
+               plug(context, path, body(path, "blocked"), FirstPlacementHost)
+
+      assert_received {:placed, _, "blocked"}
+    end
+
+    refute_received {:placement_selected, _, _, _}
+    refute_received {:dialed, _}
+    refute_received {:incus, _}
+  end
+
+  test "unconfigured hosts, unlabeled creates and invalid labels skip the new callback", %{
+    base: base,
+    engine: engine
+  } do
+    unconfigured = placement_context(base, :raise, nil)
+    configured = placement_context(base, :raise)
+
+    for {context, document} <- [
+          {unconfigured, body("/networks/create", "new")},
+          {configured, ~s({"Name":"standalone","Labels":{"app":"test"}})}
+        ] do
+      task = Task.async(fn -> plug(context, "/networks/create", document, FirstPlacementHost) end)
+      {head, ^document} = serve(engine, 201, %{"fixture" => "nested"})
+
+      assert head =~ "POST /v1.57/networks/create HTTP/1.1"
+      assert {201, %{"fixture" => "nested"}} = Task.await(task)
+      assert_received {:dialed, _}
+    end
+
+    for document <- [~s({"Labels":{"#{@label}":"shop","#{@label}":"other"}}), ~s([{}])] do
+      assert {400, %{"message" => "Invalid Compose create labels"}} =
+               plug(configured, "/containers/create", document, FirstPlacementHost)
+    end
+
+    refute_received {:placed, _, _}
+    refute_received {:placement_selected, _, _, _}
     refute_received {:dialed, _}
     refute_received {:incus, _}
   end
@@ -339,6 +491,10 @@ defmodule Opsmaru.Containers.Native.ComposePlacementTest do
     }
 
     plug(context, path, document, PlacementHost)
+  end
+
+  defp placement_context(context, response, placements \\ %{}) do
+    %{context | identity: {self(), response}, compose_placements: placements}
   end
 
   defp plug(context, path, body, host) do
