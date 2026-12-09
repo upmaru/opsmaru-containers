@@ -1,10 +1,11 @@
 defmodule Opsmaru.Containers.Transport.ExecBridge do
   @moduledoc """
-  An explicit opt-in transport that reaches dockerd through a non-interactive
-  Incus exec of the packaged bridge helper, on the host-supplied Incus
-  connection in the context's target.
+  An explicit opt-in transport that reaches a socket inside an engine through
+  a non-interactive Incus exec of the packaged bridge helper. It uses the
+  host-supplied Incus connection in the context's target.
 
-  The library never selects it: a host chooses it by returning
+  The library never selects it. For Docker API traffic, a host chooses it by
+  returning
   `dialer: {Opsmaru.Containers.Transport.ExecBridge, options}` in its
   `Opsmaru.Containers.Context`. Build the helper from `priv/exec_bridge`
   (see its README) and install it in the engine image.
@@ -16,7 +17,12 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
   the request then gets Docker's 503 "Docker engine is not ready".
 
     * `:helper` (required) - absolute guest path of the installed helper.
-    * `:socket` (required) - absolute guest path of dockerd's Unix socket.
+    * `:socket` - absolute guest path of dockerd's Unix socket.
+    * `:loopback_port` - integer 1–65535 for a TCP connection to the engine's
+      fixed IPv4 loopback address. Requires a helper with `--loopback-tcp`
+      support. Supply exactly one of `:socket` and `:loopback_port`. The host
+      owns publication verification and must supply the port from a trusted
+      source.
     * `:request_context` - an `Opsmaru.Incus.RequestContext` bound to the exec
       session. Its owner must outlive the stream, and its timeout (at most one
       hour) bounds the stream. When omitted, the target's client is used as
@@ -36,7 +42,7 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
 
   ## Helper protocol
 
-  Stdin carries raw bytes to the Unix peer, and closing stdin half-closes
+  Stdin carries raw bytes to the socket peer, and closing stdin half-closes
   the peer. Stdout starts with `OCB1`, followed by frames of a one-byte type
   and a four-byte big-endian length. Type 0 carries 1 to 16,384 data bytes.
   Type 1 has length 0 and ends output only. Anything else is a stream error.
@@ -73,14 +79,23 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
   @frame_bytes 16_384
   @max_keepalive 3_600_000
   @terminate_wait 3_000
-  @keys [:helper, :socket, :request_context, :limits, :keepalive_interval, :observer, :incus]
+  @keys [
+    :helper,
+    :socket,
+    :loopback_port,
+    :request_context,
+    :limits,
+    :keepalive_interval,
+    :observer,
+    :incus
+  ]
   @limit_keys [:max_input_bytes, :max_output_bytes]
 
   @impl Opsmaru.Containers.Transport
   def dial(target, options, deadline) do
     with {:ok, opts} <- validate(target, options) do
       request = %{
-        "command" => [opts.helper, opts.socket],
+        "command" => opts.command,
         "interactive" => false,
         "wait-for-websocket" => true,
         "record-output" => false
@@ -193,7 +208,7 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
     with true <- Map.keys(options) -- @keys == [],
          {:ok, cap} <- stream_cap(target),
          {:ok, helper} <- absolute(options[:helper]),
-         {:ok, socket} <- absolute(options[:socket]),
+         {:ok, command} <- command(helper, options),
          {:ok, client} <- client(target.client, options[:request_context]),
          {:ok, limits} <- limits(Map.get(options, :limits, %{}), cap),
          {:ok, keepalive} <- keepalive(options[:keepalive_interval]),
@@ -201,8 +216,7 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
          {:ok, incus} <- incus(Map.get(options, :incus, __MODULE__.Incus)) do
       {:ok,
        %{
-         helper: helper,
-         socket: socket,
+         command: command,
          client: client,
          limits: limits,
          keepalive: keepalive,
@@ -224,6 +238,18 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
        do: {:ok, cap}
 
   defp stream_cap(_), do: :error
+
+  defp command(helper, %{socket: socket} = options)
+       when not is_map_key(options, :loopback_port) do
+    with {:ok, socket} <- absolute(socket), do: {:ok, [helper, socket]}
+  end
+
+  defp command(helper, %{loopback_port: port} = options)
+       when port in 1..65_535 and not is_map_key(options, :socket) do
+    {:ok, [helper, "--loopback-tcp", Integer.to_string(port)]}
+  end
+
+  defp command(_, _), do: :error
 
   defp absolute(path) when is_binary(path) do
     if Path.type(path) == :absolute and not String.contains?(path, <<0>>),

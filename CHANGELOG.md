@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2 — 2026-12-09
+
+- Add opt-in `:loopback_port` to the Incus exec bridge. With the matching
+  Go helper, hosts can connect to a verified published TCP port at
+  `127.0.0.1` inside the engine. The existing Unix socket invocation and
+  OCB1 framing retain their behavior.
+
 ## 0.5.1 — 2026-12-08
 
 - Fix native Docker container state after an Incus host reboot. Docker list
