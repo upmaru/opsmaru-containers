@@ -2,7 +2,7 @@ defmodule Opsmaru.Containers.Native.Ports do
   @moduledoc false
 
   alias Opsmaru.Containers.{Host, Telemetry}
-  alias Opsmaru.Containers.Native.{Container, NetworkRegistry, PortRequest}
+  alias Opsmaru.Containers.Native.{Container, NetworkRegistry, PortRequest, Target}
   alias Opsmaru.Incus.{Error, Operation}
 
   @key "user.opsmaru.containers.ports"
@@ -12,7 +12,7 @@ defmodule Opsmaru.Containers.Native.Ports do
   def authorize(_native, nil, _deadline), do: :ok
 
   def authorize(native, _request, deadline) do
-    with %NetworkRegistry{} = registry <- native.network_registry,
+    with %NetworkRegistry{} = registry <- Target.proxy_authority(native),
          true <- NetworkRegistry.valid?(registry, native.client),
          {:ok, %{"restricted.devices.proxy" => "allow"}} <-
            NetworkRegistry.workload(registry, deadline) do
@@ -277,6 +277,71 @@ defmodule Opsmaru.Containers.Native.Ports do
     do: Enum.filter(entries, &is_integer(&1["assigned"]))
 
   def active(_, _), do: []
+
+  @doc false
+  def publications(native, deadline) do
+    with :ok <- authorize(native, :inventory, deadline),
+         {:ok, rows} when is_list(rows) <- native.backend.list_instances(native.client, deadline) do
+      published_rows(rows)
+    else
+      {:error, _, _} -> {:error, :native_ports_unavailable}
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :unverified_publications}
+    end
+  end
+
+  defp published_rows(rows) do
+    rows
+    |> Enum.reduce_while({:ok, []}, fn row, {:ok, found} ->
+      case published_instance(row) do
+        :ignore -> {:cont, {:ok, found}}
+        {:ok, entry} -> {:cont, {:ok, [entry | found]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, found} -> {:ok, Enum.sort_by(found, & &1.container_id)}
+      error -> error
+    end
+  end
+
+  defp published_instance(row) do
+    case Container.from_instance(row) do
+      {:ok, %{status: status, ports: :invalid}} when status in ["Running", "Frozen"] ->
+        {:error, :unverified_publications}
+
+      {:ok, %{status: status} = container} ->
+        case active(container, status) do
+          [] -> :ignore
+          entries -> published_instance(row, container, entries)
+        end
+
+      :ignore ->
+        :ignore
+    end
+  end
+
+  defp published_instance(
+         %{
+           "config" => %{"volatile.uuid" => uuid, "volatile.uuid.generation" => generation},
+           "expanded_devices" => expanded
+         },
+         container,
+         entries
+       )
+       when is_binary(uuid) and byte_size(uuid) > 0 and is_binary(generation) and
+              byte_size(generation) > 0 and is_map(expanded) do
+    {:ok,
+     %{
+       container_id: container.id,
+       instance: container.instance,
+       instance_uuid: uuid,
+       instance_generation: generation,
+       ports: list_ports(entries)
+     }}
+  end
+
+  defp published_instance(_, _, _), do: {:error, :unverified_publications}
 
   def inspect_ports(entries) do
     Enum.group_by(entries, &port_key/1, fn entry ->

@@ -3,16 +3,42 @@ defmodule Opsmaru.Containers.Native.PortRequest do
 
   @fields ~w(HostConfig.PortBindings HostConfig.PublishAllPorts)
   @protocols ~w(tcp udp)
+  @standalone_addresses ["", "0.0.0.0", "127.0.0.1"]
 
   def fields, do: @fields
+
+  def fields(:standalone), do: ["HostConfig.PortBindings"]
+  def fields(true), do: fields()
+  def fields(false), do: []
 
   def requested?(host) do
     host["PortBindings"] not in [nil, %{}, []] or host["PublishAllPorts"] not in [nil, false]
   end
 
+  def prepare(host, top, :standalone) do
+    with bindings when is_map(bindings) or bindings in [nil, []] <- host["PortBindings"],
+         {:ok, request} <- prepare(host, top, true),
+         true <- standalone?(request) do
+      {:ok, request}
+    else
+      _ -> {:error, 400, "native engine cannot honour: standalone IPv4 TCP port publications"}
+    end
+  end
+
   def prepare(host, top, enabled?) do
     if enabled? and requested?(host), do: parse(host, top), else: {:ok, nil}
   end
+
+  defp standalone?(nil), do: true
+
+  defp standalone?(%{bindings: bindings, publish_all: false}) do
+    Enum.all?(bindings, fn {key, entries} ->
+      match?({:ok, {_, "tcp"}}, container_port(key)) and
+        Enum.all?(entries, &(&1["HostIp"] in @standalone_addresses))
+    end)
+  end
+
+  defp standalone?(_), do: false
 
   defp parse(host, top) do
     with true <- host["PublishAllPorts"] in [nil, true, false],

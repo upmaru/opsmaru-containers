@@ -7,7 +7,8 @@ defmodule Opsmaru.Containers.Native do
   schedule, serialized per target as it serializes engine lifecycle work.
   """
 
-  alias Opsmaru.Containers.Native.{Container, Images, Translate, VolumeMounts, Wait}
+  alias Opsmaru.Containers.Native.{Container, Images, Ports, Translate, VolumeMounts, Wait}
+  alias Opsmaru.Containers.Native.Target, as: NativeTarget
   alias Opsmaru.Containers.Nested.Target
 
   @doc """
@@ -64,6 +65,53 @@ defmodule Opsmaru.Containers.Native do
   """
   @spec eligibility(map()) :: :ok | {:error, [String.t()]}
   def eligibility(body), do: Translate.eligibility(body)
+
+  @doc """
+  Whether a standalone create can run natively on this target. Extends
+  body-only eligibility to explicit loopback and wildcard IPv4 TCP
+  publications on targets that declare an Incus proxy capability.
+  """
+  @spec eligibility(map(), NativeTarget.t() | nil) :: :ok | {:error, [String.t()]}
+  def eligibility(body, target) do
+    if NativeTarget.published_ports?(target),
+      do: Translate.eligibility(body, :standalone),
+      else: eligibility(body)
+  end
+
+  @typedoc "One active native instance with verified effective guest bindings."
+  @type publication :: %{
+          container_id: String.t(),
+          instance: String.t(),
+          instance_uuid: String.t(),
+          instance_generation: String.t(),
+          ports: [map()]
+        }
+
+  @doc """
+  Reads currently active Incus-backed publications on this target. Each
+  port has Docker's list keys `IP`, `PrivatePort`, `PublicPort` and `Type`.
+  The target's live project policy, ownership, instance UUID fields and
+  exact device metadata must be confirmed. Hosts may call this after a
+  lifecycle notification or during periodic listener reconciliation.
+
+  The optional `:timeout` is in milliseconds and defaults to 5,000.
+  """
+  @spec published_ports(Target.t(), keyword()) :: {:ok, [publication()]} | {:error, term()}
+  def published_ports(target, options \\ [])
+
+  def published_ports(%Target{native: %NativeTarget{} = native} = target, options)
+      when is_list(options) do
+    timeout = Keyword.get(options, :timeout, 5_000)
+
+    with true <- Target.valid?(target) and is_integer(timeout) and timeout in 1..3_600_000,
+         true <- NativeTarget.published_ports?(native) do
+      Ports.publications(native, System.monotonic_time(:millisecond) + timeout)
+    else
+      false -> {:error, :invalid_native_target}
+    end
+  end
+
+  def published_ports(_, _), do: {:error, :invalid_native_target}
 
   @typedoc "A workload resource named in a Docker container create."
   @type create_reference :: %{
