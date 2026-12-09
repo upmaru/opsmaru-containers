@@ -64,7 +64,7 @@ defmodule Opsmaru.Containers.Transport.ExecBridgeTest do
         options(limits: :unbounded),
         options(request_context: %{timeout: 1_000}),
         options(incus: nil),
-        options(loopback_port: 55432),
+        options(loopback_port: 55_432),
         %{helper: @helper, incus: Fake},
         [helper: @helper, helper: @helper, socket: @socket, incus: Fake],
         [{"helper", @helper}],
