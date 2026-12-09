@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -24,12 +25,8 @@ func TestMain(m *testing.M) {
 }
 
 func countArgs() int {
-	switch os.Getenv("EXEC_SOCKET_BRIDGE_ARGS") {
-	case "0":
-		return 0
-	default:
-		return 1
-	}
+	count, _ := strconv.Atoi(os.Getenv("EXEC_SOCKET_BRIDGE_ARGS"))
+	return count
 }
 
 // listen starts a Unix peer in a private directory and returns its path and
@@ -109,30 +106,67 @@ type run struct {
 	input  *io.PipeWriter
 	frames <-chan frame
 	done   chan error
-	peer   *net.UnixConn
+	peer   halfCloseConn
 }
 
 func start(t *testing.T) run {
 	t.Helper()
 	path, accepted := listen(t)
+	return startBridge(t, "unix", path, func() halfCloseConn {
+		select {
+		case peer := <-accepted:
+			return peer
+		case <-time.After(5 * time.Second):
+			t.Fatal("bridge never dialed the peer")
+			return nil
+		}
+	})
+}
+
+func startLoopbackTCP(t *testing.T) run {
+	t.Helper()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	network, address, ok := destination([]string{"--loopback-tcp", port})
+	if !ok {
+		t.Fatal("valid loopback port was refused")
+	}
+	return startBridge(t, network, address, func() halfCloseConn {
+		listener.SetDeadline(time.Now().Add(5 * time.Second))
+		peer, err := listener.AcceptTCP()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return peer
+	})
+}
+
+func startBridge(t *testing.T, network, address string, accept func() halfCloseConn) run {
+	t.Helper()
 	inputReader, input := io.Pipe()
 	output, outputWriter := io.Pipe()
 	done := make(chan error, 1)
 
 	go func() {
-		err := bridge(path, inputReader, outputWriter)
+		err := bridge(network, address, inputReader, outputWriter)
 		outputWriter.Close()
 		done <- err
 	}()
 
 	frames := readFrames(t, output)
-	var peer *net.UnixConn
-	select {
-	case peer = <-accepted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("bridge never dialed the peer")
-	}
+	t.Cleanup(func() {
+		input.Close()
+		output.Close()
+	})
+	peer := accept()
 	t.Cleanup(func() { peer.Close() })
+	if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	return run{input: input, frames: frames, done: done, peer: peer}
 }
 
@@ -184,7 +218,12 @@ func TestHeaderAndFrameBounds(t *testing.T) {
 }
 
 func TestOutputEOFBeforeInputEOF(t *testing.T) {
-	r := start(t)
+	t.Run("unix", func(t *testing.T) { checkOutputEOFBeforeInputEOF(t, start(t)) })
+	t.Run("ipv4 loopback", func(t *testing.T) { checkOutputEOFBeforeInputEOF(t, startLoopbackTCP(t)) })
+}
+
+func checkOutputEOFBeforeInputEOF(t *testing.T, r run) {
+	t.Helper()
 
 	r.peer.Write([]byte("out"))
 	r.peer.CloseWrite()
@@ -210,7 +249,12 @@ func TestOutputEOFBeforeInputEOF(t *testing.T) {
 }
 
 func TestInputEOFBeforeOutputEOF(t *testing.T) {
-	r := start(t)
+	t.Run("unix", func(t *testing.T) { checkInputEOFBeforeOutputEOF(t, start(t)) })
+	t.Run("ipv4 loopback", func(t *testing.T) { checkInputEOFBeforeOutputEOF(t, startLoopbackTCP(t)) })
+}
+
+func checkInputEOFBeforeOutputEOF(t *testing.T, r run) {
+	t.Helper()
 
 	go func() {
 		r.input.Write([]byte("request"))
@@ -238,10 +282,7 @@ func TestInputEOFBeforeOutputEOF(t *testing.T) {
 func runMain(t *testing.T, stdin io.Reader, args ...string) (int, []byte) {
 	t.Helper()
 	command := exec.Command(os.Args[0], append([]string{"-test.run=^$"}, args...)...)
-	command.Env = append(os.Environ(), "EXEC_SOCKET_BRIDGE_MAIN=1")
-	if len(args) == 0 {
-		command.Env = append(command.Env, "EXEC_SOCKET_BRIDGE_ARGS=0")
-	}
+	command.Env = append(os.Environ(), "EXEC_SOCKET_BRIDGE_MAIN=1", "EXEC_SOCKET_BRIDGE_ARGS="+strconv.Itoa(len(args)))
 	command.Stdin = stdin
 	var stdout bytes.Buffer
 	command.Stdout = &stdout
@@ -257,6 +298,42 @@ func runMain(t *testing.T, stdin io.Reader, args ...string) (int, []byte) {
 		t.Fatal(err)
 	}
 	return -1, nil
+}
+
+func TestLoopbackTCPDestination(t *testing.T) {
+	for _, port := range []string{"1", "55432", "65535"} {
+		network, address, ok := destination([]string{"--loopback-tcp", port})
+		if !ok || network != "tcp4" || address != "127.0.0.1:"+port {
+			t.Errorf("port %s: got %q %q %v", port, network, address, ok)
+		}
+	}
+
+	invalid := [][]string{
+		{"--loopback-tcp"},
+		{"--loopback-tcp", ""},
+		{"--loopback-tcp", "0"},
+		{"--loopback-tcp", "-1"},
+		{"--loopback-tcp", "+1"},
+		{"--loopback-tcp", "01"},
+		{"--loopback-tcp", " 1"},
+		{"--loopback-tcp", "1 "},
+		{"--loopback-tcp", "65536"},
+		{"--loopback-tcp", "１２"},
+		{"--loopback-tcp", "127.0.0.1:80"},
+		{"--loopback-tcp", "example.com"},
+		{"--loopback-tcp", "10.0.0.1", "80"},
+		{"--loopback-tcp", "/run/docker.sock"},
+		{"--tcp", "80"},
+	}
+	for _, args := range invalid {
+		if _, _, ok := destination(args); ok {
+			t.Errorf("accepted %q", args)
+		}
+	}
+
+	if code, stdout := runMain(t, nil, "--loopback-tcp", "localhost:80"); code != 2 || len(stdout) != 0 {
+		t.Fatalf("invalid TCP invocation: exit %d, stdout %q", code, stdout)
+	}
 }
 
 func TestExitCodes(t *testing.T) {

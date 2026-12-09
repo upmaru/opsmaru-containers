@@ -64,12 +64,18 @@ defmodule Opsmaru.Containers.Transport.ExecBridgeTest do
         options(limits: :unbounded),
         options(request_context: %{timeout: 1_000}),
         options(incus: nil),
+        options(loopback_port: 55_432),
+        %{helper: @helper, incus: Fake},
         [helper: @helper, helper: @helper, socket: @socket, incus: Fake],
         [{"helper", @helper}],
         :invalid
       ]
 
-      for options <- invalid do
+      invalid_ports =
+        for port <- [nil, 0, -1, 65_536, 1.5, "55432", "127.0.0.1:55432"],
+            do: %{helper: @helper, loopback_port: port, incus: Fake}
+
+      for options <- invalid ++ invalid_ports do
         assert ExecBridge.dial(target(), options, deadline()) == {:error, :invalid_options},
                "accepted #{inspect(options)}"
       end
@@ -99,6 +105,32 @@ defmodule Opsmaru.Containers.Transport.ExecBridgeTest do
                "wait-for-websocket" => true,
                "record-output" => false
              }
+    end
+
+    test "loopback TCP uses only the fixed helper flag and numeric port" do
+      session = Fake.start(self())
+      Fake.push(session, "1", {:binary, "OCB1"})
+      Fake.use_session(session)
+      target = target()
+
+      assert {:ok, %Stream{adapter: ExecBridge, handle: handle}} =
+               ExecBridge.dial(
+                 target,
+                 %{helper: @helper, loopback_port: 65_535, incus: Fake},
+                 deadline()
+               )
+
+      assert_received {:incus, {:exec, client, "engine", request}}
+      assert client == target.client
+
+      assert request == %{
+               "command" => [@helper, "--loopback-tcp", "65535"],
+               "interactive" => false,
+               "wait-for-websocket" => true,
+               "record-output" => false
+             }
+
+      ExecBridge.close(handle)
     end
 
     test "a supplied request context is bound to the exec client" do
