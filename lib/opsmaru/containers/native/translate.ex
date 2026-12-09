@@ -47,11 +47,13 @@ defmodule Opsmaru.Containers.Native.Translate do
   The fields of a decoded create body that native cannot honour, without
   the image or host: `:ok` or `{:error, fields}`.
   """
-  def eligibility(body) when is_map(body) do
+  def eligibility(body, publication_mode \\ false)
+
+  def eligibility(body, publication_mode) when is_map(body) do
     case normalise(body) do
       {:ok, normalised} ->
-        case refusals(normalised) do
-          [] -> :ok
+        case refusals(normalised, false, PortRequest.fields(publication_mode), false, []) do
+          [] -> eligible_ports(normalised, publication_mode)
           fields -> {:error, fields}
         end
 
@@ -60,7 +62,14 @@ defmodule Opsmaru.Containers.Native.Translate do
     end
   end
 
-  def eligibility(_), do: {:error, ["(body)"]}
+  def eligibility(_, _), do: {:error, ["(body)"]}
+
+  defp eligible_ports(%{host: host, top: top}, mode) do
+    case PortRequest.prepare(host, top, mode) do
+      {:ok, _} -> :ok
+      {:error, _, _} -> {:error, ["HostConfig.PortBindings"]}
+    end
+  end
 
   @doc """
   Checks a create body before anything is fetched or created: refusals,
@@ -79,9 +88,14 @@ defmodule Opsmaru.Containers.Native.Translate do
       ) do
     allow_restart? = Keyword.get(options, :restart, false)
 
+    publication_mode =
+      if not allow_managed? and Keyword.get(options, :standalone_ports, false),
+        do: :standalone,
+        else: allow_managed?
+
     with {:ok, normalised} <- normalise_or_400(body),
          managed? = allow_managed? and EndpointRequest.managed?(normalised.host["NetworkMode"]),
-         allowed_fields = if(allow_managed?, do: PortRequest.fields(), else: []),
+         allowed_fields = PortRequest.fields(publication_mode),
          allowed_fields = allowed_host_files(allowed_fields, managed?, options),
          {:ok, translated, mount_plan} <-
            mount_plan(normalised, Keyword.get(options, :mounts, false)),
@@ -93,7 +107,7 @@ defmodule Opsmaru.Containers.Native.Translate do
            ),
          {:ok, restart} <- RestartPolicy.prepare(normalised.host, allow_restart?),
          {:ok, health} <- HealthRequest.prepare(normalised.top, health_version),
-         {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, allow_managed?),
+         {:ok, ports} <- PortRequest.prepare(normalised.host, normalised.top, publication_mode),
          :ok <- image_given(normalised.top["Image"]),
          {:ok, devices, mounts} <- binds(translated.host, map_source) do
       mapped = mapped_host(translated.host, Enum.map(mounts, & &1["Source"]))
@@ -297,10 +311,10 @@ defmodule Opsmaru.Containers.Native.Translate do
 
   defp refusals(
          %{top: top, host: host, net: net, unknown: unknown},
-         managed? \\ false,
-         port_fields \\ [],
-         health? \\ false,
-         attach_fields \\ []
+         managed?,
+         port_fields,
+         health?,
+         attach_fields
        ) do
     fields =
       by_class(top, "", attach_fields) ++
