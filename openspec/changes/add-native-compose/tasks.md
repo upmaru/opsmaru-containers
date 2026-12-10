@@ -33,6 +33,8 @@ Record results in [the spike evidence](../../../docs/native-compose-spike.md). U
 - [x] 3.3 Add the `native` field to the network and volume routes and `/events` in `priv/docker/routes.json`, and extend the reference check.
 - [ ] 3.4 Update `priv/docker/native-create.json` for decision 14, with the new recorded differences.
 
+- [x] 3.5 Let hosts optionally resolve placement for a valid Compose-labelled create of an unlisted project in a trusted placement map. Use the request process and existing deadline, and verify all three create paths and failure without fallback with offline fixtures.
+
 ## 4. Shim version 2
 
 - [ ] 4.1 Spec and run record version 2, read alongside version 1.

@@ -86,6 +86,7 @@ defmodule Opsmaru.Containers.Native.Target do
     :client,
     :init,
     :network_registry,
+    :proxy_registry,
     :storage_pool,
     :host_gateway,
     events?: false,
@@ -102,6 +103,7 @@ defmodule Opsmaru.Containers.Native.Target do
           init: %{architecture() => shim()},
           log: log(),
           network_registry: NetworkRegistry.t() | nil,
+          proxy_registry: NetworkRegistry.t() | nil,
           storage_pool: String.t() | nil,
           host_gateway: String.t() | nil,
           events?: boolean(),
@@ -123,6 +125,10 @@ defmodule Opsmaru.Containers.Native.Target do
     * `:network_registry` - optional trusted Incus client for the same
       backend's `default` project. Supply it only for a restricted workload
       project whose native network access the host has explicitly enabled.
+    * `:proxy_registry` - optional trusted default-project Incus client for
+      standalone IPv4 TCP publications, without enabling managed networks.
+      The host qualifies the workload project. Runtime admission still
+      verifies its live network restrictions and proxy permission.
     * `:storage_pool` - the optional Incus storage pool for native volumes.
       It must be a nonempty pool name if provided.
     * `:host_gateway` - the IPv4 address of the host's default bridge for the
@@ -138,6 +144,20 @@ defmodule Opsmaru.Containers.Native.Target do
 
   @doc false
   def digests, do: @digests
+
+  @doc "Whether this target declares a native publication capability."
+  def published_ports?(target), do: match?(%NetworkRegistry{}, proxy_authority(target))
+
+  @doc false
+  def proxy_authority(%__MODULE__{
+        proxy_registry: %NetworkRegistry{} = registry,
+        client: workload
+      }) do
+    if valid_proxy_registry?(registry, workload), do: registry
+  end
+
+  def proxy_authority(%__MODULE__{proxy_registry: nil, network_registry: registry}), do: registry
+  def proxy_authority(_), do: nil
 
   @doc false
   def mounts_supported?(%__MODULE__{storage_pool: pool, init: init}) when is_binary(pool),
@@ -204,6 +224,8 @@ defmodule Opsmaru.Containers.Native.Target do
          :ok <- validate_host_gateway(host_gateway),
          :ok <- validate_ports(ports),
          {:ok, registry} <- NetworkRegistry.new(Keyword.get(options, :network_registry), client),
+         {:ok, proxy_registry} <-
+           new_proxy_registry(Keyword.get(options, :proxy_registry), client),
          {:ok, verified} <- verify_all(init, digests) do
       {:ok,
        %__MODULE__{
@@ -212,6 +234,7 @@ defmodule Opsmaru.Containers.Native.Target do
          log: log,
          events?: events?,
          network_registry: registry,
+         proxy_registry: proxy_registry,
          storage_pool: storage_pool,
          host_gateway: host_gateway,
          ports: ports
@@ -220,6 +243,33 @@ defmodule Opsmaru.Containers.Native.Target do
   end
 
   def build(_, _, _, _), do: {:error, :invalid_native_target}
+
+  defp new_proxy_registry(client, workload) do
+    with {:ok, registry} <- NetworkRegistry.new(client, workload),
+         true <- valid_proxy_registry?(registry, workload) do
+      {:ok, registry}
+    else
+      _ -> {:error, :invalid_native_proxy_registry}
+    end
+  end
+
+  defp valid_proxy_registry?(nil, _), do: true
+
+  defp valid_proxy_registry?(
+         %NetworkRegistry{
+           client: %Incus{
+             connection: %Connection{member: member},
+             context: %Context{identity: identity}
+           }
+         } = registry,
+         %Incus{
+           connection: %Connection{member: member},
+           context: %Context{identity: identity}
+         } = workload
+       ),
+       do: NetworkRegistry.valid?(registry, workload)
+
+  defp valid_proxy_registry?(_, _), do: false
 
   defp validate_events(value) when is_boolean(value), do: :ok
   defp validate_events(_), do: {:error, :invalid_native_events}
@@ -323,6 +373,7 @@ defmodule Opsmaru.Containers.Native.Target do
           init: init,
           log: log,
           network_registry: registry,
+          proxy_registry: proxy_registry,
           storage_pool: storage_pool,
           host_gateway: host_gateway,
           ports: ports,
@@ -337,10 +388,15 @@ defmodule Opsmaru.Containers.Native.Target do
       when is_map(init) and map_size(init) > 0 and is_atom(backend) and not is_nil(backend) do
     is_binary(project) and project != "" and project != nested_project and
       valid_options?(log, storage_pool, ports, events?, host_gateway) and
-      Enum.all?(init, &verified?/1) and NetworkRegistry.valid?(registry, workload)
+      Enum.all?(init, &verified?/1) and valid_registries?(registry, proxy_registry, workload)
   end
 
   def valid?(_, _), do: false
+
+  defp valid_registries?(registry, proxy_registry, workload),
+    do:
+      NetworkRegistry.valid?(registry, workload) and
+        valid_proxy_registry?(proxy_registry, workload)
 
   defp valid_options?(log, storage_pool, ports, events?, host_gateway) do
     log?(log) and validate_storage_pool(storage_pool) == :ok and validate_ports(ports) == :ok and

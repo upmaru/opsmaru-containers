@@ -4,6 +4,7 @@ defmodule Opsmaru.Containers.Native.PortsTest do
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.Plug
   alias Opsmaru.Containers.Host, as: HostPolicy
+  alias Opsmaru.Containers.Native
 
   alias Opsmaru.Containers.Native.{
     Container,
@@ -371,6 +372,148 @@ defmodule Opsmaru.Containers.Native.PortsTest do
     refute_received {:incus, {:create_instance, _}}
   end
 
+  test "standalone placement requires a same-owner proxy registry and keeps other requests unchanged",
+       %{native: native} do
+    shim = native.init["aarch64"]
+    paths = %{"aarch64" => shim.path}
+    digests = %{"aarch64" => shim.sha256}
+    registry = Incus.project(native.client, "default")
+
+    assert {:ok, target} = Target.build(native.client, paths, digests, proxy_registry: registry)
+    assert target.network_registry == nil
+    assert Target.published_ports?(target)
+
+    wrong_actor = put_in(registry.context.identity, :different)
+
+    assert {:error, :invalid_native_proxy_registry} =
+             Target.build(native.client, paths, digests, proxy_registry: wrong_actor)
+
+    wrong_member = Incus.member(registry, "unrelated")
+
+    assert {:error, :invalid_native_proxy_registry} =
+             Target.build(native.client, paths, digests, proxy_registry: wrong_member)
+
+    requested = body("tcp", "127.0.0.1", "55432") |> Jason.decode!()
+    assert :ok = Native.eligibility(requested, target)
+    assert {:error, ["HostConfig.PortBindings"]} = Native.eligibility(requested)
+    assert {:error, ["HostConfig.PortBindings"]} = Native.eligibility(requested, nil)
+
+    for {protocol, address, port} <- [
+          {"udp", "127.0.0.1", "55432"},
+          {"tcp", "::1", "55432"},
+          {"tcp", "192.0.2.1", "55432"},
+          {"tcp", "", "invalid"}
+        ] do
+      invalid = body(protocol, address, port) |> Jason.decode!()
+      assert {:error, ["HostConfig.PortBindings"]} = Native.eligibility(invalid, target)
+    end
+
+    publish_all = put_in(requested["HostConfig"]["PublishAllPorts"], true)
+    assert {:error, ["HostConfig.PublishAllPorts"]} = Native.eligibility(publish_all, target)
+
+    privileged = put_in(requested["HostConfig"]["Privileged"], true)
+    assert {:error, ["HostConfig.Privileged"]} = Native.eligibility(privileged, target)
+  end
+
+  test "standalone native lifecycle exposes only current owned and verified proxy bindings",
+       %{context: initial, engine: engine, native: native, agent: agent} do
+    proxy = %{native | proxy_registry: native.network_registry, network_registry: nil}
+    context = put_native(initial, proxy)
+
+    assert {:error, 400, "native engine cannot honour: standalone IPv4 TCP port publications"} =
+             Lifecycle.create(context, Host, %{}, body("udp", "", "55432"), "1.57", deadline())
+
+    requested =
+      body("tcp", "127.0.0.1", "55432")
+      |> Jason.decode!()
+      |> put_in(["HostConfig", "PortBindings", "81/tcp"], [%{"HostPort" => ""}])
+      |> Jason.encode!()
+
+    id = fixture_create(context, engine, requested)
+    instance = Container.instance_name(id)
+
+    assert_received {:incus, {:create_instance, %{"devices" => devices}}}
+    assert devices["port-tcp-80-0"]["listen"] == "tcp:127.0.0.1:55432"
+    refute Map.has_key?(devices, "eth1")
+
+    change_row = fn fun ->
+      ScriptedIncus.update(proxy, &ScriptedIncus.put_instance(&1, instance, fun))
+    end
+
+    change_row.(fn row ->
+      row
+      |> put_in(["config", "volatile.uuid"], "incus-uuid")
+      |> put_in(["config", "volatile.uuid.generation"], "incus-generation")
+    end)
+
+    target = pinned_context(context).target
+    assert {:ok, []} = Native.published_ports(target)
+    assert {204, ""} = request(context, "POST", "/containers/#{id}/start")
+    assert_received {:ports_changed, ^id, ports}
+
+    # The scripted device patch updates local devices. Observe Incus's
+    # recomputed expanded view explicitly for the publication reads.
+    change_row.(&Map.put(&1, "expanded_devices", &1["devices"]))
+
+    ScriptedIncus.update(proxy, fn state ->
+      foreign = %{
+        "name" => "unowned-oci",
+        "status" => "Running",
+        "config" => %{"user.opsmaru.containers.ports" => "foreign"}
+      }
+
+      %{state | instances: [foreign | state.instances]}
+    end)
+
+    assert ports == [
+             %{"IP" => "127.0.0.1", "PrivatePort" => 80, "PublicPort" => 55_432, "Type" => "tcp"},
+             %{"IP" => "0.0.0.0", "PrivatePort" => 81, "PublicPort" => 52_001, "Type" => "tcp"}
+           ]
+
+    assert {:ok,
+            [
+              %{
+                container_id: ^id,
+                instance: ^instance,
+                instance_uuid: "incus-uuid",
+                instance_generation: "incus-generation",
+                ports: ^ports
+              }
+            ]} = Native.published_ports(target)
+
+    ScriptedIncus.update(proxy, &ScriptedIncus.put_status(&1, instance, "Frozen"))
+    assert {:ok, [%{container_id: ^id, ports: ^ports}]} = Native.published_ports(target)
+    ScriptedIncus.update(proxy, &ScriptedIncus.put_status(&1, instance, "Running"))
+
+    change_row.(fn row ->
+      put_in(row["expanded_devices"]["port-tcp-80-0"]["listen"], "tcp:127.0.0.1:5432")
+    end)
+
+    assert {:error, :unverified_publications} = Native.published_ports(target)
+
+    change_row.(fn row ->
+      row
+      |> Map.put("expanded_devices", row["devices"])
+      |> update_in(["config"], &Map.delete(&1, "volatile.uuid.generation"))
+    end)
+
+    assert {:error, :unverified_publications} = Native.published_ports(target)
+
+    change_row.(&put_in(&1["config"]["volatile.uuid.generation"], "incus-generation"))
+    Agent.update(agent, &Map.put(&1, "restricted.devices.proxy", "block"))
+    assert {:error, :native_ports_unavailable} = Native.published_ports(target)
+
+    assert {:error, 503, "native engine: Incus workload host proxies are not enabled"} =
+             Lifecycle.create(context, Host, %{}, requested, "1.57", deadline())
+
+    Agent.update(agent, &Map.put(&1, "restricted.devices.proxy", "allow"))
+
+    ScriptedIncus.update(proxy, &ScriptedIncus.put_status(&1, instance, "Stopped"))
+    assert {:ok, []} = Native.published_ports(target)
+    assert {204, ""} = request(context, "DELETE", "/containers/#{id}")
+    assert {:ok, []} = Native.published_ports(target)
+  end
+
   defp fixture_create(context, engine, body, exposed \\ %{}) do
     image = %{"Id" => @image, "Architecture" => "arm64", "Config" => %{"ExposedPorts" => exposed}}
     task = Task.async(fn -> Lifecycle.create(context, Host, %{}, body, "1.57", deadline()) end)
@@ -379,10 +522,14 @@ defmodule Opsmaru.Containers.Native.PortsTest do
     id
   end
 
-  defp request(context, method, path) do
+  defp pinned_context(context) do
     native = context.target.native
     native = put_in(native.init["aarch64"].sha256, Target.digests()["aarch64"])
-    context = put_native(context, native)
+    put_native(context, native)
+  end
+
+  defp request(context, method, path) do
+    context = pinned_context(context)
 
     conn =
       method

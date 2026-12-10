@@ -23,15 +23,17 @@ defmodule Opsmaru.Containers.Docker.EngineSelection do
         deadline
       )
       when path in @create_paths do
-    case compose_placement(context, body) do
+    case compose_placement(host, context, body, deadline) do
       :unplaced ->
         select_unplaced(host, request, admission, body, deadline)
 
-      {:ok, {project, :native}} ->
-        select_retained_native(host, request, admission, body, deadline, project)
+      {:ok, {project, engine}} ->
+        admission = put_in(admission.context.compose_placements[project], engine)
 
-      {:ok, {_project, :nested}} ->
-        select_create(host, %{route: route}, admission, body, deadline, :nested)
+        case engine do
+          :native -> select_retained_native(host, request, admission, body, deadline, project)
+          :nested -> select_create(host, %{route: route}, admission, body, deadline, :nested)
+        end
 
       {:error, _, _} = error ->
         error
@@ -76,17 +78,48 @@ defmodule Opsmaru.Containers.Docker.EngineSelection do
     end
   end
 
-  defp compose_placement(%Context{compose_placements: %{} = placements}, body) do
+  defp compose_placement(
+         host,
+         %Context{compose_placements: %{} = placements} = context,
+         body,
+         deadline
+       ) do
     with {:ok, object} <- BindPolicy.decode_object(body),
          {:ok, project} <- BindPolicy.compose_project(object) do
-      {:ok, {project, Map.get(placements, project, :nested)}}
+      case Map.fetch(placements, project) do
+        {:ok, engine} -> {:ok, {project, engine}}
+        :error -> place_compose(host, context, project, deadline)
+      end
     else
       :unplaced -> :unplaced
       _ -> invalid_placement()
     end
   end
 
-  defp compose_placement(_, _), do: :unplaced
+  defp compose_placement(_, _, _, _), do: :unplaced
+
+  defp place_compose(host, context, project, deadline) do
+    if Code.ensure_loaded?(host) and function_exported?(host, :place_compose, 3) do
+      host
+      |> Host.place_compose(context, project, deadline)
+      |> placement_result(project)
+    else
+      {:ok, {project, :nested}}
+    end
+  end
+
+  defp placement_result({:ok, {:ok, engine}}, project) when engine in [:native, :nested],
+    do: {:ok, {project, engine}}
+
+  defp placement_result({:ok, {:error, status, message} = error}, _)
+       when is_integer(status) and status in 400..599 and is_binary(message) and
+              byte_size(message) in 1..1024 do
+    if String.valid?(message), do: error, else: placement_unavailable()
+  end
+
+  defp placement_result(_, _), do: placement_unavailable()
+
+  defp placement_unavailable, do: {:error, 503, "Compose project placement unavailable"}
 
   defp native_available?("/networks/create", context), do: Networks.configured?(context)
   defp native_available?("/volumes/create", context), do: Volumes.configured?(context)

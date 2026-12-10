@@ -71,7 +71,8 @@ defmodule Opsmaru.Containers.Native.Lifecycle do
              mounts: Target.mounts_supported?(native),
              attach: Target.attach_configured?(native),
              generated_files: Target.generated_files?(native),
-             restart: Target.restart_policies?(native)
+             restart: Target.restart_policies?(native),
+             standalone_ports: Target.published_ports?(native)
            ),
          :ok <- Ports.authorize(native, prepared.ports, deadline),
          {:ok, endpoints} <- Endpoints.prepare(prepared, context, body, api_version, deadline),

@@ -618,6 +618,19 @@ Provide these prerequisites before enrolling a project.
   workload. A stopped instance's recorded ephemeral claims are reclaimed
   on removal.
 
+  A host can supply the same default-project Incus client as
+  `:proxy_registry` to enable standalone IPv4 TCP publications for that
+  workload project. This option leaves managed-network activation under
+  `:network_registry`. Use `Native.eligibility(body, native_target)` when
+  choosing standalone placement. It checks explicit loopback and
+  wildcard TCP mappings, including dynamic assignments. Whole-image
+  `-P` and standalone UDP keep the existing placement policy.
+  `Native.published_ports(nested_target, timeout: ms)` verifies live
+  policy and returns owned running or frozen instances' observed Incus
+  UUID and generation with their effective Docker-style bindings. The host
+  can use the callback to trigger a fresh inventory read. An unavailable or
+  unverified inventory returns an error.
+
 This path covers qualified IPv4 bridge networks and local volumes. Keep
 workloads that need alternate drivers, privileged containers or unsupported
 routing on the nested lane before enrollment. Native local-volume subpaths,
