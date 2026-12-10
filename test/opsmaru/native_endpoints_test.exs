@@ -3,6 +3,7 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
 
   alias Elixir.Plug.{Conn, Test}
   alias Opsmaru.Containers.Docker.Plug
+  alias Opsmaru.Containers.Native
 
   alias Opsmaru.Containers.Native.{
     Container,
@@ -47,6 +48,29 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
       do: {:ok, read(client, &Map.get(&1.leases, name, []))}
 
     defp read(client, fun), do: Agent.get(client.context.private_state, fun)
+  end
+
+  defmodule ComposeHost do
+    @behaviour Opsmaru.Containers.Host
+
+    @impl true
+    defdelegate context(request), to: EngineFixture.AllowHost
+
+    @impl true
+    defdelegate authorize(context, request), to: EngineFixture.AllowHost
+
+    @impl true
+    def place_compose(_, "postgres", _), do: {:ok, :native}
+
+    @impl true
+    def select_engine(context, %{compose_project: project}),
+      do: Map.fetch!(context.compose_placements, project)
+
+    @impl true
+    def ports_changed(%{dialer: {_, %{observer: observer}}}, id, ports) do
+      send(observer, {:ports_changed, id, ports})
+      :ok
+    end
   end
 
   setup %{tmp_dir: tmp_dir} do
@@ -192,6 +216,121 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
              Task.await(listing)
 
     assert networks == report["Networks"]
+  end
+
+  test "a stock Compose create exposes its confirmed native IPv4 proxy through the host inventory",
+       %{context: context, engine: engine, native: native, agent: agent, tmp_dir: tmp_dir} do
+    network = "postgres_default"
+    bridge = bridge(@primary_id)
+
+    Agent.update(agent, fn state ->
+      state
+      |> put_in([:project, "restricted.devices.proxy"], "allow")
+      |> put_in([:bridges, bridge, "config", @prefix <> "name"], network)
+    end)
+
+    qualify_fixture_shim(tmp_dir, native.init["aarch64"].sha256)
+    target = %{context.target | native: native}
+
+    context = %{
+      context
+      | target: target,
+        capabilities: %{context.capabilities | target: target},
+        compose_placements: %{}
+    }
+
+    assert native.proxy_registry == nil
+
+    labels = %{"com.docker.compose.project" => "postgres", "com.docker.compose.service" => "db"}
+
+    document =
+      Jason.encode!(%{
+        "Image" => "fixture",
+        "Cmd" => ["/fixture"],
+        "Labels" => labels,
+        "ExposedPorts" => %{"5432/tcp" => %{}},
+        "HostConfig" => %{
+          "NetworkMode" => network,
+          "PortBindings" => %{
+            "5432/tcp" => [%{"HostIp" => "127.0.0.1", "HostPort" => "55432"}]
+          }
+        },
+        "NetworkingConfig" => %{
+          "EndpointsConfig" => %{network => %{"Aliases" => ["postgres-db-1", "db"]}}
+        }
+      })
+
+    create =
+      Task.async(fn ->
+        request(
+          context,
+          "POST",
+          "/v1.57/containers/create?name=postgres-db-1",
+          document,
+          ComposeHost
+        )
+      end)
+
+    serve(engine, "GET /v1.57/networks/postgres_default", "{}", 404)
+    serve(engine, "GET /v1.57/containers/postgres-db-1/json HTTP/1.1", "{}", 404)
+    serve_image(engine)
+    assert {201, %{"Id" => id}} = Task.await(create)
+    instance = Container.instance_name(id)
+
+    assert_received {:incus, {:create_instance, %{"name" => ^instance, "devices" => devices}}}
+    assert devices["eth0"]["network"] == bridge
+
+    assert %{
+             "type" => "proxy",
+             "bind" => "host",
+             "listen" => "tcp:127.0.0.1:55432",
+             "connect" => "tcp:127.0.0.1:5432"
+           } = devices["port-tcp-5432-0"]
+
+    assert {:ok, []} = Native.published_ports(target)
+
+    ScriptedIncus.update(native, fn state ->
+      %{
+        state
+        | on_state: fn
+            instance, "start", state -> put_current_run(state, instance, "Running")
+            _, _, state -> state
+          end,
+          exec: fn ^instance, ["/.opsmaru/init", "stop" | _] ->
+            ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, instance, "Stopped"))
+            {:ok, %{status: 0, stdout: "", stderr: ""}}
+          end
+      }
+      |> ScriptedIncus.put_instance(instance, fn row ->
+        row
+        |> Map.put("expanded_devices", row["devices"])
+        |> put_in(["config", "volatile.uuid"], "compose-postgres-uuid")
+        |> put_in(["config", "volatile.uuid.generation"], "compose-postgres-generation")
+      end)
+    end)
+
+    assert {204, ""} = request(context, "POST", "/v1.57/containers/#{id}/start", "", ComposeHost)
+
+    ports = [
+      %{"IP" => "127.0.0.1", "PrivatePort" => 5432, "PublicPort" => 55_432, "Type" => "tcp"}
+    ]
+
+    assert_received {:ports_changed, ^id, ^ports}
+
+    assert {:ok,
+            [
+              %{
+                container_id: ^id,
+                instance: ^instance,
+                instance_uuid: "compose-postgres-uuid",
+                instance_generation: "compose-postgres-generation",
+                ports: ^ports
+              }
+            ]} = Native.published_ports(target)
+
+    assert {204, ""} = request(context, "POST", "/v1.57/containers/#{id}/stop", "", ComposeHost)
+    assert_received {:ports_changed, ^id, []}
+    assert {:ok, []} = Native.published_ports(target)
   end
 
   test "inspect falls back when endpoint records are malformed or do not match the effective device",
@@ -1123,7 +1262,7 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
 
   defp request(context, path), do: request(context, "GET", path, "")
 
-  defp request(context, method, path, body) do
+  defp request(context, method, path, body, host \\ EngineFixture.AllowHost) do
     native = context.target.native
     native = put_in(native.init["aarch64"].sha256, Target.digests()["aarch64"])
     target = %{context.target | native: native}
@@ -1134,10 +1273,37 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
       |> Test.conn(path, body)
       |> Conn.put_req_header("content-type", "application/json")
       |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
-      |> Plug.call(Plug.init(host: EngineFixture.AllowHost, stream_timeout: 4_000))
+      |> Plug.call(Plug.init(host: host, stream_timeout: 4_000))
 
     {response.status,
      if(response.resp_body == "", do: "", else: Jason.decode!(response.resp_body))}
+  end
+
+  defp qualify_fixture_shim(tmp_dir, digest) do
+    source_path = Path.expand("../../lib/opsmaru/containers/native/target.ex", __DIR__)
+    readme = Path.expand("../../priv/native_init/README.md", __DIR__)
+    fixture = Path.join(tmp_dir, "fixture-native-init.md")
+    File.write!(fixture, String.replace(File.read!(readme), Target.digests()["aarch64"], digest))
+
+    {Target, original, filename} = :code.get_object_code(Target)
+
+    on_exit(fn ->
+      :code.purge(Target)
+      {:module, Target} = :code.load_binary(Target, filename, original)
+      :code.soft_purge(Target)
+    end)
+
+    source =
+      Regex.replace(~r/^  @readme .+$/m, File.read!(source_path), "  @readme #{inspect(fixture)}")
+
+    previous = Code.compiler_options()
+    Code.compiler_options(ignore_module_conflict: true)
+
+    try do
+      [{Target, _}] = Code.compile_string(source, source_path)
+    after
+      Code.compiler_options(previous)
+    end
   end
 
   defp leave_own_record(native, id, devices) do
@@ -1169,7 +1335,7 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
     serve(engine, "GET /v1.57/images/fixture/json HTTP/1.1", response)
   end
 
-  defp serve(engine, request_line, response) do
+  defp serve(engine, request_line, response, status \\ 200) do
     socket = EngineFixture.accept(engine)
     {head, "", _} = EngineFixture.read_request(socket)
     assert head =~ request_line
@@ -1177,7 +1343,7 @@ defmodule Opsmaru.Containers.Native.EndpointsTest do
     :ok =
       :gen_tcp.send(
         socket,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(response)}\r\n\r\n" <>
+        "HTTP/1.1 #{status} Fixture\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(response)}\r\n\r\n" <>
           response
       )
 

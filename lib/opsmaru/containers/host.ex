@@ -2,8 +2,8 @@ defmodule Opsmaru.Containers.Host do
   @moduledoc """
   Host-owned Docker request policy. Both listener adapters call the same policy.
 
-  Admission callbacks perform local policy checks only. Backend access begins
-  after admission. Context, authorization and bind mapping share a deadline.
+  Context, authorization and bind mapping perform local policy checks and
+  share an admission deadline. Backend access begins after admission.
   """
 
   alias Opsmaru.Containers.Context
@@ -30,6 +30,22 @@ defmodule Opsmaru.Containers.Host do
   @callback select_engine(Context.t(), create_request :: map()) :: :nested | :native
 
   @doc """
+  Resolves placement for a Compose-labelled create of an unlisted project.
+
+  The host must supply a placement map in its admitted context to opt in.
+  This callback runs in the request process under the existing absolute,
+  monotonic selection deadline in milliseconds. The host must bound its
+  work to that deadline and keep any durable placement synchronized with
+  its other creates. The callback chooses an engine on the admitted target.
+
+  A successful choice is visible to the selector in the request-local map.
+  A refusal must use a 4xx or 5xx status and a nonempty UTF-8 message of at
+  most 1024 bytes. Any other result or a late answer refuses the create.
+  """
+  @callback place_compose(Context.t(), project :: String.t(), deadline :: integer()) ::
+              {:ok, :native | :nested} | {:error, 400..599, String.t()}
+
+  @doc """
   Receives the bound ports for a native container after a lifecycle change.
 
   Each binding has `IP`, `PrivatePort`, `PublicPort` and `Type` keys, as in
@@ -39,7 +55,17 @@ defmodule Opsmaru.Containers.Host do
   """
   @callback ports_changed(Context.t(), container_id :: String.t(), ports :: list()) :: term()
 
-  @optional_callbacks map_bind_source: 2, select_engine: 2, ports_changed: 3
+  @optional_callbacks map_bind_source: 2, select_engine: 2, place_compose: 3, ports_changed: 3
+
+  @doc false
+  def place_compose(module, context, project, deadline) do
+    if remaining(deadline) > 0 do
+      result = invoke(module, :place_compose, [context, project, deadline])
+      if remaining(deadline) > 0, do: result, else: :error
+    else
+      :error
+    end
+  end
 
   @doc false
   def decide(module, function, args, deadline) do
