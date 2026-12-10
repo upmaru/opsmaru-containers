@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.3 — 2026-12-10
+
+- Add opt-in standalone IPv4 TCP publication through Incus proxy devices,
+  with fixed or allocated host ports. The host can read confirmed bindings
+  and instance identity for listener reconciliation.
+  [#71](https://github.com/upmaru/opsmaru-containers/pull/71)
+- Add the optional `place_compose/3` callback. Hosts can choose an engine
+  before an unlisted Compose project's first network, volume, or container
+  create. A failed placement refuses the create, and existing placements
+  still apply. A fixture verifies native Compose proxy inventory across
+  create, start, and stop.
+  [#72](https://github.com/upmaru/opsmaru-containers/pull/72)
+
+## 0.5.2 — 2026-12-09
+
+- Add opt-in `:loopback_port` to the Incus exec bridge. With the matching
+  Go helper, hosts can connect to a verified published TCP port at
+  `127.0.0.1` inside the engine. The existing Unix socket invocation and
+  OCB1 framing retain their behavior.
+
 ## 0.5.1 — 2026-12-08
 
 - Fix native Docker container state after an Incus host reboot. Docker list
