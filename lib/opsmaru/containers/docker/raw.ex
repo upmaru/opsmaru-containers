@@ -20,11 +20,16 @@ defmodule Opsmaru.Containers.Docker.Raw do
   the configured host callback.
 
   `open/3` options: `:admission_deadline`, `:deadline` (both absolute
-  monotonic timestamps) and optionally `:exchange`. `run/4` options:
-  `:deadline`, `:request_tail` and optionally `:exchange`. When `:exchange`
-  is not passed, `open/3` starts an exchange internally (when a telemetry
-  handler is attached) and stashes it in the calling process; `run/4`
-  reads it back from there.
+  monotonic timestamps) and optionally `:stream_deadline` and `:exchange`.
+  `run/4` options: `:deadline`, `:request_tail` and optionally `:exchange`.
+  When `:exchange` is not passed, `open/3` starts an exchange internally
+  (when a telemetry handler is attached) and stashes it in the calling
+  process; `run/4` reads it back from there.
+
+  `open/3`'s `:deadline` bounds the dial and the upstream handshake. A native
+  attach or attached exec lives until `:stream_deadline`, which defaults to
+  `:deadline`. A host whose open deadline is shorter than its stream passes
+  the deadline `run/4` will get, or the stream ends with the open phase.
   """
 
   alias Opsmaru.Containers.Docker.{Admission, Exchange, HTTP, RawTunnel, Routing, Version}
@@ -63,11 +68,12 @@ defmodule Opsmaru.Containers.Docker.Raw do
 
     admission_deadline = Keyword.fetch!(options, :admission_deadline)
     deadline = Keyword.fetch!(options, :deadline)
+    deadlines = {deadline, Keyword.get(options, :stream_deadline, deadline)}
 
     with {:ok, admission} <- Admission.admit(host, request, admission_deadline),
          :ok <- admit_exchange(exchange, request, admission),
          {:ok, protocol, framing} <- handshake(request, admission.route),
-         :nested <- raw_route(admission, request, protocol, admission_deadline, deadline),
+         :nested <- raw_route(admission, request, protocol, admission_deadline, deadlines),
          {:ok, backend} <- dial(admission.context, deadline) do
       Exchange.sent(exchange, Exchange.dialed_outcome(request.method))
 
@@ -108,8 +114,9 @@ defmodule Opsmaru.Containers.Docker.Raw do
   # Native output-only attach and attached exec are served by a
   # `Native.Pipe`, which the tunnel relays as it relays a nested engine's
   # stream. The pipe is opened before the head is written, so every refusal
-  # is still an HTTP answer.
-  defp raw_route(admission, request, protocol, admission_deadline, deadline) do
+  # is still an HTTP answer. `deadlines` is `{open, stream}`: the first
+  # bounds that opening, the second the pipe's life afterwards.
+  defp raw_route(admission, request, protocol, admission_deadline, deadlines) do
     case Routing.route(admission, request.query, admission_deadline) do
       :nested ->
         :nested
@@ -118,10 +125,10 @@ defmodule Opsmaru.Containers.Docker.Raw do
         error
 
       {:native, container} ->
-        native_raw(admission, container, request, protocol, deadline)
+        native_raw(admission, container, request, protocol, deadlines)
 
       {:native_exec, container, exec_id} ->
-        native_exec(admission, container, exec_id, request, protocol, deadline)
+        native_exec(admission, container, exec_id, request, protocol, deadlines)
 
       _ ->
         Routing.unavailable(admission.route)
@@ -133,7 +140,7 @@ defmodule Opsmaru.Containers.Docker.Raw do
          container,
          request,
          protocol,
-         deadline
+         {deadline, stream_deadline}
        ) do
     query = URI.decode_query(request.query)
 
@@ -142,7 +149,7 @@ defmodule Opsmaru.Containers.Docker.Raw do
     result =
       case Attach.route(container, query) do
         {:session, query} ->
-          case Attach.open(native, container, query, deadline) do
+          case Attach.open(native, container, query, deadline, stream_deadline) do
             {:ok, stream, tty?} ->
               native_stream(
                 admission,
@@ -156,7 +163,7 @@ defmodule Opsmaru.Containers.Docker.Raw do
           end
 
         {:logs, query} ->
-          case Logs.attach(native, container, query, deadline) do
+          case Logs.attach(native, container, query, deadline, stream_deadline) do
             {:ok, stream} -> native_stream(admission, stream, @multiplexed, protocol)
             error -> error
           end
@@ -182,7 +189,7 @@ defmodule Opsmaru.Containers.Docker.Raw do
          exec_id,
          request,
          protocol,
-         deadline
+         {deadline, stream_deadline}
        ) do
     context = admission.context
 
@@ -192,7 +199,7 @@ defmodule Opsmaru.Containers.Docker.Raw do
         |> exec_started(admission, protocol)
 
       {:ok, options} ->
-        Exec.start_attached(context, container, exec_id, options, deadline)
+        Exec.start_attached(context, container, exec_id, options, deadline, stream_deadline)
         |> exec_started(admission, protocol)
 
       error ->

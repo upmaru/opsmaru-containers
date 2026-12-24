@@ -22,7 +22,7 @@ if Code.ensure_loaded?(:cowboy_req) do
         together end `admission_timeout + dial_timeout` after the request
         reached the handler.
       * `:stream_timeout` - ms, default `86_400_000`: lifetime of one raw
-        exchange.
+        exchange, on the nested and the native engine.
       * `:handoff_timeout` - ms, default `5_000`: from the 101 cast to
         Cowboy's call of `takeover/7`.
       * `:relay_registry` - the name of a host-started `Registry` with
@@ -503,6 +503,7 @@ if Code.ensure_loaded?(:cowboy_req) do
         Raw.open(state.host, request,
           admission_deadline: state.admission_deadline,
           deadline: state.open_deadline,
+          stream_deadline: state.deadline,
           exchange: state.exchange,
           commit_upgrade: false
         )

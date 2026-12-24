@@ -80,6 +80,11 @@ listener must write the frontend handshake itself:
   directions end cleanly, `{:error, :deadline}` when the stream deadline
   passes, and `{:error, :stream_failed}` for any other stream failure.
 
+`open/3`'s `:deadline` bounds the dial and the handshake. A native attach or
+attached exec lives until its `:stream_deadline`, which defaults to
+`:deadline`. If your open deadline is shorter than the stream may last, pass
+`:stream_deadline` with the value you give `run/4`.
+
 `Raw.relay/4` is `open/3`, then the response head, then `run/4`. It produces
 the same bytes and closes both streams.
 
@@ -112,6 +117,11 @@ request.
   `switch_protocol` and `Docker.CowboyTunnel`. Bytes Cowboy had already
   buffered reach the engine first. The connection never returns to Cowboy's
   parser.
+- **Limits:** the open phase ends after `:admission_timeout` plus
+  `:dial_timeout`, 31 seconds by default. An open stream ends after
+  `:stream_timeout`, 24 hours by default, on the nested and the native
+  engine. The Incus channels of a native attach or exec last as long,
+  whatever the Incus connection's `stream_timeout` is.
 - **Status line:** Cowboy writes `HTTP/1.1 101 Switching Protocols`, while
   dockerd writes `101 UPGRADED`. The headers are identical. Docker clients
   check the status code only.
