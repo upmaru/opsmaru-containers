@@ -73,7 +73,10 @@ defmodule Opsmaru.Containers.Native.Backend do
   @callback next_event(term(), non_neg_integer()) :: {:ok, map()} | :timeout | {:error, term()}
   @callback close_events(term()) :: :ok
 
-  @doc "Starts an Incus exec with open channels, owned by the calling process."
+  @doc """
+  Starts an Incus exec with open channels, owned by the calling process. The
+  channels last until the deadline.
+  """
   @callback exec_session(Incus.t(), String.t(), map(), deadline()) :: result(term())
   @doc "The next bytes on a channel, `:timeout` while it stays open, or `:eof`."
   @callback session_output(term(), String.t(), pos_integer()) ::
@@ -622,10 +625,21 @@ defmodule Opsmaru.Containers.Native.Incus do
     :ok
   end
 
+  # The channels end after their connection's `stream_timeout`, 60 seconds by
+  # default, and a request context is capped at an hour. An exec may run far
+  # longer, so its session gets a private copy of the client with the time it
+  # needs and no context. It still ends with the process that opened it, and
+  # opening it is bounded by the connection's `timeout`.
   @impl true
   def exec_session(client, instance, body, deadline) do
-    with {:ok, client} <- scope(client, deadline),
-         do: Session.exec(client, instance, body)
+    case remaining(deadline) do
+      0 ->
+        {:error, :deadline}
+
+      timeout ->
+        connection = %{client.connection | stream_timeout: timeout, request_context: nil}
+        Session.exec(%{client | connection: connection}, instance, body)
+    end
   end
 
   @impl true
@@ -656,16 +670,19 @@ defmodule Opsmaru.Containers.Native.Incus do
   @impl true
   def session_resize(session, width, height), do: ok(Session.resize(session, width, height))
 
+  # A process can outlive its output by hours, so the poll slows down.
   @impl true
-  def session_exit(session, deadline) do
+  def session_exit(session, deadline), do: session_exit(session, deadline, 50)
+
+  defp session_exit(session, deadline, interval) do
     case Session.exit_status(session) do
       {:ok, status} ->
         {:ok, status}
 
       {:error, %Error{kind: :operation_pending}} = pending ->
         if remaining(deadline) > 50 do
-          Process.sleep(50)
-          session_exit(session, deadline)
+          Process.sleep(min(interval, remaining(deadline)))
+          session_exit(session, deadline, min(2 * interval, 1_000))
         else
           pending
         end

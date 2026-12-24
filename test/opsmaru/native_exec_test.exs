@@ -424,7 +424,14 @@ defmodule Opsmaru.Containers.Native.ExecTest do
                Exec.start_detached(context, container, id, deadline())
 
       assert {:error, 409, "exec command #{id} is already running"} ==
-               Exec.start_attached(context, container, id, %{console: nil}, deadline())
+               Exec.start_attached(
+                 context,
+                 container,
+                 id,
+                 %{console: nil},
+                 deadline(),
+                 deadline()
+               )
 
       assert_received {:incus, {:exec_detached, @web_instance, _}}
       refute_received {:incus, {:exec_detached, _, _}}
