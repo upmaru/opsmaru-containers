@@ -16,6 +16,8 @@ defmodule Opsmaru.Containers.Native.Logs do
   @follow_poll 250
   @attach_poll 100
   @reopen 200
+  # How long to keep trying for the session that reads the last output.
+  @reopen_limit 60_000
   @log_file ~r/\A(\d{10})\.log\z/
   @running ["Running", "Starting", "Stopping", "Frozen"]
   @false_values ["", "0", "no", "false", "none"]
@@ -641,8 +643,12 @@ defmodule Opsmaru.Containers.Native.Logs do
     end
   end
 
-  # A stopping instance refuses a session for a short while.
-  defp reopen(native, container, deadline) do
+  # A stopping instance refuses a session for a short while, and a removed one
+  # for good.
+  defp reopen(native, container, deadline),
+    do: reopen_until(native, container, min(deadline, now() + @reopen_limit))
+
+  defp reopen_until(native, container, deadline) do
     case native.backend.sftp_open(native.client, container.instance, deadline) do
       {:ok, session} ->
         {:ok, session}
@@ -650,7 +656,7 @@ defmodule Opsmaru.Containers.Native.Logs do
       {:error, _} = error ->
         if now() + @reopen < deadline do
           Process.sleep(@reopen)
-          reopen(native, container, deadline)
+          reopen_until(native, container, deadline)
         else
           error
         end

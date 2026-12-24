@@ -585,25 +585,24 @@ defmodule Opsmaru.Containers.Native.Incus do
 
   @impl true
   def subscribe(client, deadline) do
-    with {:ok, client} <- scope(client, deadline),
+    with {:ok, client} <- session(client, deadline),
          {:ok, channel} <- Events.subscribe(client, types: ["lifecycle"]) do
-      {:ok, {channel, client.connection.request_context}}
+      {:ok, {channel, deadline}}
     end
   end
 
   @impl true
-  def next_event({_channel, request}, 0), do: event_result(:timeout, request)
+  def next_event({_channel, deadline}, 0), do: event_result(:timeout, deadline)
 
-  def next_event({channel, request}, timeout),
-    do: channel |> Events.next(timeout) |> event_result(request)
+  def next_event({channel, deadline}, timeout),
+    do: channel |> Events.next(timeout) |> event_result(deadline)
 
   # The SDK uses :deadline for both a quiet receive and expiration of the
   # subscription itself. Only a live subscription can keep polling.
-  defp event_result(result, request) do
-    case RequestContext.status(request) do
-      :active -> active_event_result(result)
-      kind -> {:error, %Error{kind: kind}}
-    end
+  defp event_result(result, deadline) do
+    if remaining(deadline) > 0,
+      do: active_event_result(result),
+      else: {:error, %Error{kind: :deadline}}
   end
 
   defp active_event_result(result) do
@@ -617,7 +616,7 @@ defmodule Opsmaru.Containers.Native.Incus do
   end
 
   @impl true
-  def close_events({channel, _request}) do
+  def close_events({channel, _deadline}) do
     Events.close(channel)
     :ok
   end
@@ -768,7 +767,7 @@ defmodule Opsmaru.Containers.Native.Incus do
 
   @impl true
   def sftp_open(client, instance, deadline) do
-    with {:ok, client} <- scope(client, deadline), do: SFTP.instance(client, instance)
+    with {:ok, client} <- session(client, deadline), do: SFTP.instance(client, instance)
   end
 
   @impl true
@@ -875,6 +874,23 @@ defmodule Opsmaru.Containers.Native.Incus do
       timeout ->
         context = RequestContext.new!(timeout: min(timeout, 3_600_000))
         {:ok, Incus.with_context(client, context)}
+    end
+  end
+
+  # An SFTP or event session that must last until its deadline. Such a session
+  # ends after its connection's `stream_timeout`, 60 seconds by default, and a
+  # request context is capped at an hour, so the session gets a private copy
+  # of the client with the time it needs and no context. It still ends with
+  # the process that opened it, and opening it is bounded by the connection's
+  # `timeout`.
+  defp session(client, deadline) do
+    case remaining(deadline) do
+      0 ->
+        {:error, :deadline}
+
+      timeout ->
+        connection = %{client.connection | stream_timeout: timeout, request_context: nil}
+        {:ok, %{client | connection: connection}}
     end
   end
 

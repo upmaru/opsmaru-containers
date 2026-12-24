@@ -314,9 +314,9 @@ defmodule Opsmaru.Containers.Native.EventsTest do
 
     assert_receive {:subscribed, @workload, reader, websocket_deadline}
     assert_receive {:subscribed, @registry, registry_reader, _}
-    assert (websocket_deadline - System.monotonic_time(:millisecond)) in 890_000..900_000
-    assert_receive {:event_socket_timeout, @workload, 900_000}
-    assert_receive {:event_socket_timeout, @registry, 900_000}
+    assert (websocket_deadline - System.monotonic_time(:millisecond)) in 86_390_000..86_400_000
+    assert_receive {:event_socket_timeout, @workload, 86_400_000}
+    assert_receive {:event_socket_timeout, @registry, 86_400_000}
     assert_receive {:instance_list_timeout, 60_000}
     assert Process.alive?(reader)
     assert Process.alive?(registry_reader)
@@ -464,8 +464,37 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     assert {:ok, []} = Events.next(collector, fresh, deadline())
   end
 
+  test "a subscription outlives the connection's stream timeout and ends at its deadline" do
+    assert {:error, _} = expire_subscription(200, 1_500)
+  end
+
+  # Subscribes with the real client over a connection whose own limit passes
+  # first, and expects a quiet but live subscription after it.
+  defp expire_subscription(stream_timeout, lifetime) do
+    client = idle_event_client(timeout: 2_000, stream_timeout: stream_timeout)
+    deadline = System.monotonic_time(:millisecond) + lifetime
+    assert {:ok, channel} = NativeIncus.subscribe(client, deadline)
+    assert_receive {:idle_event_socket, _}
+    Process.sleep(2 * stream_timeout)
+    assert :timeout = NativeIncus.next_event(channel, 10)
+    assert :timeout = NativeIncus.next_event(channel, 10)
+    NativeIncus.next_event(channel, 2 * lifetime)
+  end
+
   test "socket receive timeout and subscription expiry are distinct" do
     seconds = 1_000
+    client = idle_event_client(timeout: 2 * seconds, stream_timeout: 2 * seconds)
+
+    assert {:ok, channel} =
+             NativeIncus.subscribe(client, System.monotonic_time(:millisecond) + seconds)
+
+    assert_receive {:idle_event_socket, %{"project" => @workload, "type" => "lifecycle"}}
+    assert :timeout = NativeIncus.next_event(channel, 10)
+    assert {:error, %Incus.Error{kind: :deadline}} = NativeIncus.next_event(channel, 2 * seconds)
+    assert :ok = NativeIncus.close_events(channel)
+  end
+
+  defp idle_event_client(limits) do
     socket = Path.join(System.tmp_dir!(), "es-#{System.unique_integer([:positive])}.sock")
     ref = {__MODULE__, make_ref()}
     dispatch = :cowboy_router.compile([{:_, [{:_, IdleEventsSocket, self()}]}])
@@ -483,23 +512,10 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     end)
 
     connection =
-      Incus.Connection.unix!(socket,
-        owner: :events_fixture,
-        project: @workload,
-        timeout: 2 * seconds,
-        stream_timeout: 2 * seconds
-      )
+      Incus.Connection.unix!(socket, [owner: :events_fixture, project: @workload] ++ limits)
 
     context = Incus.Context.new!(owner: :events_fixture, identity: :host, ready?: fn -> true end)
-    client = %Incus{connection: connection, context: context, server: nil}
-
-    assert {:ok, channel} =
-             NativeIncus.subscribe(client, System.monotonic_time(:millisecond) + seconds)
-
-    assert_receive {:idle_event_socket, %{"project" => @workload, "type" => "lifecycle"}}
-    assert :timeout = NativeIncus.next_event(channel, 10)
-    assert {:error, %Incus.Error{kind: :deadline}} = NativeIncus.next_event(channel, 2 * seconds)
-    assert :ok = NativeIncus.close_events(channel)
+    %Incus{connection: connection, context: context, server: nil}
   end
 
   test "native mutations wait for expiry recovery without hiding the history gap", %{

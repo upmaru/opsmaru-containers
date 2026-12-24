@@ -465,6 +465,9 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   @impl true
+  # A subscription that has ended answers at once, every time.
+  def next_event(:ended, _timeout), do: {:error, %Incus.Error{kind: :closed}}
+
   def next_event(agent, timeout) do
     deadline = System.monotonic_time(:millisecond) + timeout
     poll_event(agent, deadline)

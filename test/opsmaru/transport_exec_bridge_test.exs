@@ -57,6 +57,13 @@ defmodule Opsmaru.Containers.Transport.ExecBridgeTest do
         options(keepalive_interval: 0),
         options(keepalive_interval: 3_600_001),
         options(keepalive_interval: 1.5),
+        options(stream_timeout: 0),
+        options(stream_timeout: 86_400_001),
+        options(stream_timeout: 1.5),
+        options(
+          stream_timeout: 60_000,
+          request_context: Incus.RequestContext.new!(timeout: 60_000)
+        ),
         options(observer: :not_a_pid),
         options(limits: %{max_input_bytes: 0}),
         options(limits: %{max_output_bytes: -1}),
@@ -141,6 +148,18 @@ defmodule Opsmaru.Containers.Transport.ExecBridgeTest do
       assert {:ok, _} = open(session, %{request_context: context})
       assert_received {:incus, {:exec, client, _, _}}
       assert client.connection.request_context == context
+    end
+
+    test "a stream timeout sets the lifetime of the exec channels on a private copy" do
+      session = Fake.start(self())
+      Fake.push(session, "1", {:binary, "OCB1"})
+      supplied = target().client
+
+      assert {:ok, _} = open(session, %{stream_timeout: 86_400_000})
+      assert_received {:incus, {:exec, client, _, _}}
+      assert supplied.connection.stream_timeout == 60_000
+      assert client.connection == %{supplied.connection | stream_timeout: 86_400_000}
+      assert client.context == supplied.context
     end
 
     test "an exec failure is returned without retrying" do

@@ -25,10 +25,15 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
       source.
     * `:request_context` - an `Opsmaru.Incus.RequestContext` bound to the exec
       session. Its owner must outlive the stream, and its timeout (at most one
-      hour) bounds the stream. When omitted, the target's client is used as
-      the host supplied it, and the relay's stream deadline bounds the stream.
+      hour) bounds the stream. When omitted, the relay's stream deadline and
+      the lifetime of the exec channels bound the stream.
       A context built inside `Host.context/1` is owned by that callback's
       short-lived process, so do not pass one from there.
+    * `:stream_timeout` - 1 to 86,400,000 ms: how long the exec channels may
+      live. The default is the Incus connection's own `stream_timeout`, 60
+      seconds unless the host set it, which ends every stream however long
+      the relay's deadline is. Set it at least as long as the longest stream
+      the host allows. It cannot be combined with `:request_context`.
     * `:limits` - `max_input_bytes` and `max_output_bytes` per connection,
       each capped by the Incus connection's `max_stream_bytes` (the default).
       Exceeding a limit fails the stream with `{:error, :input_limit}` or
@@ -78,12 +83,14 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
   @header "OCB1"
   @frame_bytes 16_384
   @max_keepalive 3_600_000
+  @max_stream 86_400_000
   @terminate_wait 3_000
   @keys [
     :helper,
     :socket,
     :loopback_port,
     :request_context,
+    :stream_timeout,
     :limits,
     :keepalive_interval,
     :observer,
@@ -209,7 +216,8 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
          {:ok, cap} <- stream_cap(target),
          {:ok, helper} <- absolute(options[:helper]),
          {:ok, command} <- command(helper, options),
-         {:ok, client} <- client(target.client, options[:request_context]),
+         {:ok, client} <-
+           client(target.client, options[:request_context], options[:stream_timeout]),
          {:ok, limits} <- limits(Map.get(options, :limits, %{}), cap),
          {:ok, keepalive} <- keepalive(options[:keepalive_interval]),
          {:ok, observer} <- observer(options[:observer]),
@@ -259,16 +267,22 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
 
   defp absolute(_), do: :error
 
-  # Without a request context the client is used exactly as the host supplied it.
-  defp client(client, nil), do: {:ok, client}
+  # Without a request context or a stream timeout the client is used exactly
+  # as the host supplied it. `Connection` accepts a stream timeout of at most
+  # an hour when it is built, and an open channel cannot be extended, so a
+  # longer one is set on a private copy.
+  defp client(client, nil, nil), do: {:ok, client}
 
-  defp client(client, %RequestContext{} = context) do
+  defp client(client, nil, timeout) when is_integer(timeout) and timeout in 1..@max_stream,
+    do: {:ok, %{client | connection: %{client.connection | stream_timeout: timeout}}}
+
+  defp client(client, %RequestContext{} = context, nil) do
     {:ok, Opsmaru.Incus.with_context(client, context)}
   rescue
     ArgumentError -> :error
   end
 
-  defp client(_, _), do: :error
+  defp client(_, _, _), do: :error
 
   defp limits(limits, cap) when is_list(limits) do
     if Keyword.keyword?(limits) and unique_keys?(limits),
