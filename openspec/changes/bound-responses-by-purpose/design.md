@@ -22,7 +22,7 @@ The library owns the route table, so it owns the classification. A host only set
 | Transfer | `POST /images/create`, `/images/load`, `/images/{name}/push` and `/build`; `GET /images/get`, `/images/{name}/get` and `/containers/{name}/export`; `GET` and `PUT /containers/{name}/archive` | `:transfer_timeout` |
 | Other | everything else | `:stream_timeout` |
 
-Query flags are read as dockerd reads them: empty, `0`, `no`, `false` and `none` are false in any case, an absent `follow` is false and an absent `stream` is true. A repeated key takes its first value, as Go's `Form.Get` does. The native engine reads a container request's query with the same function, so the limit and the answer cannot disagree. It serves no stats.
+Query flags are read as dockerd reads them: empty, `0`, `no`, `false` and `none` are false in any case, an absent `follow` is false and an absent `stream` is true. A repeated key takes its first value, as Go's `Form.Get` does. Every Docker query is read with that one function (`Docker.Query`), because the nested engine gets the query unchanged: a limit, a name check or a native answer taken from another value would be about a different request. The create and rename checks against native names had that fault.
 
 No route in the first two classes creates or renames an object by name, so a host that serializes such writes never holds its lock for longer than `:stream_timeout`. `wait` is a POST but changes nothing on the nested engine. On the native engine it may remove an auto-remove container, once, after its exit. No request is ever replayed.
 
@@ -50,7 +50,7 @@ Without a context, only the connection's `timeout` bounds opening a session, and
 
 ### 4. Long native follows stay bounded per step
 
-- After a followed container stops, the reader opens one more session for the last output, and retried until the request's deadline. Opening it is now capped at 60 seconds, so a removed container does not hold a 24 hour request. The cap is not the session's lifetime: a slow client may read the last output until the deadline.
+- After a followed container stops, the reader opens one more session for the last output, and retried until the request's deadline. Opening it is now capped at 60 seconds, so a removed container does not hold a 24 hour request. The cap is not the session's lifetime: a slow client may read the last output until the deadline. A session keeps the time it had to open as the timeout of each request on it, so the last attempt starts with 5 of the 60 seconds left. When the request's deadline is nearer than that, attempts go on until the deadline, which ends the reads as well.
 - A wait whose subscription is gone sleeps out the one second re-read interval. The re-read decides the answer; events only make it faster. Subscribing again would add a failure path for no correctness.
 
 ### 5. The event collector renews daily

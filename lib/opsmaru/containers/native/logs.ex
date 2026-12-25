@@ -17,8 +17,10 @@ defmodule Opsmaru.Containers.Native.Logs do
   @follow_poll 250
   @attach_poll 100
   @reopen 200
-  # How long to keep trying for the session that reads the last output.
+  # How long opening the session that reads the last output may take, and how
+  # much of it the last attempt still has.
   @reopen_limit 60_000
+  @reopen_spare 5_000
   @log_file ~r/\A(\d{10})\.log\z/
   @running ["Running", "Starting", "Stopping", "Frozen"]
 
@@ -643,21 +645,27 @@ defmodule Opsmaru.Containers.Native.Logs do
     end
   end
 
+  @doc false
   # A stopping instance refuses a session for a short while, and a removed one
   # for good. The limit is on opening the session. Reading the last output
-  # through it may take until the deadline.
-  defp reopen(native, container, deadline),
-    do: reopen_until(native, container, deadline, min(deadline, now() + @reopen_limit))
+  # through it may take until the deadline. A session keeps the time it had to
+  # open as the timeout of each read, so no attempt starts with less than
+  # `spare` left, unless the deadline itself is nearer.
+  def reopen(native, container, deadline, limit \\ @reopen_limit, spare \\ @reopen_spare) do
+    open_by = now() + limit
+    limits = %{open_by: min(deadline, open_by), retry_by: min(deadline, open_by - spare)}
+    reopen_until(native, container, deadline, limits)
+  end
 
-  defp reopen_until(native, container, deadline, open_by) do
-    case native.backend.sftp_open(native.client, container.instance, deadline, open_by) do
+  defp reopen_until(native, container, deadline, limits) do
+    case native.backend.sftp_open(native.client, container.instance, deadline, limits.open_by) do
       {:ok, session} ->
         {:ok, session}
 
       {:error, _} = error ->
-        if now() + @reopen < open_by do
+        if now() + @reopen < limits.retry_by do
           Process.sleep(@reopen)
-          reopen_until(native, container, deadline, open_by)
+          reopen_until(native, container, deadline, limits)
         else
           error
         end

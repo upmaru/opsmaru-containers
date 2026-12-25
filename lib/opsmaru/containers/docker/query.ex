@@ -1,7 +1,8 @@
 defmodule Opsmaru.Containers.Docker.Query do
   @moduledoc false
-  # Query strings as dockerd reads them. Whatever decides how a request is
-  # served and whatever serves it must read the same value.
+  # Query strings as dockerd reads them. The nested engine gets a request's
+  # query unchanged, so whatever checks, routes, limits or serves the request
+  # here must read the value dockerd will.
 
   # What dockerd reads as false, in any case.
   @false_values ["", "0", "no", "false", "none"]

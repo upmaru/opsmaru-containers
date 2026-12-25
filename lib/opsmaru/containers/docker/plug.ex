@@ -380,7 +380,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           nested_container_create(conn, admission, bytes, names, now() + options.stream)
 
         {:native_create, conn, body} ->
-          query = URI.decode_query(conn.query_string)
+          query = Query.decode(conn.query_string)
           deadline = now() + options.stream
 
           reply(
@@ -615,7 +615,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           reply(conn, admission, Exec.inspect(context, container, exec_id, deadline))
 
         "/exec/{name:.*}/resize" ->
-          query = URI.decode_query(conn.query_string)
+          query = Query.decode(conn.query_string)
           reply(conn, admission, Exec.resize(exec_id, container.execs[exec_id], query))
 
         "/exec/{name:.*}/start" ->

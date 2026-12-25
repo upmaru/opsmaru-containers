@@ -8,7 +8,7 @@ defmodule Opsmaru.Containers.Native.Listing do
   # same way, and merged. Filters native cannot apply are refused while the
   # native project has containers, so a listing is never silently partial.
 
-  alias Opsmaru.Containers.Docker.{EngineRequest, Version}
+  alias Opsmaru.Containers.Docker.{EngineRequest, Query, Version}
   alias Opsmaru.Containers.Native.{HealthRecord, Lifecycle, Ports, RestartPolicy, RunRecord}
 
   @list_filters ~w(id name label status ancestor exited health)
@@ -17,7 +17,7 @@ defmodule Opsmaru.Containers.Native.Listing do
 
   @doc "The query of a listing: `all`, `limit`, `size` and `filters`."
   def list_query(raw_query) do
-    query = URI.decode_query(raw_query)
+    query = Query.decode(raw_query)
 
     with {:ok, filters} <- filters(query["filters"]),
          :ok <- supported(filters, @list_filters, "listing") do
@@ -32,7 +32,7 @@ defmodule Opsmaru.Containers.Native.Listing do
 
   @doc "The filters of a prune."
   def prune_query(raw_query) do
-    with {:ok, filters} <- filters(URI.decode_query(raw_query)["filters"]),
+    with {:ok, filters} <- filters(Query.decode(raw_query)["filters"]),
          :ok <- supported(filters, @prune_filters, "prune"),
          do: {:ok, filters}
   end

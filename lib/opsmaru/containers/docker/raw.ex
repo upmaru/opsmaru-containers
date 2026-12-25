@@ -32,7 +32,7 @@ defmodule Opsmaru.Containers.Docker.Raw do
   the deadline `run/4` will get, or the stream ends with the open phase.
   """
 
-  alias Opsmaru.Containers.Docker.{Admission, Exchange, HTTP, RawTunnel, Routing, Version}
+  alias Opsmaru.Containers.Docker.{Admission, Exchange, HTTP, Query, RawTunnel, Routing, Version}
   alias Opsmaru.Containers.Native.{Attach, Exec, Logs}
   alias Opsmaru.Containers.Transport
   alias Opsmaru.Containers.Transport.Stream
@@ -142,7 +142,7 @@ defmodule Opsmaru.Containers.Docker.Raw do
          protocol,
          {deadline, stream_deadline}
        ) do
-    query = URI.decode_query(request.query)
+    query = Query.decode(request.query)
 
     native = admission.context.target.native
 

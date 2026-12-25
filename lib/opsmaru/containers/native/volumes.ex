@@ -1,7 +1,7 @@
 defmodule Opsmaru.Containers.Native.Volumes do
   @moduledoc false
 
-  alias Opsmaru.Containers.Docker.{EngineRequest, Version}
+  alias Opsmaru.Containers.Docker.{EngineRequest, Query, Version}
   alias Opsmaru.Containers.Native.{Events, Networks, Volume}
 
   @list_filters ~w(name driver label dangling)
@@ -152,7 +152,7 @@ defmodule Opsmaru.Containers.Native.Volumes do
 
   def prune(_, _, _, _), do: {:error, 502, "Invalid Docker volume prune response"}
 
-  def force?(query), do: URI.decode_query(query)["force"] in @true_values
+  def force?(query), do: Query.decode(query)["force"] in @true_values
 
   defp check_native_name(context, name, fun, deadline, status) do
     case lookup(context, name, deadline) do
@@ -346,7 +346,7 @@ defmodule Opsmaru.Containers.Native.Volumes do
   end
 
   defp filters(query, allowed) do
-    case URI.decode_query(query)["filters"] do
+    case Query.decode(query)["filters"] do
       raw when raw in [nil, ""] -> {:ok, %{}}
       raw -> parse_filters(raw, allowed)
     end

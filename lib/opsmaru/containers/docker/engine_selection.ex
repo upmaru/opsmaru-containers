@@ -2,7 +2,7 @@ defmodule Opsmaru.Containers.Docker.EngineSelection do
   @moduledoc false
 
   alias Opsmaru.Containers.{Context, Host, Native}
-  alias Opsmaru.Containers.Docker.{BindPolicy, CreateReferences}
+  alias Opsmaru.Containers.Docker.{BindPolicy, CreateReferences, Query}
   alias Opsmaru.Containers.Native.{Networks, Target, Volumes}
 
   @create_paths ["/containers/create", "/networks/create", "/volumes/create"]
@@ -127,7 +127,7 @@ defmodule Opsmaru.Containers.Docker.EngineSelection do
   defp native_available?(_, _), do: false
 
   defp supported_platform(%{"path" => "/containers/create"}, request) do
-    case URI.decode_query(Map.get(request, :query, "")) do
+    case Query.decode(Map.get(request, :query, "")) do
       %{"platform" => _} ->
         {:error, 400, "native Compose container create does not support an explicit platform"}
 

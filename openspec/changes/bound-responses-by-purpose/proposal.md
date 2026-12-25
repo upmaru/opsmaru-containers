@@ -41,7 +41,7 @@ Not in this change:
 
 ## Impact
 
-- **Code:** `Docker.Plug`, new internal `Docker.Lifetime` and `Docker.Query`, `Transport.ExecBridge`, `Nested`, `Native.Incus`, `Native.Logs`, `Native.Wait`, `Native.Events`.
-- **Wire behaviour:** none until a host sets the new options, except that native followed logs and waits last to the existing deadline instead of 60 seconds, and that the native engine takes the first value of a repeated query key on container requests, as dockerd does.
+- **Code:** `Docker.Plug`, new internal `Docker.Lifetime` and `Docker.Query`, every module that reads a Docker query, `Transport.ExecBridge`, `Nested`, `Native.Incus`, `Native.Logs`, `Native.Wait`, `Native.Events`.
+- **Wire behaviour:** none until a host sets the new options, except that native followed logs and waits last to the existing deadline instead of 60 seconds, and that a repeated query key takes its first value everywhere, as in dockerd. A nested create or rename that repeats `name` can no longer pass the check against native names with one value and use another.
 - **Hosts:** a host that wants long streams sets the new options and the bridge's `:stream_timeout`, and keeps its listener's idle limit above them.
 - **Evidence:** fixtures only. Real Incus and Macus acceptance stay separate.

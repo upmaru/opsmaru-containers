@@ -1,7 +1,7 @@
 defmodule Opsmaru.Containers.Docker.EventsStream do
   @moduledoc false
 
-  alias Opsmaru.Containers.Docker.{HTTP, Version}
+  alias Opsmaru.Containers.Docker.{HTTP, Query, Version}
 
   @filters ~w(type container event label network volume image)
   @fuzzy_actions ~w(health_status exec_create exec_start)
@@ -14,8 +14,7 @@ defmodule Opsmaru.Containers.Docker.EventsStream do
   defstruct [:response, :prefix, :legacy?, buffer: ""]
 
   def query(raw) do
-    # Go's form Get returns the first value of a repeated parameter.
-    fields = raw |> URI.query_decoder() |> Enum.reverse() |> Map.new()
+    fields = Query.decode(raw)
 
     with {:ok, since} <- time_param(fields["since"]),
          {:ok, until_time} <- time_param(fields["until"]),

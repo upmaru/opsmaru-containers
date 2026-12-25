@@ -6,6 +6,7 @@ defmodule Opsmaru.Containers.Native.SessionSetupTest do
   use ExUnit.Case, async: true
 
   alias Opsmaru.Containers.Native.Incus, as: NativeIncus
+  alias Opsmaru.Containers.Native.Logs
   alias Opsmaru.Incus
   alias Opsmaru.Incus.SFTP
 
@@ -88,6 +89,69 @@ defmodule Opsmaru.Containers.Native.SessionSetupTest do
     assert (now() - opened) in (3 * @ample - 100)..@late
   end
 
+  describe "the session that reads the last log output" do
+    test "still allows a slow read when it opens late" do
+      # Refused at first, as by a stopping instance, then a listing that
+      # takes a second.
+      ready = now() + 600
+
+      client =
+        client(
+          serve(fn socket ->
+            if now() < ready,
+              do: :gen_tcp.close(socket),
+              else: socket |> sftp_version() |> missing_directory(1_000)
+          end)
+        )
+
+      native = %{backend: NativeIncus, client: client}
+      deadline = now() + 30_000
+
+      assert {:ok, session} =
+               Logs.reopen(native, %{instance: "c1"}, deadline, 4_000, 3_000)
+
+      assert now() >= ready
+      assert {:ok, []} = NativeIncus.sftp_list(session, "/.opsmaru/logs")
+    end
+
+    test "is never opened with too little time to read through it" do
+      assert {:error, :refused} = reopen(now() + 30_000, 1_500, 1_000)
+      attempts = attempts()
+      assert length(attempts) > 1
+      # An attempt can start a little late on a busy machine.
+      assert Enum.min(attempts) >= 900
+    end
+
+    test "is retried up to a request's own deadline when that is nearer" do
+      assert {:error, :refused} = reopen(now() + 900, 60_000, 5_000)
+      attempts = attempts()
+      assert length(attempts) > 1
+      assert Enum.max(attempts) <= 900
+    end
+  end
+
+  defmodule Refusing do
+    @moduledoc false
+    def sftp_open(observer, "c1", deadline, open_by) do
+      true = open_by <= deadline
+      send(observer, {:attempt, open_by - System.monotonic_time(:millisecond)})
+      {:error, :refused}
+    end
+  end
+
+  defp reopen(deadline, limit, spare) do
+    native = %{backend: Refusing, client: self()}
+    Logs.reopen(native, %{instance: "c1"}, deadline, limit, spare)
+  end
+
+  defp attempts do
+    receive do
+      {:attempt, left} -> [left | attempts()]
+    after
+      0 -> []
+    end
+  end
+
   test "a session whose deadline has passed is never opened" do
     client = client("/unused.sock")
 
@@ -132,8 +196,22 @@ defmodule Opsmaru.Containers.Native.SessionSetupTest do
     if acc =~ "\r\n\r\n", do: acc, else: request(socket, acc)
   end
 
-  # Incus's upgrade, then an SFTP server's version, and nothing more.
   defp sftp(socket) do
+    sftp_version(socket)
+    Process.sleep(:infinity)
+  end
+
+  # Answers the first request, an `OPENDIR`, with "no such file".
+  defp missing_directory(socket, delay) do
+    {:ok, <<_size::32, 11, id::32, _path::binary>>} = :gen_tcp.recv(socket, 0)
+    Process.sleep(delay)
+    status = <<101, id::32, 2::32, 0::32, 0::32>>
+    :ok = :gen_tcp.send(socket, [<<byte_size(status)::32>>, status])
+    Process.sleep(:infinity)
+  end
+
+  # Incus's upgrade, then an SFTP server's version.
+  defp sftp_version(socket) do
     assert request(socket) =~ ~r/upgrade: sftp/i
 
     :ok =
@@ -144,7 +222,7 @@ defmodule Opsmaru.Containers.Native.SessionSetupTest do
 
     {:ok, <<5::32, 1, _version::32>>} = :gen_tcp.recv(socket, 9)
     :ok = :gen_tcp.send(socket, <<5::32, 2, 3::32>>)
-    Process.sleep(:infinity)
+    socket
   end
 
   defp accepted_exec do
