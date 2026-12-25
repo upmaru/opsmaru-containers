@@ -330,13 +330,17 @@ defmodule Opsmaru.Containers.Native.Logs do
 
   # -- Attach ----------------------------------------------------------------------
 
+  # How long to keep trying for the session that reads the last output.
+  @last_read 60_000
+
   @doc """
   Output-only attach (design decision 14), served from the log records of
   the next run, or of the current one when the container runs. Returns the
   pipe the raw adapter relays. The end of the logs is noted now and the
-  session closed, so a start that follows is never held up.
+  session closed, so a start that follows is never held up. The pipe is
+  open by `deadline` and lives until `stream_deadline`.
   """
-  def attach(native, container, query, deadline) do
+  def attach(native, container, query, deadline, stream_deadline) do
     with :ok <- attachable(query),
          {:ok, state} <- Lifecycle.instance_state(native, container, deadline),
          {:ok, record} <- Lifecycle.record(native, container, deadline),
@@ -350,7 +354,7 @@ defmodule Opsmaru.Containers.Native.Logs do
         options: %{stdout: truthy?(query["stdout"]), stderr: truthy?(query["stderr"])},
         target: if(running?, do: max(run, 1), else: run + 1),
         restarts?: RestartPolicy.active?(container),
-        deadline: deadline
+        deadline: stream_deadline
       }
 
       Pipe.open(
@@ -496,7 +500,8 @@ defmodule Opsmaru.Containers.Native.Logs do
            Lifecycle.record(native, container, deadline),
          {:ok, %{"status" => status}} when status not in @running <-
            Lifecycle.instance_state(native, container, deadline) do
-      case reopen(native, container, deadline) do
+      # An instance removed since then never answers.
+      case reopen(native, container, min(deadline, now() + @last_read)) do
         {:ok, session} ->
           read(native, session, position, :ok, &push(pipe, follower, &1, &2))
           close(native, session)

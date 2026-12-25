@@ -247,15 +247,18 @@ defmodule Opsmaru.Containers.Native.Exec do
 
   @doc """
   Docker exec start with attached streams. Returns the pipe the raw adapter
-  relays and whether the stream is a TTY (unframed).
+  relays and whether the stream is a TTY (unframed). The exec is claimed and
+  its session open by `deadline`; the stream lives until `stream_deadline`.
   """
-  def start_attached(context, container, exec_id, options, deadline) do
+  def start_attached(context, container, exec_id, options, deadline, stream_deadline) do
     native = context.target.native
     record = container.execs[exec_id]
 
+    deadlines = {deadline, stream_deadline}
+    source = source(native, container, exec_id, record, options, deadlines)
+
     with :ok <- startable(exec_id, record),
-         {:ok, stream} <-
-           Pipe.open(source(native, container, exec_id, record, options, deadline), deadline) do
+         {:ok, stream} <- Pipe.open(source, deadline) do
       {:ok, stream, record["Tty"]}
     else
       {:error, status, message} -> {:error, status, message}
@@ -306,7 +309,7 @@ defmodule Opsmaru.Containers.Native.Exec do
     end
   end
 
-  defp source(native, container, exec_id, record, options, deadline) do
+  defp source(native, container, exec_id, record, options, {deadline, stream_deadline}) do
     backend = native.backend
     tty = record["Tty"]
     console = options.console || record["ConsoleSize"]
@@ -315,7 +318,7 @@ defmodule Opsmaru.Containers.Native.Exec do
       start: fn pipe ->
         with :yes <- :global.register_name(name(exec_id), self()),
              {:ok, started} <- status(claim(native, container, exec_id, deadline)) do
-          session(pipe, native, container, exec_id, started, console, deadline)
+          session(pipe, native, container, exec_id, started, console, stream_deadline)
         else
           :no -> {:error, :running}
           {:error, _} = error -> error
@@ -341,7 +344,9 @@ defmodule Opsmaru.Containers.Native.Exec do
   defp status({:ok, started}), do: {:ok, started}
   defp status({:error, status, message}), do: {:error, {:status, status, message}}
 
-  # Runs a claimed exec in an Incus session owned by the pipe.
+  # Runs a claimed exec in an Incus session owned by the pipe, until the
+  # stream's deadline. The pipe's own start bounds how long Incus may take to
+  # open it.
   defp session(pipe, native, container, exec_id, started, console, deadline) do
     backend = native.backend
     body = exec_body(started, console)

@@ -56,7 +56,7 @@ defmodule Opsmaru.Containers.Native.AttachTest do
     input = String.duplicate("a", 65_536)
     instance = container.instance
 
-    assert {:ok, stream, false} = Attach.open(native, container, @stdin_query, deadline)
+    assert {:ok, stream, false} = Attach.open(native, container, @stdin_query, deadline, deadline)
     assert {:ok, 65_536} = Stream.write_credit(stream, 65_536, deadline)
     assert :ok = Stream.send(stream, input, deadline)
     credit = Task.async(fn -> Stream.write_credit(stream, 1_024, deadline) end)
@@ -95,7 +95,7 @@ defmodule Opsmaru.Containers.Native.AttachTest do
 
     deadline = deadline()
     instance = container.instance
-    assert {:ok, stream, true} = Attach.open(native, container, @stdin_query, deadline)
+    assert {:ok, stream, true} = Attach.open(native, container, @stdin_query, deadline, deadline)
     assert Stream.write_credit(stream, 1_024, deadline) == :eof
     assert {:ok, ticket} = Attach.prepare(native, container, :missing, deadline)
     assert_receive {:incus, {:push_file, ^instance, @directive, 0o600, bytes}}
@@ -114,7 +114,7 @@ defmodule Opsmaru.Containers.Native.AttachTest do
   test "TTY detach recognizes split keys, keeps ordinary prefixes and does not stop the workload" do
     {native, container} = fixture("Running", true, true, %{echo: true})
     deadline = deadline()
-    assert {:ok, stream, true} = Attach.open(native, container, @stdin_query, deadline)
+    assert {:ok, stream, true} = Attach.open(native, container, @stdin_query, deadline, deadline)
 
     assert :ok = Stream.send(stream, <<16>>, deadline)
     assert :ok = Stream.send(stream, "unmatched", deadline)
@@ -134,7 +134,7 @@ defmodule Opsmaru.Containers.Native.AttachTest do
   test "a rejected start releases the parked attach without running an exec" do
     {native, container} = fixture("Stopped", false, true, %{})
     deadline = deadline()
-    assert {:ok, stream, false} = Attach.open(native, container, @stdin_query, deadline)
+    assert {:ok, stream, false} = Attach.open(native, container, @stdin_query, deadline, deadline)
     assert {:ok, ticket} = Attach.prepare(native, container, :missing, deadline)
     Attach.complete_start(ticket, false)
     assert {:error, :start_failed} = Stream.recv(stream, 65_536, deadline)
@@ -180,7 +180,7 @@ defmodule Opsmaru.Containers.Native.AttachTest do
       )
 
       assert {:error, 409, "native engine: container has no current process to attach"} =
-               Attach.open(native, container, @stdin_query, deadline())
+               Attach.open(native, container, @stdin_query, deadline(), deadline())
     end
 
     refute_received {:incus, {:exec_session, _, _}}
@@ -191,7 +191,7 @@ defmodule Opsmaru.Containers.Native.AttachTest do
     instance = container.instance
     deadline = deadline()
 
-    assert {:ok, stream, false} = Attach.open(native, container, @stdin_query, deadline)
+    assert {:ok, stream, false} = Attach.open(native, container, @stdin_query, deadline, deadline)
     assert {:error, :attach_helper} = Stream.recv(stream, 65_536, deadline)
     assert_receive {:incus, {:exec_session, ^instance, command}}
     assert command["command"] == ["/.opsmaru/init", "attach", "--stdin", "--run", "7"]
@@ -204,7 +204,7 @@ defmodule Opsmaru.Containers.Native.AttachTest do
   test "an unreadable previous run aborts the pending start instead of letting it attach blindly" do
     {native, container} = fixture("Stopped", true, true, %{})
     deadline = deadline()
-    assert {:ok, stream, true} = Attach.open(native, container, @stdin_query, deadline)
+    assert {:ok, stream, true} = Attach.open(native, container, @stdin_query, deadline, deadline)
 
     assert {:error, 409, "native engine: could not identify the next run for attach"} =
              Attach.prepare(native, container, :malformed, deadline)
