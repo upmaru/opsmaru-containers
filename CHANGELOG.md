@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.5.4 — 2026-12-25
+
+- Fix native `docker exec`, `docker attach` and foreground `docker run`
+  streams that ended after 31 seconds while the process kept running. On
+  `Docker.CowboyHandler` they now last until its `:stream_timeout`, 24 hours
+  by default, whatever the Incus connection's own `stream_timeout` is. The
+  open limit still bounds opening them. `Raw.open/3` takes an optional
+  `:stream_deadline` for this, which defaults to `:deadline`. A host that
+  calls `Raw.open/3` itself with a short open deadline has to pass it.
+  [#76](https://github.com/upmaru/opsmaru-containers/pull/76)
+- Add `:follow_timeout` and `:transfer_timeout` to `Docker.Plug`, each up to
+  24 hours. The first bounds followed logs, events, streaming stats and
+  container wait. The second bounds image pull, push, load and save, classic
+  builds, and container export and archive. Both default to
+  `:stream_timeout`, which keeps its 5 minute default and 1 hour maximum and
+  bounds everything else, including creates. `Docker.Plug.response_timeout/2`
+  returns the limit for a request, so a host can match its listener's idle
+  limit to it.
+  [#75](https://github.com/upmaru/opsmaru-containers/pull/75)
+- Add `:stream_timeout`, up to 24 hours, to `Transport.ExecBridge`. Without
+  it a bridge stream still ends after the Incus connection's
+  `stream_timeout`, 60 seconds by default, so a host that raises the Plug's
+  limits has to set it too. It cannot be combined with `:request_context` or
+  with a client that already carries a request context: such a dial is
+  refused. `Nested.ensure/3` and `Nested.readiness/2` leave the option out of
+  their probes and accept the same dialer. See
+  [limits on long responses](https://github.com/upmaru/opsmaru-containers/blob/7ceb9b939fa3911ad6ceb42bbc71fd1091502fe9/docs/embedding.md#limits-on-long-responses).
+  [#75](https://github.com/upmaru/opsmaru-containers/pull/75)
+- Native followed logs last until the request's limit instead of the Incus
+  connection's `stream_timeout`. A native wait whose event subscription has
+  ended reads Incus once a second instead of without a pause. The native
+  event collector renews its subscriptions daily instead of every 15
+  minutes, because each renewal ends open followers.
+  [#75](https://github.com/upmaru/opsmaru-containers/pull/75)
+- Opening a native exec, file or event session is bounded by the time the
+  request has left, not only by the Incus connection's `timeout`. Opening the
+  session for the last log read takes at most 60 seconds.
+  [#75](https://github.com/upmaru/opsmaru-containers/pull/75)
+- Read a repeated query key by its first value everywhere, as dockerd does.
+  A nested create or rename that repeats `name` was checked against native
+  names by its last value, while dockerd used the first.
+  [#75](https://github.com/upmaru/opsmaru-containers/pull/75)
+- Evidence for this release is fixture tests only. Real Incus, a real Docker
+  engine and Macus were not part of it.
+
 ## 0.5.3 — 2026-12-10
 
 - Add opt-in standalone IPv4 TCP publication through Incus proxy devices,

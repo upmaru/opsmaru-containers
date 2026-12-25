@@ -8,7 +8,9 @@ defmodule Opsmaru.Containers.Native.Events do
 
   @startup 5_000
   @activity_poll 50
-  @reader_lease 15 * 60_000
+  # Renewing the readers may miss events, so it ends every open follower. The
+  # lease is as long as the longest follower may live.
+  @reader_lease 86_400_000
   @lookup 500
   @poll 100
   @sample_budget 800
@@ -323,13 +325,11 @@ defmodule Opsmaru.Containers.Native.Events do
 
   defp open_reader(backend, client) do
     collector = self()
-    # The collector outlives individual Docker requests. Use a separate,
-    # finite lease for its event socket and leave the host client unchanged.
-    client = %{client | connection: %{client.connection | stream_timeout: @reader_lease}}
 
     spawn_link(fn ->
-      # Native.Incus.subscribe/2 installs a fresh request context owned by
-      # this reader. The supplied client keeps its host binding and scope.
+      # The collector outlives individual Docker requests, so its event
+      # session has a finite lease of its own. Native.Incus.subscribe/2 opens
+      # it, owned by this reader, on a private copy of the client.
       case backend.subscribe(client, now() + @reader_lease) do
         {:ok, channel} ->
           try do

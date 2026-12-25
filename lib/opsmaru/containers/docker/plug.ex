@@ -3,9 +3,25 @@ if Code.ensure_loaded?(Plug.Conn) do
     @moduledoc """
     Ordinary Docker Engine HTTP on a host-owned Plug adapter.
 
-    Pass the host policy module as `:host`. The optional `:admission_timeout`
-    and `:stream_timeout` bound local work in milliseconds. Use the raw handoff
-    for Docker attach, upgraded requests and attached exec.
+    Pass the host policy module as `:host`. Use the raw handoff for Docker
+    attach, upgraded requests and attached exec.
+
+    Four optional limits, in milliseconds, bound a request. The response
+    limits run whether or not data is flowing, and the request's route and
+    query choose which one applies:
+
+      * `:admission_timeout` - default `1_000`: the host policy and admission.
+      * `:stream_timeout` - default `300_000`, at most 1 hour: every request
+        the next two do not cover, including creates.
+      * `:follow_timeout` - at most 24 hours: responses that are open-ended by
+        design, which are followed container logs, events, streaming stats
+        and container wait.
+      * `:transfer_timeout` - at most 24 hours: image pull, push, load and
+        save, a classic build, and container export and archive.
+
+    The last two default to `:stream_timeout`. The Incus connection and the
+    listener have limits of their own, which a host raises with these (see
+    "Limits on long responses" in `docs/embedding.md`).
 
     Set `conn.private[:opsmaru_containers_client]` to a separate host process
     that exits on client disconnect to cancel pending engine I/O.
@@ -32,6 +48,8 @@ if Code.ensure_loaded?(Plug.Conn) do
       EventsStream,
       Exchange,
       HTTP,
+      Lifetime,
+      Query,
       Relays,
       Route,
       Routing,
@@ -60,19 +78,41 @@ if Code.ensure_loaded?(Plug.Conn) do
     @event_poll 50
     @event_setup_timeout 5_000
     @max_checked_body 1_048_576
+    @max_stream 3_600_000
+    @max_lifetime 86_400_000
     @guarded_paths ["/containers/create", "/exec/{name:.*}/start"]
     @exchange_key {__MODULE__, :exchange}
     @guard_key {__MODULE__, :guard}
 
     @impl Plug
     def init(options) do
+      stream = timeout(options, :stream_timeout, 300_000, @max_stream)
+
       %{
         host: Keyword.fetch!(options, :host),
-        admission: timeout(options, :admission_timeout, 1_000),
-        stream: timeout(options, :stream_timeout, 300_000),
+        admission: timeout(options, :admission_timeout, 1_000, @max_stream),
+        stream: stream,
+        follow: timeout(options, :follow_timeout, stream, @max_lifetime),
+        transfer: timeout(options, :transfer_timeout, stream, @max_lifetime),
         registry: registry(options)
       }
     end
+
+    @doc """
+    The limit, in milliseconds, that `call/2` puts on the response to `conn`
+    with the options `init/1` returned. A host uses it to keep its listener's
+    idle limit above the request's own. A request the Plug would refuse gets
+    `:stream_timeout`.
+    """
+    @spec response_timeout(Plug.Conn.t(), map()) :: pos_integer()
+    def response_timeout(%Plug.Conn{} = conn, options) do
+      case Admission.route(conn.method, conn.request_path) do
+        {:ok, route, _version, _decoded_path} -> limit(options, route, conn.query_string)
+        {:error, _, _} -> options.stream
+      end
+    end
+
+    defp limit(options, route, query), do: Map.fetch!(options, Lifetime.class(route, query))
 
     defp registry(options) do
       case Keyword.get(options, :relay_registry) do
@@ -219,14 +259,22 @@ if Code.ensure_loaded?(Plug.Conn) do
            _ <- Exchange.admit_route(current_exchange(), admission.route, conn.request_path),
            :ok <- regular_request(conn, admission.route) do
         case Routing.route(admission, conn.query_string, deadline) do
-          :nested -> nested(conn, options, request, admission, deadline)
-          {:error, status, message} -> refuse(conn, status, message)
-          native -> serve_native(native, conn, admission, now() + options.stream)
+          :nested ->
+            nested(conn, options, request, admission, deadline)
+
+          {:error, status, message} ->
+            refuse(conn, status, message)
+
+          native ->
+            serve_native(native, conn, admission, response_deadline(conn, options, admission))
         end
       else
         {:error, status, message} -> refuse(conn, status, message)
       end
     end
+
+    defp response_deadline(conn, options, admission),
+      do: now() + limit(options, admission.route, conn.query_string)
 
     defp serve_native({:list, containers}, conn, admission, deadline),
       do: native_list(conn, admission, containers, deadline)
@@ -299,7 +347,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp nested(conn, options, request, admission, deadline) do
       case prepare_body(conn, options.host, request, admission, deadline) do
         {:ok, conn, body, framing} ->
-          relay(conn, admission, body, framing, now() + options.stream)
+          relay(conn, admission, body, framing, response_deadline(conn, options, admission))
 
         {:network_create, conn, bytes, :native} ->
           reply(
@@ -332,7 +380,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           nested_container_create(conn, admission, bytes, names, now() + options.stream)
 
         {:native_create, conn, body} ->
-          query = URI.decode_query(conn.query_string)
+          query = Query.decode(conn.query_string)
           deadline = now() + options.stream
 
           reply(
@@ -515,7 +563,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     # A request for a container the native engine owns. Nothing reaches the
     # nested engine except name checks and image handoff reads.
     defp native(conn, admission, container, deadline) do
-      query = URI.decode_query(conn.query_string)
+      query = Query.decode(conn.query_string)
       context = admission.context
 
       case Map.get(@native_routes, admission.route["path"]) do
@@ -567,7 +615,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           reply(conn, admission, Exec.inspect(context, container, exec_id, deadline))
 
         "/exec/{name:.*}/resize" ->
-          query = URI.decode_query(conn.query_string)
+          query = Query.decode(conn.query_string)
           reply(conn, admission, Exec.resize(exec_id, container.execs[exec_id], query))
 
         "/exec/{name:.*}/start" ->
@@ -1447,9 +1495,9 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp append_query(path, ""), do: path
     defp append_query(path, raw_query), do: path <> "?" <> raw_query
 
-    defp timeout(options, key, default) do
+    defp timeout(options, key, default, maximum) do
       case Keyword.get(options, key, default) do
-        value when is_integer(value) and value in 1..3_600_000 -> value
+        value when is_integer(value) and value in 1..maximum//1 -> value
         _ -> raise ArgumentError, "invalid Docker #{key}"
       end
     end

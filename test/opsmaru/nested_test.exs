@@ -3,7 +3,8 @@ defmodule Opsmaru.Containers.NestedTest do
 
   alias Opsmaru.Containers.{Nested, Transport}
   alias Opsmaru.Containers.Nested.{Spec, Target}
-  alias Opsmaru.Containers.Transport.Stream
+  alias Opsmaru.Containers.TestSupport.FakeExecIncus
+  alias Opsmaru.Containers.Transport.{ExecBridge, Stream}
   alias Opsmaru.Incus
   alias Opsmaru.Incus.{Connection, Context, Error, RequestContext, Server}
 
@@ -142,6 +143,43 @@ defmodule Opsmaru.Containers.NestedTest do
     assert {:error, :foreign_instance} = ensure(target)
     assert {"GET", @instance_path, ""} = request()
     assert Task.await(server) == :ok
+  end
+
+  test "probes through an exec bridge that sets a stream timeout for Docker requests" do
+    bridge = %{
+      helper: "/usr/local/libexec/bridge",
+      socket: "/run/docker.sock",
+      incus: FakeExecIncus,
+      stream_timeout: 86_400_000
+    }
+
+    for options <- [bridge, Keyword.new(bridge)] do
+      {target, server} =
+        scripted_incus([{200, sync(@instance)}, {200, sync(%{"status" => "Running"})}])
+
+      session = FakeExecIncus.start(self())
+
+      for body <- ["OK", ~s({"MinAPIVersion":"1.40","ApiVersion":"1.57"})] do
+        response = "HTTP/1.1 200 OK\r\nContent-Length: #{byte_size(body)}\r\n\r\n" <> body
+        FakeExecIncus.push(session, "1", {:binary, "OCB1"})
+        FakeExecIncus.push(session, "1", {:binary, FakeExecIncus.frame(response)})
+      end
+
+      FakeExecIncus.use_session(session)
+      context = RequestContext.new!(timeout: 5_000)
+
+      assert {:ok, %{minimum: "1.40", maximum: "1.57"}} =
+               Nested.readiness(target, request_context: context, dialer: {ExecBridge, options})
+
+      # Both requests of the probe stay bound to its own context.
+      for _ <- 1..2 do
+        assert_received {:incus, {:exec, client, "engine", _}}
+        assert client.connection.request_context == context
+        assert client.connection.stream_timeout == target.client.connection.stream_timeout
+      end
+
+      assert Task.await(server) == :ok
+    end
   end
 
   defp ensure(target) do

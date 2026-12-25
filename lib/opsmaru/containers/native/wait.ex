@@ -257,6 +257,9 @@ defmodule Opsmaru.Containers.Native.Wait do
          true <- remaining > 0 do
       await_event(waiter, deadline, until)
     else
+      # The subscription is gone. The re-read alone decides the answer, so
+      # keep its interval instead of reading Incus in a tight loop.
+      {:error, _} -> Process.sleep(max(until - System.monotonic_time(:millisecond), 0))
       _ -> :ok
     end
   end

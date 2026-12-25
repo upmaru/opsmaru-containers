@@ -27,18 +27,18 @@ defmodule Opsmaru.Containers.Native.Attach do
     end
   end
 
-  def open(native, container, query, deadline) do
+  # The stream is open by `deadline` and lives until `stream_deadline`.
+  def open(native, container, query, deadline, stream_deadline) do
     with {:ok, options} <- options(container, query),
          {:ok, %{"status" => status}} <- Lifecycle.instance_state(native, container, deadline),
          {:ok, run} <- run_target(native, container, status, deadline),
          {:ok, output} <- Pipe.open(%{start: fn _ -> {:ok, nil} end}, deadline) do
-      open_broker(native, container, options, run, output, deadline)
+      args = {native, container, options, run, output, self(), stream_deadline}
+      open_broker(args, output, options, deadline)
     end
   end
 
-  defp open_broker(native, container, options, run, output, deadline) do
-    args = {native, container, options, run, output, self(), deadline}
-
+  defp open_broker(args, output, options, deadline) do
     case GenServer.start(__MODULE__, args, timeout: remaining(deadline)) do
       {:ok, broker} ->
         {:ok, %Stream{adapter: __MODULE__, handle: {broker, output}}, options.tty?}

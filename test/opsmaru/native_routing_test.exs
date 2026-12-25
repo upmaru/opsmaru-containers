@@ -303,6 +303,27 @@ defmodule Opsmaru.Containers.Native.RoutingTest do
     assert {201, _} = await(task)
   end
 
+  test "a repeated name is checked as the nested engine reads it", %{
+    engine: engine,
+    context: context
+  } do
+    body = ~s({"Image":"nginx"})
+
+    # Dockerd takes the first name and gets the query unchanged.
+    assert {409, %{"message" => "Conflict. The container name \"/web\"" <> _}} =
+             await(request(context, "POST", "/containers/create?name=web&name=fresh", body))
+
+    assert {409, %{"message" => "Error when allocating new name: Conflict." <> _}} =
+             await(request(context, "POST", "/containers/#{@nested}/rename?name=old&name=fresh"))
+
+    refute_received {:dialed, _}
+
+    task = request(context, "POST", "/containers/create?name=fresh&name=web", body)
+    {head, _} = serve(engine, 201, ~s({"Id":"#{@nested}","Warnings":[]}))
+    assert head =~ "POST /containers/create?name=fresh&name=web HTTP/1.1"
+    assert {201, _} = await(task)
+  end
+
   test "a native create name is checked against nested by exact name", %{
     engine: engine,
     context: context

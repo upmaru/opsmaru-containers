@@ -18,9 +18,8 @@ defmodule Opsmaru.Containers.Docker.Admission do
   def admit(host, %{method: method, path: path, query: query} = request, deadline)
       when is_binary(method) and is_binary(path) and is_binary(query) do
     with :ok <- origin_form(path, query),
-         {version, path} <- split_version(path),
-         {:ok, decoded_path} <- decode_path(path),
-         {:ok, route} <- lookup(method, decoded_path),
+         {:ok, route, version, decoded_path} <- route(method, path),
+         {_, path} <- split_version(path),
          classified = Map.merge(request, %{route: route, version: version}),
          {:ok, context} <- authorize(host, classified, deadline),
          :ok <- supported(route),
@@ -42,6 +41,15 @@ defmodule Opsmaru.Containers.Docker.Admission do
   end
 
   def admit(_, _, _), do: {:error, 400, "invalid request target"}
+
+  @doc false
+  # The route a request path names, its version and its decoded path.
+  def route(method, path) do
+    with {version, path} <- split_version(path),
+         {:ok, decoded_path} <- decode_path(path),
+         {:ok, route} <- lookup(method, decoded_path),
+         do: {:ok, route, version, decoded_path}
+  end
 
   defp origin_form("/" <> _ = path, query) do
     if byte_size(path) + byte_size(query) <= 16_384 and

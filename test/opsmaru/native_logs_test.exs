@@ -245,6 +245,44 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       assert length(opens) == 2
     end
 
+    test "the last read may take until the deadline, its opening a minute", %{
+      context: context,
+      native: native
+    } do
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Running"))
+      hour = 3_600_000
+
+      task =
+        Task.async(fn ->
+          logs(context, "web", "stdout=1&follow=1", nil, stream_timeout: hour)
+        end)
+
+      assert_receive {:incus, {:sftp_limits, @web_instance, first}}, 1_000
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Stopped"))
+      assert Task.await(task).status == 200
+
+      assert_received {:incus, {:sftp_limits, @web_instance, last}}
+      assert first.opening == first.lifetime
+      assert last.opening in 50_000..60_000
+      assert last.lifetime in (hour - 60_000)..hour
+    end
+
+    test "a repeated key takes its first value, as the request's limit does", %{
+      context: context,
+      native: native
+    } do
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Running"))
+
+      # Follows nothing, so it answers while the container still runs.
+      conn = logs(context, "web", "stdout=1&stdout=0&follow=0&follow=1")
+      assert frames(conn.resp_body) == [{1, "one\n"}, {1, "three\n"}]
+
+      task = Task.async(fn -> logs(context, "web", "stdout=1&follow=1&follow=0") end)
+      assert Task.yield(task, 500) == nil
+      ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Stopped"))
+      assert frames(Task.await(task).resp_body) == [{1, "one\n"}, {1, "three\n"}]
+    end
+
     test "following a TTY streams raw bytes through exit", %{context: context, native: native} do
       tty_job(native, "Running", restart_record(1, nil, false))
       task = Task.async(fn -> logs(context, "job", "stdout=1&stderr=1&follow=1") end)
@@ -711,13 +749,13 @@ defmodule Opsmaru.Containers.Native.LogsTest do
     end)
   end
 
-  defp logs(context, name, query, version \\ nil) do
+  defp logs(context, name, query, version \\ nil, limits \\ [stream_timeout: 5_000]) do
     prefix = if version, do: "/v" <> version, else: ""
 
     "GET"
     |> Test.conn(prefix <> "/containers/#{name}/logs?" <> query)
     |> Conn.put_private(:opsmaru_containers_peer, {context, self()})
-    |> Plug.call(Plug.init(host: EngineFixture.AllowHost, stream_timeout: 5_000))
+    |> Plug.call(Plug.init([host: EngineFixture.AllowHost] ++ limits))
   end
 
   defp status(conn), do: {conn.status, conn.resp_body}
