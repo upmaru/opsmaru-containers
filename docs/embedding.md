@@ -278,9 +278,10 @@ host that wants long responses raises all of them.
    ordinary or raw, runs over one Incus exec, which ends after the Incus
    connection's `stream_timeout`: 60 seconds unless the host set another.
    Pass the bridge its own `:stream_timeout`, at least as long as the
-   longest limit above and the raw handler's. Event and file sessions of the
-   native engine take their lifetime from the request, so they need no
-   setting.
+   longest limit above and the raw handler's. The target's client must then
+   carry no `Opsmaru.Incus.RequestContext`, or every dial is refused. Exec,
+   event and file sessions of the native engine take their lifetime from the
+   request, so they need no setting.
 3. **The listener's idle limit.** Cowboy ends a quiet connection after its
    `idle_timeout`, 60 seconds by default. `Docker.Plug.response_timeout/2`
    returns the limit that applies to a request, so a host can raise the idle
@@ -344,7 +345,12 @@ dial, so the request gets Docker's 503 "Docker engine is not ready".
   default is the Incus connection's own `stream_timeout`, 60 seconds unless
   the host set another, and it ends a stream even while data is flowing. See
   [Limits on long responses](#limits-on-long-responses). It cannot be
-  combined with `:request_context`.
+  combined with `:request_context`, or with a target whose client already
+  carries a request context: the context would end the stream at its own
+  deadline, at most an hour away. `Nested.ensure/3` and `Nested.readiness/2`
+  bind the client to their own context and leave this option out, so they
+  can take the same dialer. A host dialer that wraps the bridge must leave
+  it out of its probes itself.
 - **`:observer`:** receives helper stderr and channel failures, never
   payload bytes.
 - **`:request_context`:** normally leave this unset. The bridge then uses

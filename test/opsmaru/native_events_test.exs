@@ -32,7 +32,6 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     def subscribe(client, deadline) do
       project = client.connection.project
       send(observer(client), {:subscribed, project, self(), deadline})
-      send(observer(client), {:event_socket_timeout, project, client.connection.stream_timeout})
 
       case get(client, :refused) do
         ^project ->
@@ -313,10 +312,11 @@ defmodule Opsmaru.Containers.Native.EventsTest do
     on_exit(fn -> stop(collector) end)
 
     assert_receive {:subscribed, @workload, reader, websocket_deadline}
-    assert_receive {:subscribed, @registry, registry_reader, _}
-    assert (websocket_deadline - System.monotonic_time(:millisecond)) in 86_390_000..86_400_000
-    assert_receive {:event_socket_timeout, @workload, 86_400_000}
-    assert_receive {:event_socket_timeout, @registry, 86_400_000}
+    assert_receive {:subscribed, @registry, registry_reader, registry_deadline}
+
+    for lease <- [websocket_deadline, registry_deadline],
+        do: assert((lease - System.monotonic_time(:millisecond)) in 86_390_000..86_400_000)
+
     assert_receive {:instance_list_timeout, 60_000}
     assert Process.alive?(reader)
     assert Process.alive?(registry_reader)

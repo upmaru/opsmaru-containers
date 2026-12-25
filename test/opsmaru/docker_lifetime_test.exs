@@ -93,6 +93,9 @@ defmodule Opsmaru.Containers.Docker.LifetimeTest do
             {"GET", "/v1.57/events?since=1&until=2"},
             {"GET", "/v1.57/containers/web/stats"},
             {"GET", "/v1.57/containers/web/stats?stream=1"},
+            # dockerd reads the first value of a repeated key.
+            {"GET", "/v1.57/containers/web/logs?stdout=1&follow=1&follow=0"},
+            {"GET", "/v1.57/containers/web/stats?stream=1&stream=0"},
             {"POST", "/v1.57/containers/web/wait"},
             {"POST", "/v1.57/containers/web/wait?condition=removed"}
           ] do
@@ -122,6 +125,9 @@ defmodule Opsmaru.Containers.Docker.LifetimeTest do
             {"GET", "/v1.57/containers/web/logs?follow=0"},
             {"GET", "/v1.57/containers/web/stats?stream=false"},
             {"GET", "/v1.57/containers/web/stats?stream="},
+            {"GET", "/v1.57/containers/web/logs?stdout=1&follow=0&follow=1"},
+            {"GET", "/v1.57/containers/web/logs?stdout=1&follow&follow=1"},
+            {"GET", "/v1.57/containers/web/stats?stream=0&stream=1"},
             {"GET", "/v1.57/containers/json"},
             {"POST", "/v1.57/containers/create"},
             {"POST", "/v1.57/containers/web/rename?name=api"},

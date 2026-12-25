@@ -4,12 +4,17 @@
 
 ### Requirement: Native follow lifetime
 
-The Incus sessions behind native followed logs and native wait SHALL last until the request's deadline, whatever the Incus connection's own stream limit is. A native wait whose event subscription ends early SHALL keep re-reading the container at its re-read interval until its condition holds, its client leaves or its deadline passes. After a followed container stops, the reader SHALL spend at most 60 seconds opening a session for the last output. The native event collector SHALL keep its Incus subscriptions for 24 hours before it renews them.
+The Incus sessions behind native followed logs and native wait SHALL last until the request's deadline, whatever the Incus connection's own stream limit is. Opening an Incus session SHALL NOT hold the request past the time left for it, whatever the Incus connection's own request limit is. A native wait whose event subscription ends early SHALL keep re-reading the container at its re-read interval until its condition holds, its client leaves or its deadline passes. After a followed container stops, the reader SHALL spend at most 60 seconds opening a session for the last output, and MAY read through it until the request's deadline. The native event collector SHALL keep its Incus subscriptions for 24 hours before it renews them.
 
 #### Scenario: Following a container for longer than the connection's limit
 
 - **WHEN** a client follows the logs of a running native container and the Incus connection's stream limit passes
 - **THEN** later output still reaches the client
+
+#### Scenario: Incus slow to open a session
+
+- **WHEN** a request has one second left and Incus does not answer the opening of an event or SFTP session
+- **THEN** the opening is given up after about one second
 
 #### Scenario: Subscription lost during a wait
 

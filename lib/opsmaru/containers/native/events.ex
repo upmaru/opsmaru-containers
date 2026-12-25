@@ -325,13 +325,11 @@ defmodule Opsmaru.Containers.Native.Events do
 
   defp open_reader(backend, client) do
     collector = self()
-    # The collector outlives individual Docker requests. Use a separate,
-    # finite lease for its event socket and leave the host client unchanged.
-    client = %{client | connection: %{client.connection | stream_timeout: @reader_lease}}
 
     spawn_link(fn ->
-      # Native.Incus.subscribe/2 opens a session owned by this reader for the
-      # lease. The supplied client keeps its host binding and scope.
+      # The collector outlives individual Docker requests, so its event
+      # session has a finite lease of its own. Native.Incus.subscribe/2 opens
+      # it, owned by this reader, on a private copy of the client.
       case backend.subscribe(client, now() + @reader_lease) do
         {:ok, channel} ->
           try do

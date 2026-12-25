@@ -25,7 +25,7 @@ A user sees `docker exec`, `docker attach` and a foreground `docker run` on a na
 - `Raw.open/3` takes an optional `:stream_deadline`. `:deadline` keeps bounding the open phase, and a native stream lives until `:stream_deadline`. It defaults to `:deadline`, so a host that calls `Raw.open/3` itself sees no change until it passes one. `Raw.relay/4` already uses one deadline for both.
 - `Docker.CowboyHandler` passes its stream deadline.
 - The Incus channels behind an attached exec and an interactive attach last until the deadline they were opened for, whatever the connection's `stream_timeout` is and beyond 1 hour.
-- Two steps inside a native stream that retried until its deadline stay short or slow down: the last log read of an output-only attach is given up after 60 seconds, and an exec whose output ended before its process did is polled less often, down to once a second.
+- Two steps inside a native stream that retried until its deadline stay short or slow down: opening the last log read of an output-only attach is given up after 60 seconds, and an exec whose output ended before its process did is polled less often, down to once a second.
 
 Not in this change:
 

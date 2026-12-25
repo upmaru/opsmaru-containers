@@ -5,6 +5,8 @@ defmodule Opsmaru.Containers.Docker.Lifetime do
   # expected to finish soon (design decision 1 of
   # bound-responses-by-purpose).
 
+  alias Opsmaru.Containers.Docker.Query
+
   @follow [{"GET", "/events"}, {"POST", "/containers/{name:.*}/wait"}]
 
   @transfer [
@@ -18,9 +20,6 @@ defmodule Opsmaru.Containers.Docker.Lifetime do
     {"GET", "/containers/{name:.*}/archive"},
     {"PUT", "/containers/{name:.*}/archive"}
   ]
-
-  # What dockerd reads as false, in any case.
-  @false_values ["", "0", "no", "false", "none"]
 
   @doc "The class of a matched route: `:follow`, `:transfer` or `:stream`."
   def class(%{"method" => method, "path" => path}, query) do
@@ -39,8 +38,8 @@ defmodule Opsmaru.Containers.Docker.Lifetime do
     do: if(flag?(query, key, default), do: :follow, else: :stream)
 
   defp flag?(query, key, default) do
-    case URI.decode_query(query) do
-      %{^key => value} -> String.downcase(value) not in @false_values
+    case Query.decode(query) do
+      %{^key => value} -> Query.true?(value)
       _ -> default
     end
   end

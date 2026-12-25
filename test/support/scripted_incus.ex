@@ -642,8 +642,10 @@ defmodule Opsmaru.Containers.TestSupport.ScriptedIncus do
   end
 
   @impl true
-  def sftp_open(client, instance, _deadline) do
+  def sftp_open(client, instance, deadline, open_by) do
     report(client, {:sftp_open, instance})
+    now = System.monotonic_time(:millisecond)
+    report(client, {:sftp_limits, instance, %{lifetime: deadline - now, opening: open_by - now}})
     {:ok, {client, instance}}
   end
 

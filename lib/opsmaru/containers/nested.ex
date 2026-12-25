@@ -9,7 +9,7 @@ defmodule Opsmaru.Containers.Nested do
   alias Opsmaru.Containers.Docker.{HTTP, Version}
   alias Opsmaru.Containers.Nested.{Spec, Target}
   alias Opsmaru.Containers.Transport
-  alias Opsmaru.Containers.Transport.Stream
+  alias Opsmaru.Containers.Transport.{ExecBridge, Stream}
   alias Opsmaru.Incus
   alias Opsmaru.Incus.{Error, Model, Operation, RequestContext, Response}
 
@@ -19,7 +19,9 @@ defmodule Opsmaru.Containers.Nested do
   @doc """
   Ensure that the chosen instance exists, belongs to this feature, is running
   and responds as a compatible engine. Return its observed Docker API range.
-  Supply a host dialer and a finite Incus request context in the options.
+  Supply a host dialer and a finite Incus request context in the options. The
+  dialer may be the one that serves Docker requests: a probe ends with the
+  request context, so the exec bridge's `:stream_timeout` is not used for it.
   """
   def ensure(%Target{} = target, specification, options) do
     with {:ok, scoped, request_context, dialer} <- setup(target, options),
@@ -50,13 +52,26 @@ defmodule Opsmaru.Containers.Nested do
          true <- target.client.connection.request_context in [nil, lifetime],
          {module, _} = dialer when is_atom(module) and not is_nil(module) <- options[:dialer] do
       client = Incus.with_context(target.client, lifetime)
-      {:ok, %{target | client: client}, lifetime, dialer}
+      {:ok, %{target | client: client}, lifetime, probe_dialer(dialer)}
     else
       _ -> {:error, :invalid_engine_context}
     end
   rescue
     ArgumentError -> {:error, :invalid_engine_context}
   end
+
+  # A probe is short and bound to the caller's request context. The bridge
+  # refuses a context together with a stream lifetime of its own.
+  defp probe_dialer({ExecBridge, options}) when is_map(options),
+    do: {ExecBridge, Map.delete(options, :stream_timeout)}
+
+  defp probe_dialer({ExecBridge, options} = dialer) when is_list(options) do
+    if Keyword.keyword?(options),
+      do: {ExecBridge, Keyword.delete(options, :stream_timeout)},
+      else: dialer
+  end
+
+  defp probe_dialer(dialer), do: dialer
 
   defp get_or_create(scoped, body) do
     case find(scoped) do

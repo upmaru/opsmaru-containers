@@ -30,9 +30,9 @@ Alternatives considered:
 
 `opsmaru_incus` ends a WebSocket after the `stream_timeout` of the connection it was opened with, and an open channel cannot be extended. The connection's constructor accepts at most 1 hour, as does a request context. `Native.Incus.exec_session/4` therefore opens the exec with a private copy of the client whose `stream_timeout` is the time left, and with no request context. The exit read after the output uses the same copy, so it also works after the first hour.
 
-Cleanup does not depend on the context: the channels end with the process that opened them. Creating the exec and each channel upgrade are bounded by the connection's `timeout`.
+Cleanup does not depend on the context: the channels end with the process that opened them. Creating the exec and each channel upgrade are bounded by the connection's `timeout`, or by the time left until the deadline when that is less.
 
-`bound-responses-by-purpose` adds the same copy for SFTP and event sessions. Whichever change lands second should use one helper for both.
+`bound-responses-by-purpose` uses the same copy for SFTP and event sessions, and one helper now makes it for all three.
 
 ### 3. Steps inside a long stream stay bounded
 

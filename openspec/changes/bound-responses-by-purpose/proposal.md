@@ -21,7 +21,7 @@ Both were reproduced with fixtures on 2026-12-24. In a host's gateway on teals, 
 - Every other request, including each create, rename, start and stop, keeps `:stream_timeout` and its 1 hour maximum.
 - `Docker.Plug.response_timeout/2` tells a host which limit applies to a request, so its listener's idle limit can follow it.
 - `Transport.ExecBridge` takes `:stream_timeout`, up to 24 hours, for the lifetime of the exec channels. The default stays the connection's own.
-- Native log and wait sessions last until the request's deadline. A wait whose subscription ends early re-reads once a second.
+- Native log and wait sessions last until the request's deadline, and opening one takes no longer than the time left for it. Native exec sessions are opened the same way. A wait whose subscription ends early re-reads once a second.
 - The native event collector renews its Incus subscriptions daily instead of every 15 minutes. A renewal ends open followers, so 15 minutes was a limit on `docker events` too.
 
 Not in this change:
@@ -41,7 +41,7 @@ Not in this change:
 
 ## Impact
 
-- **Code:** `Docker.Plug`, new internal `Docker.Lifetime`, `Transport.ExecBridge`, `Native.Incus`, `Native.Logs`, `Native.Wait`, `Native.Events`.
-- **Wire behaviour:** none until a host sets the new options, except that native followed logs and waits last to the existing deadline instead of 60 seconds.
+- **Code:** `Docker.Plug`, new internal `Docker.Lifetime` and `Docker.Query`, `Transport.ExecBridge`, `Nested`, `Native.Incus`, `Native.Logs`, `Native.Wait`, `Native.Events`.
+- **Wire behaviour:** none until a host sets the new options, except that native followed logs and waits last to the existing deadline instead of 60 seconds, and that the native engine takes the first value of a repeated query key on container requests, as dockerd does.
 - **Hosts:** a host that wants long streams sets the new options and the bridge's `:stream_timeout`, and keeps its listener's idle limit above them.
 - **Evidence:** fixtures only. Real Incus and Macus acceptance stay separate.

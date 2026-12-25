@@ -33,7 +33,11 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
       live. The default is the Incus connection's own `stream_timeout`, 60
       seconds unless the host set it, which ends every stream however long
       the relay's deadline is. Set it at least as long as the longest stream
-      the host allows. It cannot be combined with `:request_context`.
+      the host allows. It cannot be combined with `:request_context`, nor
+      with a target whose client already carries a request context: a context
+      ends the channels at its own deadline, at most an hour away. The
+      library's probes (`Opsmaru.Containers.Nested`) bind the client to their
+      own context, and dial without this option.
     * `:limits` - `max_input_bytes` and `max_output_bytes` per connection,
       each capped by the Incus connection's `max_stream_bytes` (the default).
       Exceeding a limit fails the stream with `{:error, :input_limit}` or
@@ -270,11 +274,14 @@ defmodule Opsmaru.Containers.Transport.ExecBridge do
   # Without a request context or a stream timeout the client is used exactly
   # as the host supplied it. `Connection` accepts a stream timeout of at most
   # an hour when it is built, and an open channel cannot be extended, so a
-  # longer one is set on a private copy.
+  # longer one is set on a private copy. A request context would still end
+  # the channels at its own deadline, and dropping one would take away the
+  # host's means to cancel, so a client that carries one is refused.
   defp client(client, nil, nil), do: {:ok, client}
 
-  defp client(client, nil, timeout) when is_integer(timeout) and timeout in 1..@max_stream,
-    do: {:ok, %{client | connection: %{client.connection | stream_timeout: timeout}}}
+  defp client(%{connection: %{request_context: nil} = connection} = client, nil, timeout)
+       when is_integer(timeout) and timeout in 1..@max_stream,
+       do: {:ok, %{client | connection: %{connection | stream_timeout: timeout}}}
 
   defp client(client, %RequestContext{} = context, nil) do
     {:ok, Opsmaru.Incus.with_context(client, context)}

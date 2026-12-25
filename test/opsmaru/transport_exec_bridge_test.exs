@@ -162,6 +162,23 @@ defmodule Opsmaru.Containers.Transport.ExecBridgeTest do
       assert client.context == supplied.context
     end
 
+    test "a stream timeout is refused for a client that carries a request context" do
+      supplied = target()
+      context = Incus.RequestContext.new!(timeout: 60_000)
+      bound = %{supplied | client: Incus.with_context(supplied.client, context)}
+
+      session = Fake.start(self())
+      Fake.push(session, "1", {:binary, "OCB1"})
+
+      assert open(session, %{stream_timeout: 86_400_000}, bound) == {:error, :invalid_options}
+      refute_received {:incus, _}
+
+      # Without the option the client is used as supplied, context included.
+      assert {:ok, _} = open(session, %{}, bound)
+      assert_received {:incus, {:exec, client, _, _}}
+      assert client == bound.client
+    end
+
     test "an exec failure is returned without retrying" do
       Fake.fail_exec(%Incus.Error{kind: :forbidden})
 

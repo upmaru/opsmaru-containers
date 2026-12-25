@@ -49,6 +49,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       Exchange,
       HTTP,
       Lifetime,
+      Query,
       Relays,
       Route,
       Routing,
@@ -562,7 +563,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     # A request for a container the native engine owns. Nothing reaches the
     # nested engine except name checks and image handoff reads.
     defp native(conn, admission, container, deadline) do
-      query = URI.decode_query(conn.query_string)
+      query = Query.decode(conn.query_string)
       context = admission.context
 
       case Map.get(@native_routes, admission.route["path"]) do

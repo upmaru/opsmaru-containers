@@ -11,7 +11,7 @@ All evidence here is fixture evidence. Real Incus and Macus acceptance are separ
 
 - [x] 2.1 Add `:stream_deadline` to `Raw.open/3`, pass it from `Docker.CowboyHandler`, and give the native openers both deadlines (design decision 1). Verify that all three native streams carry bytes after the open limit, that an exec records its exit, that an attach may wait for its start, that each ends at the stream limit, and that a stalled exec start is refused at the open limit and sent once.
 - [x] 2.2 Open exec sessions for the time left until the deadline (design decision 2). Verify that a channel outlives the connection's `stream_timeout`, that neither the channels nor the exit read are capped at 1 hour, and that a shorter deadline still ends them.
-- [x] 2.3 Cap the last log read at 60 seconds and slow down the exit poll (design decision 3). Verify the number of polls and the exit code. The 60 second cap has no test of its own.
+- [x] 2.3 Cap opening the last log read at 60 seconds and slow down the exit poll (design decision 3). Verify the number of polls and the exit code. The 60 second cap of an attach has no test of its own; it is the one `bound-responses-by-purpose` tests for logs.
 
 ## 3. Documentation and checks
 
