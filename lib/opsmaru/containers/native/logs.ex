@@ -9,6 +9,7 @@ defmodule Opsmaru.Containers.Native.Logs do
   # when its instance stops, and the library never keeps one open on a
   # stopped instance, because that holds up the instance's next start.
 
+  alias Opsmaru.Containers.Docker.Query
   alias Opsmaru.Containers.Native.{Exec, Lifecycle, LogRecord, Pipe, RestartPolicy, RunRecord}
 
   @dir "/.opsmaru/logs"
@@ -16,9 +17,12 @@ defmodule Opsmaru.Containers.Native.Logs do
   @follow_poll 250
   @attach_poll 100
   @reopen 200
+  # How long opening the session that reads the last output may take, and how
+  # much of it the last attempt still has.
+  @reopen_limit 60_000
+  @reopen_spare 5_000
   @log_file ~r/\A(\d{10})\.log\z/
   @running ["Running", "Starting", "Stopping", "Frozen"]
-  @false_values ["", "0", "no", "false", "none"]
 
   # -- Options -------------------------------------------------------------------
 
@@ -27,11 +31,11 @@ defmodule Opsmaru.Containers.Native.Logs do
     with {:ok, since} <- timestamp(query["since"], "since"),
          {:ok, until} <- timestamp(query["until"], "until"),
          options = %{
-           stdout: truthy?(query["stdout"]),
-           stderr: truthy?(query["stderr"]),
+           stdout: Query.true?(query["stdout"]),
+           stderr: Query.true?(query["stderr"]),
            tty?: get_in(container.config, ["Config", "Tty"]) == true,
-           timestamps: truthy?(query["timestamps"]),
-           follow: truthy?(query["follow"]),
+           timestamps: Query.true?(query["timestamps"]),
+           follow: Query.true?(query["follow"]),
            since: since,
            until: until,
            tail: tail(query["tail"])
@@ -49,7 +53,7 @@ defmodule Opsmaru.Containers.Native.Logs do
   defp streams(_), do: :ok
 
   defp details(value) do
-    if truthy?(value),
+    if Query.true?(value),
       do: {:error, 400, "native engine cannot honour: details"},
       else: :ok
   end
@@ -90,8 +94,6 @@ defmodule Opsmaru.Containers.Native.Logs do
       _ -> :all
     end
   end
-
-  defp truthy?(value), do: is_binary(value) and String.downcase(value) not in @false_values
 
   # -- Logs ------------------------------------------------------------------------
 
@@ -328,9 +330,6 @@ defmodule Opsmaru.Containers.Native.Logs do
 
   # -- Attach ----------------------------------------------------------------------
 
-  # How long to keep trying for the session that reads the last output.
-  @last_read 60_000
-
   @doc """
   Output-only attach (design decision 14), served from the log records of
   the next run, or of the current one when the container runs. Returns the
@@ -349,7 +348,7 @@ defmodule Opsmaru.Containers.Native.Logs do
       follower = %{
         native: native,
         container: container,
-        options: %{stdout: truthy?(query["stdout"]), stderr: truthy?(query["stderr"])},
+        options: %{stdout: Query.true?(query["stdout"]), stderr: Query.true?(query["stderr"])},
         target: if(running?, do: max(run, 1), else: run + 1),
         restarts?: RestartPolicy.active?(container),
         deadline: stream_deadline
@@ -371,13 +370,13 @@ defmodule Opsmaru.Containers.Native.Logs do
 
   defp attachable(query) do
     cond do
-      truthy?(query["stdin"]) ->
+      Query.true?(query["stdin"]) ->
         {:error, 501, "native engine cannot honour: stdin attach"}
 
-      truthy?(query["logs"]) ->
+      Query.true?(query["logs"]) ->
         {:error, 501, "native engine cannot honour: attach logs"}
 
-      not truthy?(query["stream"]) ->
+      not Query.true?(query["stream"]) ->
         {:error, 501, "native engine cannot honour: attach without stream"}
 
       true ->
@@ -499,7 +498,7 @@ defmodule Opsmaru.Containers.Native.Logs do
          {:ok, %{"status" => status}} when status not in @running <-
            Lifecycle.instance_state(native, container, deadline) do
       # An instance removed since then never answers.
-      case reopen(native, container, min(deadline, now() + @last_read)) do
+      case reopen(native, container, deadline) do
         {:ok, session} ->
           read(native, session, position, :ok, &push(pipe, follower, &1, &2))
           close(native, session)
@@ -640,22 +639,33 @@ defmodule Opsmaru.Containers.Native.Logs do
   end
 
   defp open(native, container, deadline) do
-    case native.backend.sftp_open(native.client, container.instance, deadline) do
+    case native.backend.sftp_open(native.client, container.instance, deadline, deadline) do
       {:ok, session} -> {:ok, session}
       {:error, _} -> {:error, 503, "native engine: Incus is not available"}
     end
   end
 
-  # A stopping instance refuses a session for a short while.
-  defp reopen(native, container, deadline) do
-    case native.backend.sftp_open(native.client, container.instance, deadline) do
+  @doc false
+  # A stopping instance refuses a session for a short while, and a removed one
+  # for good. The limit is on opening the session. Reading the last output
+  # through it may take until the deadline. A session keeps the time it had to
+  # open as the timeout of each read, so no attempt starts with less than
+  # `spare` left, unless the deadline itself is nearer.
+  def reopen(native, container, deadline, limit \\ @reopen_limit, spare \\ @reopen_spare) do
+    open_by = now() + limit
+    limits = %{open_by: min(deadline, open_by), retry_by: min(deadline, open_by - spare)}
+    reopen_until(native, container, deadline, limits)
+  end
+
+  defp reopen_until(native, container, deadline, limits) do
+    case native.backend.sftp_open(native.client, container.instance, deadline, limits.open_by) do
       {:ok, session} ->
         {:ok, session}
 
       {:error, _} = error ->
-        if now() + @reopen < deadline do
+        if now() + @reopen < limits.retry_by do
           Process.sleep(@reopen)
-          reopen(native, container, deadline)
+          reopen_until(native, container, deadline, limits)
         else
           error
         end

@@ -67,7 +67,7 @@ defmodule Opsmaru.Containers.Native.Backend do
               deadline()
             ) ::
               :ok | {:error, term()}
-  @doc "Subscribes to the client project's lifecycle events."
+  @doc "Subscribes to the client project's lifecycle events, until the deadline."
   @callback subscribe(Incus.t(), deadline()) :: result(term())
   @doc "The next event (`{:ok, map}`), `:timeout`, or an error once the stream is gone."
   @callback next_event(term(), non_neg_integer()) :: {:ok, map()} | :timeout | {:error, term()}
@@ -92,8 +92,11 @@ defmodule Opsmaru.Containers.Native.Backend do
   @doc "Whether a detached exec's operation finished, and its exit status."
   @callback operation_result(Incus.t(), String.t(), deadline()) ::
               result(%{done: boolean(), exit_code: integer() | nil})
-  @doc "Opens an SFTP session on an instance, owned by the calling process."
-  @callback sftp_open(Incus.t(), String.t(), deadline()) :: result(term())
+  @doc """
+  Opens an SFTP session on an instance, owned by the calling process. The
+  session lasts until the first deadline, and is opened by the second.
+  """
+  @callback sftp_open(Incus.t(), String.t(), deadline(), deadline()) :: result(term())
   @doc "A directory's entries; a missing directory has none."
   @callback sftp_list(term(), Path.t()) ::
               result([%{name: String.t(), size: non_neg_integer()}])
@@ -588,25 +591,24 @@ defmodule Opsmaru.Containers.Native.Incus do
 
   @impl true
   def subscribe(client, deadline) do
-    with {:ok, client} <- scope(client, deadline),
+    with {:ok, client} <- session(client, deadline, deadline),
          {:ok, channel} <- Events.subscribe(client, types: ["lifecycle"]) do
-      {:ok, {channel, client.connection.request_context}}
+      {:ok, {channel, deadline}}
     end
   end
 
   @impl true
-  def next_event({_channel, request}, 0), do: event_result(:timeout, request)
+  def next_event({_channel, deadline}, 0), do: event_result(:timeout, deadline)
 
-  def next_event({channel, request}, timeout),
-    do: channel |> Events.next(timeout) |> event_result(request)
+  def next_event({channel, deadline}, timeout),
+    do: channel |> Events.next(timeout) |> event_result(deadline)
 
   # The SDK uses :deadline for both a quiet receive and expiration of the
   # subscription itself. Only a live subscription can keep polling.
-  defp event_result(result, request) do
-    case RequestContext.status(request) do
-      :active -> active_event_result(result)
-      kind -> {:error, %Error{kind: kind}}
-    end
+  defp event_result(result, deadline) do
+    if remaining(deadline) > 0,
+      do: active_event_result(result),
+      else: {:error, %Error{kind: :deadline}}
   end
 
   defp active_event_result(result) do
@@ -620,26 +622,15 @@ defmodule Opsmaru.Containers.Native.Incus do
   end
 
   @impl true
-  def close_events({channel, _request}) do
+  def close_events({channel, _deadline}) do
     Events.close(channel)
     :ok
   end
 
-  # The channels end after their connection's `stream_timeout`, 60 seconds by
-  # default, and a request context is capped at an hour. An exec may run far
-  # longer, so its session gets a private copy of the client with the time it
-  # needs and no context. It still ends with the process that opened it, and
-  # opening it is bounded by the connection's `timeout`.
   @impl true
   def exec_session(client, instance, body, deadline) do
-    case remaining(deadline) do
-      0 ->
-        {:error, :deadline}
-
-      timeout ->
-        connection = %{client.connection | stream_timeout: timeout, request_context: nil}
-        Session.exec(%{client | connection: connection}, instance, body)
-    end
+    with {:ok, client} <- session(client, deadline, deadline),
+         do: Session.exec(client, instance, body)
   end
 
   @impl true
@@ -729,7 +720,7 @@ defmodule Opsmaru.Containers.Native.Incus do
 
   @impl true
   def replace_dns_records(client, instance, data, deadline) do
-    with {:ok, session} <- sftp_open(client, instance, deadline) do
+    with {:ok, session} <- sftp_open(client, instance, deadline, deadline) do
       try do
         put_dns_records(session, data)
       after
@@ -784,8 +775,8 @@ defmodule Opsmaru.Containers.Native.Incus do
   end
 
   @impl true
-  def sftp_open(client, instance, deadline) do
-    with {:ok, client} <- scope(client, deadline), do: SFTP.instance(client, instance)
+  def sftp_open(client, instance, deadline, open_by) do
+    with {:ok, client} <- session(client, deadline, open_by), do: SFTP.instance(client, instance)
   end
 
   @impl true
@@ -892,6 +883,35 @@ defmodule Opsmaru.Containers.Native.Incus do
       timeout ->
         context = RequestContext.new!(timeout: min(timeout, 3_600_000))
         {:ok, Incus.with_context(client, context)}
+    end
+  end
+
+  # The client that opens an exec, SFTP or event session. Such a session ends
+  # after its connection's `stream_timeout`, 60 seconds by default, and with
+  # its request context, which is capped at an hour, so it gets a private copy
+  # of the client with the time left until `deadline` and no context. It still
+  # ends with the process that opened it.
+  #
+  # Without a context, only the connection's `timeout` bounds opening the
+  # session, so the copy has no more of it than is left until `open_by`. That
+  # covers all of an event or SFTP session's opening, and each request of an
+  # exec's: the exec itself, then every channel. Later requests on the session
+  # keep that timeout.
+  defp session(client, deadline, open_by) do
+    lifetime = remaining(deadline)
+    setup = min(lifetime, remaining(open_by))
+
+    if setup > 0 do
+      connection = %{
+        client.connection
+        | timeout: min(client.connection.timeout, setup),
+          stream_timeout: lifetime,
+          request_context: nil
+      }
+
+      {:ok, %{client | connection: connection}}
+    else
+      {:error, :deadline}
     end
   end
 

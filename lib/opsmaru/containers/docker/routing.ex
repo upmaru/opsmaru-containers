@@ -3,7 +3,7 @@ defmodule Opsmaru.Containers.Docker.Routing do
   # Engine routing after admission. A missing native target, a missing route
   # classification, or a reserved native route keeps the nested relay.
 
-  alias Opsmaru.Containers.Docker.Route
+  alias Opsmaru.Containers.Docker.{Query, Route}
 
   alias Opsmaru.Containers.Native.{
     Names,
@@ -180,7 +180,7 @@ defmodule Opsmaru.Containers.Docker.Routing do
   defp route("/containers/prune", containers, _, _, _), do: {:prune, containers}
 
   defp route("/containers/create", containers, _, raw_query, _),
-    do: Names.check_native(containers, URI.decode_query(raw_query)["name"], :create)
+    do: Names.check_native(containers, Query.decode(raw_query)["name"], :create)
 
   defp route("/exec/" <> _, containers, admission, _, _) do
     exec_id = Route.reference(admission.route, admission.decoded_path)
@@ -202,7 +202,7 @@ defmodule Opsmaru.Containers.Docker.Routing do
            deadline
          ) do
       :nested when path == "/containers/{name:.*}/rename" ->
-        Names.check_native(containers, URI.decode_query(raw_query)["name"], :rename)
+        Names.check_native(containers, Query.decode(raw_query)["name"], :rename)
 
       :nested ->
         :nested

@@ -267,6 +267,31 @@ defmodule Opsmaru.Containers.Native.WaitTest do
     Wait.close(waiter)
   end
 
+  test "a wait whose subscription has ended keeps its re-read interval and answers", %{
+    context: context,
+    native: native
+  } do
+    {:ok, waiter} = Wait.begin(context, container(native, @web), :not_running, deadline())
+    _ = messages()
+    waiter = %{waiter | channel: :ended}
+    task = Task.async(fn -> Wait.run(waiter, deadline(), fn -> false end) end)
+
+    assert Task.yield(task, 500) == nil
+
+    # One look at the instance, then nothing until the next re-read.
+    reads = for {:incus, {:read_file, @web_instance, @record}} <- messages(), do: :read
+    assert length(reads) in 1..2
+
+    native
+    |> ScriptedIncus.update(fn state ->
+      state
+      |> ScriptedIncus.put_file(@web_instance, @record, record(1, 3))
+      |> ScriptedIncus.put_status(@web_instance, "Stopped")
+    end)
+
+    assert {:ok, %{"StatusCode" => 3}} = Task.await(task, 3_000)
+  end
+
   test "removed deletes an auto-remove container after its exit, then answers", %{
     context: context,
     native: native

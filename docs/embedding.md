@@ -255,6 +255,60 @@ cancelled, with a 503 in place of the 403 and `reason: :not_ready`, so no
 request keeps running where `cancel` cannot find it. Without `:relay_registry` nothing
 registers. `Relays.list/2` returns what is registered under a key.
 
+### Limits on long responses
+
+`docker logs -f`, `docker events`, `docker stats` and the wait behind
+`docker run` have no end of their own. Several limits can end such a
+response, whether or not data is still flowing, and the lowest one wins. A
+host that wants long responses raises all of them.
+
+1. **The request's own limit.** `Docker.Plug` takes three, and the route
+   and query choose one:
+
+   | Option | Default | Maximum | Requests |
+   | --- | --- | --- | --- |
+   | `:follow_timeout` | `:stream_timeout` | 24 hours | logs with `follow`, events, stats unless `stream` is false, container wait |
+   | `:transfer_timeout` | `:stream_timeout` | 24 hours | image pull, push, load and save, a classic build, container export and archive |
+   | `:stream_timeout` | 5 minutes | 1 hour | everything else, including every create |
+
+   Keep `:stream_timeout` short: it bounds how long a create may run, and so
+   how long a host that serializes creates holds its lock. Raw streams have
+   their own `:stream_timeout` on `Docker.CowboyHandler`.
+2. **The bridge's channel lifetime.** Each `Transport.ExecBridge` stream,
+   ordinary or raw, runs over one Incus exec, which ends after the Incus
+   connection's `stream_timeout`: 60 seconds unless the host set another.
+   Pass the bridge its own `:stream_timeout`, at least as long as the
+   longest limit above and the raw handler's. The target's client must then
+   carry no `Opsmaru.Incus.RequestContext`, or every dial is refused. Exec,
+   event and file sessions of the native engine take their lifetime from the
+   request, so they need no setting.
+3. **The listener's idle limit.** Cowboy ends a quiet connection after its
+   `idle_timeout`, 60 seconds by default. `Docker.Plug.response_timeout/2`
+   returns the limit that applies to a request, so a host can raise the idle
+   limit for that request and no further.
+
+```elixir
+hour = 3_600_000
+
+# the dialer in the host's context
+{Opsmaru.Containers.Transport.ExecBridge,
+ %{helper: helper, socket: socket, stream_timeout: 24 * hour}}
+
+# the Plug
+plug Opsmaru.Containers.Docker.Plug,
+  host: MyApp.DockerHost,
+  follow_timeout: 24 * hour,
+  transfer_timeout: hour
+```
+
+A longer limit does not delay a revocation: `Relays.cancel` ends a followed
+response at once, and so does the client's disconnect where the host reports
+it. The byte caps of the bridge's `:limits` still apply to a long stream.
+
+A Plug response cut at its limit may look complete. On Plug.Cowboy over
+HTTP/1.1 the client receives the terminating chunk, and only the exchange's
+stop event records the failure.
+
 ## Reach dockerd through Incus exec
 
 `Opsmaru.Containers.Transport.ExecBridge` reaches dockerd through a
@@ -287,11 +341,21 @@ dial, so the request gets Docker's 503 "Docker engine is not ready".
   Exceeding a limit fails the stream. Bytes are never truncated.
 - **`:keepalive_interval`:** turns on WebSocket pings for long, quiet
   streams.
+- **`:stream_timeout`:** how long one stream may last, up to 24 hours. The
+  default is the Incus connection's own `stream_timeout`, 60 seconds unless
+  the host set another, and it ends a stream even while data is flowing. See
+  [Limits on long responses](#limits-on-long-responses). It cannot be
+  combined with `:request_context`, or with a target whose client already
+  carries a request context: the context would end the stream at its own
+  deadline, at most an hour away. `Nested.ensure/3` and `Nested.readiness/2`
+  bind the client to their own context and leave this option out, so they
+  can take the same dialer. A host dialer that wraps the bridge must leave
+  it out of its probes itself.
 - **`:observer`:** receives helper stderr and channel failures, never
   payload bytes.
 - **`:request_context`:** normally leave this unset. The bridge then uses
-  the target's client as supplied, and the relay's stream deadline bounds
-  the stream. An `Opsmaru.Incus.RequestContext` is capped at one hour and
+  the target's client, and the relay's stream deadline and the channel
+  lifetime bound the stream. An `Opsmaru.Incus.RequestContext` is capped at one hour and
   is cancelled when its owner exits. A context built inside `Host.context/1`
   would be owned by that callback's short-lived process. Pass one only when
   its owner outlives the stream and an hour is long enough.
@@ -562,8 +626,9 @@ Recorded differences from a Docker container:
   wait answers. A client that disconnects first leaves the stopped
   instance. Call `Opsmaru.Containers.Native.reap/2` on your own schedule to
   delete those.
-- **Wait and stop deadlines:** native wait, stop and restart run within the
-  Plug's `:stream_timeout`, as relayed requests do.
+- **Wait and stop deadlines:** native wait runs within the Plug's
+  `:follow_timeout`, and native stop and restart within its
+  `:stream_timeout`, as relayed requests do.
 
 ### Route qualified Compose projects to native
 

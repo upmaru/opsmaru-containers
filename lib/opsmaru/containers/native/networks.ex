@@ -1,7 +1,7 @@
 defmodule Opsmaru.Containers.Native.Networks do
   @moduledoc false
 
-  alias Opsmaru.Containers.Docker.EngineRequest
+  alias Opsmaru.Containers.Docker.{EngineRequest, Query}
   alias Opsmaru.Containers.Native.{NetworkCreate, NetworkRegistry, NetworkRemove}
 
   @key "user.opsmaru.containers."
@@ -162,7 +162,7 @@ defmodule Opsmaru.Containers.Native.Networks do
   end
 
   def entries(networks, query) do
-    with {:ok, filters} <- filters(URI.decode_query(query)["filters"]) do
+    with {:ok, filters} <- filters(Query.decode(query)["filters"]) do
       {:ok, for(network <- networks, matches?(network, filters), do: response(network))}
     end
   end
