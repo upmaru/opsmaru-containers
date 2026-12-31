@@ -14,6 +14,9 @@ defmodule Opsmaru.Containers.Native.LogsTest do
   @job_instance "oc-bbbb22222222"
   @record "/.opsmaru/state/run.json"
   @t 1_795_000_000_000_000_000
+  # How long a follow may take to open its SFTP session. Most requests here
+  # live for 5 seconds, so a follow that starts this late can still finish.
+  @open_within 3_000
 
   defmodule Socket do
     @moduledoc false
@@ -218,8 +221,8 @@ defmodule Opsmaru.Containers.Native.LogsTest do
     } do
       ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Running"))
       task = Task.async(fn -> logs(context, "web", "stdout=1&stderr=1&follow=1") end)
-      Process.sleep(350)
-      assert Task.yield(task, 0) == nil
+      await_open(task, @web_instance)
+      assert Task.yield(task, 350) == nil
 
       append(native, @web_instance, log(2), [rec(:stdout, 1, @t + 3_000_000_000, "four\n")])
       Process.sleep(350)
@@ -241,8 +244,9 @@ defmodule Opsmaru.Containers.Native.LogsTest do
                {2, "five\n"}
              ]
 
+      # One more session after the one awaited above.
       opens = for {:incus, {:sftp_open, @web_instance}} <- messages(), do: :open
-      assert length(opens) == 2
+      assert length(opens) == 1
     end
 
     test "the last read may take until the deadline, its opening a minute", %{
@@ -257,6 +261,7 @@ defmodule Opsmaru.Containers.Native.LogsTest do
           logs(context, "web", "stdout=1&follow=1", nil, stream_timeout: hour)
         end)
 
+      await_open(task, @web_instance)
       assert_receive {:incus, {:sftp_limits, @web_instance, first}}, 1_000
       ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @web_instance, "Stopped"))
       assert Task.await(task).status == 200
@@ -287,7 +292,7 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       tty_job(native, "Running", restart_record(1, nil, false))
       task = Task.async(fn -> logs(context, "job", "stdout=1&stderr=1&follow=1") end)
 
-      assert_receive {:incus, {:sftp_open, @job_instance}}
+      await_open(task, @job_instance)
       assert Task.yield(task, 0) == nil
       append(native, @job_instance, log(1), [rec(:stdout, 1, @t + 1, "after\r\n")])
       ScriptedIncus.update(native, &ScriptedIncus.put_status(&1, @job_instance, "Stopped"))
@@ -310,9 +315,8 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       end)
 
       task = Task.async(fn -> logs(context, "web", "stdout=1&follow=1") end)
-      Process.sleep(350)
-      assert Task.yield(task, 0) == nil
-      assert {:incus, {:sftp_open, @web_instance}} in messages()
+      await_open(task, @web_instance)
+      assert Task.yield(task, 350) == nil
 
       ScriptedIncus.update(native, fn state ->
         state
@@ -351,7 +355,7 @@ defmodule Opsmaru.Containers.Native.LogsTest do
       end)
 
       task = Task.async(fn -> logs(context, "web", "stdout=1&follow=1") end)
-      assert_receive {:incus, {:sftp_open, @web_instance}}, 1_000
+      await_open(task, @web_instance)
 
       ScriptedIncus.update(
         native,
@@ -759,6 +763,27 @@ defmodule Opsmaru.Containers.Native.LogsTest do
   end
 
   defp status(conn), do: {conn.status, conn.resp_body}
+
+  # Waits until the follow in `task` opens its SFTP session. It has read the
+  # instance's status and run by then, so the test may change them. A follow
+  # that answers before that fails at once with its answer, and one that
+  # crashes ends the linked test with its own reason.
+  defp await_open(%Task{ref: ref, pid: pid}, instance) do
+    receive do
+      {:incus, {:sftp_open, ^instance}} ->
+        :ok
+
+      {^ref, conn} ->
+        flunk("the follow ended before it opened SFTP: #{inspect(status(conn))}")
+    after
+      @open_within ->
+        flunk("""
+        the follow has not ended, nor opened SFTP within #{@open_within} ms
+        process: #{inspect(Process.info(pid, [:status, :current_stacktrace]), pretty: true)}
+        mailbox: #{inspect(messages(), pretty: true)}
+        """)
+    end
+  end
 
   # Read `count` HTTP chunks; returns their joined data and what follows.
   defp recv_chunks(socket, buffer, count, acc \\ "")
