@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Build and test with `opsmaru_incus` 0.2.15 instead of 0.2.11. No library
+  code changes, and the requirement stays `~> 0.2.11`, because nothing here
+  needs a newer version. A host that reaches Incus over HTTPS should use
+  `opsmaru_incus` 0.2.14 or newer, which fixes security problems with
+  certificate checks. `docs/embedding.md` now says so, and explains which
+  connections keep an old certificate after it is replaced. Evidence is
+  fixture tests only.
+
 ## 0.5.4 — 2026-12-25
 
 - Fix native `docker exec`, `docker attach` and foreground `docker run`
