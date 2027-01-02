@@ -27,6 +27,30 @@ reads and explicit closure. The owner of the request defines the lifetime of
 that connection. The packaged Incus exec transport is described under
 [Reach dockerd through Incus exec](#reach-dockerd-through-incus-exec).
 
+## Reach Incus over HTTPS
+
+**This library has not been tested with an Incus over HTTPS.** What follows comes
+from the changelog and source of `opsmaru_incus` 0.2.15, and from the time limits
+in this library.
+
+Use `opsmaru_incus` 0.2.14 or newer when the Incus connection is HTTPS. It
+requires a Mint release with a fixed hostname check, and it no longer
+connects without a client certificate when it cannot read one. This library
+also accepts older versions from 0.2.11, because a Unix socket connection
+uses no TLS. Read the 0.2.14 entry in the `opsmaru_incus` changelog before
+updating: a `cacertfile` that holds only a server certificate issued by a CA
+is now refused.
+
+Replaced certificate files apply to the next connection. Connections that
+are already open keep the old certificate. Here that means relayed and native
+streams, for up to 24 hours depending on their limits, and the native event
+collector, which renews its subscriptions once a day. Restart the host to end
+all of them at once.
+
+While the client certificate or key is missing, calls fail before a
+connection is opened. A native create, start, stop or delete then counts as
+uncertain, as after any failed connection.
+
 ## Mount ordinary HTTP and raw streams
 
 Implement `Opsmaru.Containers.Host`. Its callbacks resolve the verified
