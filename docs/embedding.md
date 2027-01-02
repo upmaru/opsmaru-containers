@@ -29,6 +29,10 @@ that connection. The packaged Incus exec transport is described under
 
 ## Reach Incus over HTTPS
 
+**This library has not been tested with an Incus over HTTPS.** What follows comes
+from the changelog and source of `opsmaru_incus` 0.2.15, and from the time limits
+in this library.
+
 Use `opsmaru_incus` 0.2.14 or newer when the Incus connection is HTTPS. It
 requires a Mint release with a fixed hostname check, and it no longer
 connects without a client certificate when it cannot read one. This library
